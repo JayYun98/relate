@@ -96,6 +96,7 @@ pub(super) fn put_metrics(args: &mut BTreeMap<String, Value>, metrics: &ClauseMe
     put_frontier(args, metrics);
     put_memo(args, metrics);
     put_intx(args, &metrics.intx);
+    put_expand_into(args, metrics);
 }
 
 /// LABS-369: the read-kind mix behind the one `DbHits` total — the
@@ -220,5 +221,16 @@ fn put_memo(args: &mut BTreeMap<String, Value>, metrics: &ClauseMetrics) {
 fn put_intx(args: &mut BTreeMap<String, Value>, intx: &relate_executor::InTxBatches) {
     if intx.ran() {
         put_group_values(args, plan_keys::IN_TX_GROUP_KEYS, intx.counters());
+    }
+}
+
+/// Bound-both-ends ExpandInto probe metrics — emitted as a group only when nonzero.
+fn put_expand_into(args: &mut BTreeMap<String, Value>, metrics: &ClauseMetrics) {
+    if metrics.expand_into.probes > 0 {
+        put_group_values(
+            args,
+            plan_keys::EXPAND_INTO_GROUP_KEYS,
+            [metrics.expand_into.probes, metrics.expand_into.reversed],
+        );
     }
 }
