@@ -109,9 +109,7 @@ impl MatchOperator {
     /// inheriting a silent default.
     pub(crate) fn hands_dispatch_a_finished_container(&self) -> bool {
         match self {
-            MatchOperator::BatchChain
-            | MatchOperator::Rung(KernelRung::Chain { .. })
-            | MatchOperator::Rung(KernelRung::HubStar) => true,
+            MatchOperator::BatchChain | MatchOperator::Rung(KernelRung::Chain { .. }) => true,
             // The self-charging rungs: their emission points charge
             // every row before it lands, so their containers arrive
             // already charged.
@@ -257,6 +255,31 @@ pub(crate) fn run_match_operator_ladder(
             },
         });
     }
+    let sink_filters =
+        super::match_cap::sink_filters_clause(projection, cap.as_ref(), where_clause);
+    let reduce = (sink_filters || fold.is_some()).then_some(MatchReduce {
+        sink: ReduceSink::select(projection, fold),
+        patterns,
+        where_clause,
+        params: ctx.params,
+        single_input: rows.len() == 1,
+    });
+    if let Some(rows) = try_hash_join_ladder(
+        ctx,
+        &rows,
+        clause,
+        cap.as_mut(),
+        projection,
+        reduce.as_ref(),
+    )? {
+        return Ok(LadderRun {
+            rows,
+            facts: LadderFacts {
+                operator: MatchOperator::Rung(KernelRung::Walker),
+                frontier_decline,
+            },
+        });
+    }
     // Every rung above declined: the walker is this clause's rung, and
     // the ladder's return value carries it (LABS-1117).
     Ok(LadderRun {
@@ -276,6 +299,32 @@ pub(crate) fn run_match_operator_ladder(
             frontier_decline,
         },
     })
+}
+
+fn try_hash_join_ladder(
+    ctx: ExecCtx<'_>,
+    rows: &[Row],
+    clause: MatchClauseInputs<'_>,
+    mut cap: Option<&mut MatchCap<'_>>,
+    projection: Option<&SinkProjection<'_>>,
+    reduce: Option<&MatchReduce<'_>>,
+) -> Result<Option<Vec<Row>>> {
+    if let Some(out) = super::hash_join_cross::try_cross_clause_hash_join(
+        ctx,
+        rows,
+        clause,
+        cap.as_deref_mut(),
+        projection,
+        reduce,
+    )? {
+        return Ok(Some(out));
+    }
+    if let Some(out) = super::hash_join_varlen::try_junction_split_hash_join(
+        ctx, rows, clause, cap, projection, reduce,
+    )? {
+        return Ok(Some(out));
+    }
+    Ok(None)
 }
 
 /// Whether the clause is one node scan over one input row that `fold`
@@ -376,6 +425,7 @@ pub(crate) fn match_clause(
     // which the shortest-path route shares between rows (its reach cache).
     // The graph is read-only for the whole loop.
     let resolved = ResolvedPatterns::resolve(graph, patterns, match_mode);
+
     for row in rows {
         graph.cancel_tick()?;
         if cap.as_ref().is_some_and(|c| c.full()) {
