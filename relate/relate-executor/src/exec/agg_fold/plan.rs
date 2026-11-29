@@ -9,6 +9,7 @@ use relate_ir::{
 };
 use relate_names::{NamedToken, SmallName};
 
+use crate::eval::bytecode::NodeBytecode;
 use crate::eval::{expr_vars, is_agg_expr, orient};
 
 use super::super::pushdown::flatten_and_owned;
@@ -54,6 +55,7 @@ pub(super) enum PathPred {
         key: NamedToken,
         is_null: bool,
     },
+    Bytecode(NodeBytecode),
 }
 
 /// The one count-seat vocabulary (ADR-0485): `count(*)` is the `Star`
@@ -238,36 +240,50 @@ fn path_conjunct(
     patterns: &[PathPattern],
 ) -> Option<(usize, PathPred)> {
     match expr {
-        Expr::Unary { op, expr } => {
-            let is_null = match op {
-                UnaryOp::IsNull => true,
-                UnaryOp::IsNotNull => false,
-                _ => return None,
-            };
-            let (slot, key) = node_prop_slot(expr, occ, patterns)?;
-            Some((slot, PathPred::Null { key, is_null }))
+        Expr::Unary {
+            op: op @ (UnaryOp::IsNull | UnaryOp::IsNotNull),
+            expr: inner,
+        } => {
+            if let Some((slot, key)) = node_prop_slot(inner, occ, patterns) {
+                return Some((
+                    slot,
+                    PathPred::Null {
+                        key,
+                        is_null: *op == UnaryOp::IsNull,
+                    },
+                ));
+            }
         }
         Expr::Binary { op, left, right } if is_pred_op(*op) => {
             // orient owns the mirror policy: the property on the left
             // keeps the op, a property on the right of anything
             // operand-asymmetric (In, the string predicates) declines the
             // fold here.
-            let ((slot, key), other, op) =
-                orient(|e| node_prop_slot(e, occ, patterns), left, right, *op)?;
-            if mentions_any(other, names) {
-                return None;
+            if let Some(((slot, key), other, op)) =
+                orient(|e| node_prop_slot(e, occ, patterns), left, right, *op)
+            {
+                if !mentions_any(other, names) {
+                    return Some((
+                        slot,
+                        PathPred::Cmp {
+                            key,
+                            op,
+                            other: other.clone(),
+                        },
+                    ));
+                }
             }
-            Some((
-                slot,
-                PathPred::Cmp {
-                    key,
-                    op,
-                    other: other.clone(),
-                },
-            ))
         }
-        _ => None,
+        _ => {}
     }
+    let var = relate_ir::single_var_of(expr)?;
+    let slot = slot_of(occ, patterns, &var)?;
+    let code = NodeBytecode::compile_entries_and_exprs(
+        Some(&var),
+        std::iter::empty(),
+        std::slice::from_ref(expr),
+    )?;
+    Some((slot, PathPred::Bytecode(code)))
 }
 
 fn path_item(expr: &Expr, occ: &[Occ], patterns: &[PathPattern]) -> Option<PathItem> {
