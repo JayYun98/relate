@@ -123,6 +123,22 @@ pub(super) enum AggSpec {
     },
 }
 
+impl AggSpec {
+    pub(super) fn is_distinct(&self) -> bool {
+        match self {
+            Self::CountStar | Self::MinNodeProp { .. } | Self::MaxNodeProp { .. } => false,
+            Self::CountNode { distinct, .. }
+            | Self::CountNodeProp { distinct, .. }
+            | Self::CountRel { distinct, .. }
+            | Self::CountExpr { distinct, .. }
+            | Self::SumNodeProp { distinct, .. }
+            | Self::AvgNodeProp { distinct, .. }
+            | Self::CollectNode { distinct, .. }
+            | Self::CollectNodeProp { distinct, .. } => *distinct,
+        }
+    }
+}
+
 pub(super) fn classify_agg(chain: &Chain<'_>, expr: &Expr) -> Option<AggSpec> {
     match expr {
         Expr::CountStar => Some(AggSpec::CountStar),
@@ -377,18 +393,10 @@ impl AggAccum {
                 acc.offer(val, "avg")?;
             }
             Self::Min(best) => {
-                let was_empty = best.is_none();
-                extreme_offer(best, Extreme::Min, val.clone(), Value::order_by_cmp);
-                if was_empty {
-                    group_retained.add_owned(graph, val)?;
-                }
+                offer_extreme(best, Extreme::Min, val.clone(), group_retained, graph)?;
             }
             Self::Max(best) => {
-                let was_empty = best.is_none();
-                extreme_offer(best, Extreme::Max, val.clone(), Value::order_by_cmp);
-                if was_empty {
-                    group_retained.add_owned(graph, val)?;
-                }
+                offer_extreme(best, Extreme::Max, val.clone(), group_retained, graph)?;
             }
             Self::Collect(vals) => {
                 group_retained.add_owned(graph, val)?;
@@ -421,6 +429,58 @@ impl AggAccum {
             Self::CollectDistinct(_, vals) => Value::checked_list(vals),
         }
     }
+
+    pub(super) fn merge_from(
+        &mut self,
+        other: Self,
+        retained: &mut RetainedTotal,
+        graph: &ExecGraph<'_>,
+    ) -> Result<()> {
+        match (self, other) {
+            (Self::CountStar(a), Self::CountStar(b)) => {
+                *a += b;
+            }
+            (Self::Count(a), Self::Count(b)) => {
+                *a += b;
+            }
+            (Self::Sum { acc: a, .. }, Self::Sum { acc: b, .. }) => {
+                a.merge(b, "sum")?;
+            }
+            (Self::Avg { acc: a, .. }, Self::Avg { acc: b, .. }) => {
+                a.merge(b, "avg")?;
+            }
+            (Self::Min(a), Self::Min(Some(b_val))) => {
+                offer_extreme(a, Extreme::Min, b_val, retained, graph)?;
+            }
+            (Self::Min(_), Self::Min(None)) => {}
+            (Self::Max(a), Self::Max(Some(b_val))) => {
+                offer_extreme(a, Extreme::Max, b_val, retained, graph)?;
+            }
+            (Self::Max(_), Self::Max(None)) => {}
+            (Self::Collect(a), Self::Collect(b)) => {
+                a.extend(b);
+            }
+            _ => unreachable!("merge_from called on mismatched or distinct AggAccum variants"),
+        }
+        Ok(())
+    }
+}
+
+fn offer_extreme(
+    best: &mut Option<Value>,
+    extreme: Extreme,
+    val: Value,
+    retained: &mut RetainedTotal,
+    graph: &ExecGraph<'_>,
+) -> Result<()> {
+    let was_empty = best.is_none();
+    extreme_offer(best, extreme, val, Value::order_by_cmp);
+    if was_empty {
+        if let Some(v) = best.as_ref() {
+            retained.add_owned(graph, v)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) struct FeedCtx<'a> {
