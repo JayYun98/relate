@@ -12,6 +12,7 @@
 
 use relate_core::Result;
 use relate_ir::{Clause, Expr, MatchMode, PathPattern};
+use relate_planner::MatchStrategy;
 
 use crate::ctx::ExecCtx;
 use crate::eval::candidate_passes;
@@ -140,6 +141,7 @@ impl MatchOperator {
 /// it as its rows-mode halt (LABS-990, ADR-0524) — the want rides, the
 /// kernel's final collection stops at it, and a shape the kernel
 /// declines keeps the cap at the walker, whose sink applies it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_match_operator_ladder(
     ctx: ExecCtx<'_>,
     mut rows: Vec<Row>,
@@ -148,6 +150,7 @@ pub(crate) fn run_match_operator_ladder(
     projection: Option<&SinkProjection<'_>>,
     suffix: &[Clause],
     fold: Option<&dyn RowFold>,
+    planned_strategy: Option<MatchStrategy>,
 ) -> Result<LadderRun> {
     let MatchClauseInputs {
         optional,
@@ -163,6 +166,40 @@ pub(crate) fn run_match_operator_ladder(
     // walker's per-row pad emits the null-extended row.
     if !optional {
         rows.retain(|row| !binds_a_null_in_any(patterns, row));
+    }
+
+    // ADR-0737: partition hash-join candidates once from the planner's strategy
+    // into pre-frontier (when cost-based selection chose a join ahead of
+    // FrontierNfa/kernels) and post-kernel fallback.
+    let (pre_joins, post_joins) = hash_join_schedule(planned_strategy);
+    if !pre_joins.is_empty() {
+        let reduce = build_match_reduce(
+            ctx.params,
+            patterns,
+            where_clause,
+            rows.len(),
+            cap.as_ref(),
+            projection,
+            fold,
+        );
+        if let Some(rows) = try_hash_join_ladder(
+            pre_joins,
+            ctx,
+            &rows,
+            clause,
+            cap.as_mut(),
+            projection,
+            reduce.as_ref(),
+            planned_strategy,
+        )? {
+            return Ok(LadderRun {
+                rows,
+                facts: LadderFacts {
+                    operator: MatchOperator::Rung(KernelRung::Walker),
+                    frontier_decline: None,
+                },
+            });
+        }
     }
     // The frontier family's rung (ADR-0478): the quantified-path shapes
     // with a pair-shaped answer contract — the capped emission, the
@@ -255,22 +292,24 @@ pub(crate) fn run_match_operator_ladder(
             },
         });
     }
-    let sink_filters =
-        super::match_cap::sink_filters_clause(projection, cap.as_ref(), where_clause);
-    let reduce = (sink_filters || fold.is_some()).then_some(MatchReduce {
-        sink: ReduceSink::select(projection, fold),
+    let reduce = build_match_reduce(
+        ctx.params,
         patterns,
         where_clause,
-        params: ctx.params,
-        single_input: rows.len() == 1,
-    });
+        rows.len(),
+        cap.as_ref(),
+        projection,
+        fold,
+    );
     if let Some(rows) = try_hash_join_ladder(
+        post_joins,
         ctx,
         &rows,
         clause,
         cap.as_mut(),
         projection,
         reduce.as_ref(),
+        planned_strategy,
     )? {
         return Ok(LadderRun {
             rows,
@@ -301,28 +340,84 @@ pub(crate) fn run_match_operator_ladder(
     })
 }
 
+#[derive(Clone, Copy)]
+enum HashJoinCandidate {
+    CrossClause,
+    JunctionSplit,
+}
+
+fn hash_join_schedule(
+    planned: Option<MatchStrategy>,
+) -> (&'static [HashJoinCandidate], &'static [HashJoinCandidate]) {
+    const CROSS: &[HashJoinCandidate] = &[HashJoinCandidate::CrossClause];
+    const JUNCTION: &[HashJoinCandidate] = &[HashJoinCandidate::JunctionSplit];
+    const BOTH: &[HashJoinCandidate] = &[
+        HashJoinCandidate::CrossClause,
+        HashJoinCandidate::JunctionSplit,
+    ];
+    match planned {
+        Some(MatchStrategy::HashJoinJunctionSplit) => (JUNCTION, CROSS),
+        Some(MatchStrategy::HashJoinCrossClause) => (CROSS, JUNCTION),
+        _ => (&[], BOTH),
+    }
+}
+
+fn build_match_reduce<'a>(
+    params: &'a std::collections::BTreeMap<String, relate_core::Value>,
+    patterns: &'a [PathPattern],
+    where_clause: Option<&'a Expr>,
+    input_rows: usize,
+    cap: Option<&MatchCap<'_>>,
+    projection: Option<&'a SinkProjection<'a>>,
+    fold: Option<&'a dyn RowFold>,
+) -> Option<MatchReduce<'a>> {
+    let sink_filters = super::match_cap::sink_filters_clause(projection, cap, where_clause);
+    (sink_filters || fold.is_some()).then_some(MatchReduce {
+        sink: ReduceSink::select(projection, fold),
+        patterns,
+        where_clause,
+        params,
+        single_input: input_rows == 1,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_hash_join_ladder(
+    candidates: &[HashJoinCandidate],
     ctx: ExecCtx<'_>,
     rows: &[Row],
     clause: MatchClauseInputs<'_>,
     mut cap: Option<&mut MatchCap<'_>>,
     projection: Option<&SinkProjection<'_>>,
     reduce: Option<&MatchReduce<'_>>,
+    planned_strategy: Option<MatchStrategy>,
 ) -> Result<Option<Vec<Row>>> {
-    if let Some(out) = super::hash_join_cross::try_cross_clause_hash_join(
-        ctx,
-        rows,
-        clause,
-        cap.as_deref_mut(),
-        projection,
-        reduce,
-    )? {
-        return Ok(Some(out));
-    }
-    if let Some(out) = super::hash_join_varlen::try_junction_split_hash_join(
-        ctx, rows, clause, cap, projection, reduce,
-    )? {
-        return Ok(Some(out));
+    for &candidate in candidates {
+        let hit = match candidate {
+            HashJoinCandidate::CrossClause => super::hash_join_cross::try_cross_clause_hash_join(
+                ctx,
+                rows,
+                clause,
+                cap.as_deref_mut(),
+                projection,
+                reduce,
+                planned_strategy,
+            )?,
+            HashJoinCandidate::JunctionSplit => {
+                super::hash_join_varlen::try_junction_split_hash_join(
+                    ctx,
+                    rows,
+                    clause,
+                    cap.as_deref_mut(),
+                    projection,
+                    reduce,
+                    planned_strategy,
+                )?
+            }
+        };
+        if let Some(out) = hit {
+            return Ok(Some(out));
+        }
     }
     Ok(None)
 }

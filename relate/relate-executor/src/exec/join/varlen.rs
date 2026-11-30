@@ -1,9 +1,9 @@
-//! Junction-split HashJoin and SemiMask SIP operator over Var-Length / Frontier NFA legs (`SNW q3`/`q4`).
+//! Junction-split HashJoin and SemiMask SIP operator over Var-Length / Frontier NFA legs.
 //!
-//! Subsumes `origin/perf/rel8-2242-qpp-memo` by splitting a single path pattern at junction
-//! node `c` separating a fixed leg `L_fixed` and a var-length/QPP leg `L_var`, evaluating
-//! the var-length leg once into `BuildTable` keyed on `c`, constructing a `SemiMask` on `c`,
-//! and streaming the fixed leg with `SemiMask` pushed down into `c`.
+//! Splits a single path pattern at junction node `c` separating a fixed leg `L_fixed`
+//! and a var-length/QPP leg `L_var`. Depending on which leg is selective, builds a
+//! charged [`JunctionBuildTable`] keyed on `c` and streams the probe leg directly into
+//! the output sink without uncharged intermediate row buffers (ADR-0555, ADR-0737).
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -11,122 +11,29 @@ use std::rc::Rc;
 use relate_core::{NodeId, Result};
 use relate_ir::{path_pattern_vars, Expr, MatchMode, PathPattern};
 use relate_names::SmallName;
+use relate_planner::{
+    can_reverse_varlen_leg, detect_junction_split, junction_legs_have_cross_inline_refs,
+    reverse_varlen_leg, split_junction_legs, MatchStrategy,
+};
 
 use crate::ctx::ExecCtx;
+use crate::exec::expand::match_resolved_path;
+use crate::exec::graph_stats::{element_estimate, GraphStats};
 use crate::exec::match_clause::MatchClauseInputs;
+use crate::exec::one_path::{match_one_path, PathFilters};
+use crate::exec::pattern_policies::{MatchReduce, MatchTail};
+use crate::exec::profiling::count_hash_join;
+use crate::exec::pushdown::{flatten_and_owned, match_scope, MatchCap, Residual};
+use crate::exec::rider::{BindingSink, Rider};
 use crate::exec::sink::SinkProjection;
 use crate::hash_seed::IdMap;
-use crate::overlay::ExecGraph;
+use crate::overlay::{ExecGraph, RetainedTotal};
 use crate::pattern_walk::UsedRels;
 use crate::row::Row;
 use crate::UsedSet;
 
 use super::semi_mask::SemiMask;
 use super::{downstream_projection, internal_vars_unused_downstream, min_side_rows, row_node_id};
-use crate::exec::expand::match_resolved_path;
-use crate::exec::one_path::{match_one_path, PathFilters};
-use crate::exec::pattern_policies::{MatchReduce, MatchTail};
-use crate::exec::profiling::count_hash_join;
-use crate::exec::pushdown::{flatten_and_owned, match_scope, MatchCap, Residual};
-use crate::exec::rider::BindingSink;
-
-struct JunctionSplit<'a> {
-    index: usize,
-    fixed_on_left: bool,
-    junction_var: &'a SmallName,
-}
-
-fn legs_share_non_junction_vars(pattern: &PathPattern, j: usize, junction_var: &SmallName) -> bool {
-    let mut left_vars = HashSet::new();
-    for n in &pattern.nodes[0..j] {
-        if let Some(v) = &n.variable {
-            left_vars.insert(v);
-        }
-    }
-    for r in &pattern.rels[0..j] {
-        if let Some(v) = &r.variable {
-            left_vars.insert(v);
-        }
-    }
-    if left_vars.contains(&junction_var) {
-        return true;
-    }
-    for n in &pattern.nodes[j + 1..] {
-        if let Some(v) = &n.variable {
-            if v == junction_var || left_vars.contains(v) {
-                return true;
-            }
-        }
-    }
-    for r in &pattern.rels[j..] {
-        if let Some(v) = &r.variable {
-            if v == junction_var || left_vars.contains(v) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Detect splittable pattern: single pattern with junction node `c` separating
-/// fixed-length hops and var-length/QPP hops.
-fn detect_junction_split<'a>(pattern: &'a PathPattern) -> Option<JunctionSplit<'a>> {
-    if pattern.nodes.len() < 3
-        || pattern.rels.len() < 2
-        || pattern.is_shortest_path_function
-        || pattern.has_path_name()
-    {
-        return None;
-    }
-    if !pattern.elements.is_empty()
-        && pattern.elements.len() != pattern.nodes.len() + pattern.rels.len()
-    {
-        return None;
-    }
-
-    // Try finding junction node j where one side is purely fixed and the other has var-length.
-    for j in 1..pattern.nodes.len() - 1 {
-        let Some(junction_var) = pattern.nodes[j].variable.as_ref() else {
-            continue;
-        };
-
-        if legs_share_non_junction_vars(pattern, j, junction_var) {
-            continue;
-        }
-
-        let left_fixed = pattern.rels[0..j]
-            .iter()
-            .all(|r| !r.var_length && !r.quantified);
-        let right_has_var = pattern.rels[j..]
-            .iter()
-            .any(|r| r.var_length || r.quantified);
-
-        if left_fixed && right_has_var {
-            return Some(JunctionSplit {
-                index: j,
-                fixed_on_left: true,
-                junction_var,
-            });
-        }
-
-        let left_has_var = pattern.rels[0..j]
-            .iter()
-            .any(|r| r.var_length || r.quantified);
-        let right_fixed = pattern.rels[j..]
-            .iter()
-            .all(|r| !r.var_length && !r.quantified);
-
-        if left_has_var && right_fixed {
-            return Some(JunctionSplit {
-                index: j,
-                fixed_on_left: false,
-                junction_var,
-            });
-        }
-    }
-
-    None
-}
 
 /// Check if relationship types between two legs are explicit, non-empty, and disjoint.
 fn legs_rel_types_disjoint(fixed: &PathPattern, var: &PathPattern) -> bool {
@@ -151,30 +58,23 @@ fn legs_rel_types_disjoint(fixed: &PathPattern, var: &PathPattern) -> bool {
     fixed_types.is_disjoint(&var_types)
 }
 
-/// Check if expression references any variable in `vars`.
 fn expr_references_any(expr: &Expr, vars: &HashSet<String>) -> bool {
     let mut used = HashSet::new();
     crate::eval::expr_vars(expr, &mut used);
     used.iter().any(|v| vars.contains(v))
 }
 
-/// Combine expressions with AND.
-fn combine_and(conjuncts: &[Expr]) -> Option<Expr> {
-    Expr::conjunction(conjuncts.iter().cloned())
-}
-
-/// Check if downstream requires non-junction variables from the var-length leg.
-fn is_multiplicity_downstream_varlen(
-    var_leg: &PathPattern,
+fn is_multiplicity_downstream(
+    build_leg: &PathPattern,
     junction_var: &SmallName,
     conjuncts: &[Expr],
     projection: Option<&SinkProjection<'_>>,
     reduce: Option<&MatchReduce<'_>>,
 ) -> bool {
-    if var_leg.has_path_name() {
+    if build_leg.has_path_name() {
         return false;
     }
-    let internal: HashSet<String> = path_pattern_vars(var_leg)
+    let internal: HashSet<String> = path_pattern_vars(build_leg)
         .filter(|v| *v != junction_var)
         .map(|v| v.to_string())
         .collect();
@@ -185,17 +85,145 @@ fn is_multiplicity_downstream_varlen(
     )
 }
 
-struct VarlenProbeSink<'a, 'c, 'cap, 'tail> {
+/// Charged hash build table keyed by the junction node id, shared across both
+/// build-varlen and build-fixed junction-split orientations.
+struct JunctionBuildTable {
+    multiplicity_only: bool,
+    disjoint_rels: bool,
+    counts: IdMap<NodeId, u64>,
+    by_key: IdMap<NodeId, Vec<(Row, UsedSet)>>,
+    charge: RetainedTotal,
+    build_rows: u64,
+}
+
+impl JunctionBuildTable {
+    fn new(graph: &ExecGraph<'_>, multiplicity_only: bool, disjoint_rels: bool) -> Result<Self> {
+        Ok(Self {
+            multiplicity_only,
+            disjoint_rels,
+            counts: IdMap::default(),
+            by_key: IdMap::default(),
+            charge: graph.retain_bytes(0)?,
+            build_rows: 0,
+        })
+    }
+
+    fn insert(
+        &mut self,
+        graph: &ExecGraph<'_>,
+        key: NodeId,
+        row: Row,
+        used: UsedSet,
+    ) -> Result<()> {
+        self.build_rows += 1;
+        if self.multiplicity_only {
+            let existed = self.counts.contains_key(&key);
+            *self.counts.entry(key).or_default() += 1;
+            if !existed {
+                self.charge
+                    .add_bytes(graph, crate::workspace::map_entries_bytes(1))?;
+            }
+        } else {
+            self.charge.add_row(graph, row.values())?;
+            let existed = self.by_key.contains_key(&key);
+            self.by_key.entry(key).or_default().push((row, used));
+            if !existed {
+                self.charge
+                    .add_bytes(graph, crate::workspace::map_entries_bytes(1))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.build_rows == 0
+    }
+
+    fn distinct_keys(&self) -> Vec<NodeId> {
+        if self.multiplicity_only {
+            self.counts.keys().copied().collect()
+        } else {
+            self.by_key.keys().copied().collect()
+        }
+    }
+
+    fn distinct_len(&self) -> u64 {
+        if self.multiplicity_only {
+            self.counts.len() as u64
+        } else {
+            self.by_key.len() as u64
+        }
+    }
+
+    /// Probe `key` with one matched row from the opposite leg, check relationship
+    /// disjointness, merge bindings, and emit through `tail` into `out`.
+    /// Returns `Ok(true)` when `cap` is now full.
+    fn emit_matches(
+        &self,
+        graph: &ExecGraph<'_>,
+        key: NodeId,
+        probe_row: &Row,
+        rel_disjoint: impl Fn(&UsedSet) -> bool,
+        emit: &mut EmitState<'_, '_, '_>,
+    ) -> Result<bool> {
+        if self.multiplicity_only {
+            if let Some(&count) = self.counts.get(&key) {
+                for _ in 0..count {
+                    if emit.push(graph, probe_row.clone())? {
+                        return Ok(true);
+                    }
+                }
+            }
+        } else if let Some(matching_rows) = self.by_key.get(&key) {
+            for (b_row, b_used) in matching_rows {
+                if !self.disjoint_rels && !rel_disjoint(b_used) {
+                    continue;
+                }
+                let mut merged = probe_row.clone();
+                for (k, v) in b_row.iter() {
+                    if !merged.contains_key(k) {
+                        merged.insert(k.to_string(), v.clone());
+                    }
+                }
+                if emit.push(graph, merged)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Output accumulator shared by both probe sinks, charging every emitted row.
+struct EmitState<'out, 'cap, 'tail> {
+    tail: MatchTail<'tail>,
+    cap: Option<&'out mut MatchCap<'cap>>,
+    out: &'out mut Vec<Row>,
+    out_charge: RetainedTotal,
+}
+
+impl EmitState<'_, '_, '_> {
+    fn push(&mut self, graph: &ExecGraph<'_>, row: Row) -> Result<bool> {
+        if let Some(finished) = self.tail.finish_row(graph, row, self.cap.as_deref_mut())? {
+            self.out_charge.add_row(graph, finished.values())?;
+            self.out.push(finished);
+            if self.halted() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn halted(&self) -> bool {
+        self.cap.as_ref().is_some_and(|c| c.full())
+    }
+}
+
+struct VarlenProbeSink<'a, 'out, 'cap, 'tail> {
     junction_var: &'a SmallName,
     semi_mask: &'a SemiMask,
-    disjoint_rels: bool,
-    multiplicity_only: bool,
-    counts: &'a IdMap<NodeId, u64>,
-    by_key: &'a IdMap<NodeId, Vec<(Row, UsedSet)>>,
-    tail: MatchTail<'tail>,
-    cap: Option<&'c mut MatchCap<'cap>>,
-    out: &'a mut Vec<Row>,
-    out_charge: &'a mut crate::overlay::RetainedTotal,
+    table: &'a JunctionBuildTable,
+    emit: EmitState<'out, 'cap, 'tail>,
 }
 
 impl BindingSink for VarlenProbeSink<'_, '_, '_, '_> {
@@ -204,54 +232,289 @@ impl BindingSink for VarlenProbeSink<'_, '_, '_, '_> {
         if !self.semi_mask.contains(c_id) {
             return Ok(());
         }
-
-        if self.multiplicity_only {
-            if let Some(&count) = self.counts.get(&c_id) {
-                for _ in 0..count {
-                    if let Some(finished) =
-                        self.tail
-                            .finish_row(graph, fixed_row.clone(), self.cap.as_deref_mut())?
-                    {
-                        self.out_charge.add_row(graph, finished.values())?;
-                        self.out.push(finished);
-                        if self.cap.as_ref().is_some_and(|c| c.full()) {
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-        } else if let Some(matching_var_rows) = self.by_key.get(&c_id) {
-            for (v_row, v_used) in matching_var_rows {
-                if !self.disjoint_rels && !used.is_disjoint(v_used) {
-                    continue;
-                }
-                let mut merged = fixed_row.clone();
-                for (k, v) in v_row.iter() {
-                    if !merged.contains_key(k) {
-                        merged.insert(k.to_string(), v.clone());
-                    }
-                }
-                if let Some(finished) =
-                    self.tail
-                        .finish_row(graph, merged, self.cap.as_deref_mut())?
-                {
-                    self.out_charge.add_row(graph, finished.values())?;
-                    self.out.push(finished);
-                    if self.cap.as_ref().is_some_and(|c| c.full()) {
-                        return Ok(());
-                    }
-                }
-            }
-        }
+        let _ = self.table.emit_matches(
+            graph,
+            c_id,
+            &fixed_row,
+            |b_used| used.is_disjoint(b_used),
+            &mut self.emit,
+        )?;
         Ok(())
     }
 
     fn halted(&self) -> bool {
-        self.cap.as_ref().is_some_and(|cap| cap.full())
+        self.emit.halted()
     }
 }
 
-/// Attempt to engage junction-split HashJoin + SemiMask over var-length/NFA leg.
+/// Bundled state for one validated junction-split execution.
+struct JunctionSplitJob<'a, 'cap, 'cap_data, 'proj, 'red> {
+    ctx: ExecCtx<'a>,
+    fixed_leg: PathPattern,
+    var_leg: PathPattern,
+    fixed_on_left: bool,
+    junction_var: &'a SmallName,
+    match_mode: MatchMode,
+    disjoint_rels: bool,
+    conjuncts: Vec<Expr>,
+    fixed_conjuncts: Vec<Expr>,
+    var_conjuncts: Vec<Expr>,
+    cap: Option<&'cap mut MatchCap<'cap_data>>,
+    projection: Option<&'proj SinkProjection<'proj>>,
+    reduce: Option<&'red MatchReduce<'red>>,
+}
+
+impl JunctionSplitJob<'_, '_, '_, '_, '_> {
+    /// Build the selective `fixed_leg` into a charged [`JunctionBuildTable`],
+    /// then stream `var_leg` exclusively from the matched junction nodes.
+    fn exec_build_fixed(mut self, seed_input: &Row, out: &mut Vec<Row>) -> Result<bool> {
+        let unbound = |_: &str| false;
+        if !self.fixed_on_left {
+            if !can_reverse_varlen_leg(&self.var_leg, &unbound) {
+                return Ok(false);
+            }
+            reverse_varlen_leg(&mut self.var_leg);
+        }
+
+        let stats = GraphStats::new(self.ctx.graph.base(), self.ctx.params);
+        let last_fixed = self.fixed_leg.nodes.len() - 1;
+        let est0 = element_estimate(
+            &stats,
+            &self.fixed_leg,
+            &unbound,
+            self.fixed_conjuncts.iter(),
+            0,
+        );
+        let est1 = element_estimate(
+            &stats,
+            &self.fixed_leg,
+            &unbound,
+            self.fixed_conjuncts.iter(),
+            last_fixed,
+        );
+        if est1.rows < est0.rows && relate_planner::can_reverse_path(&self.fixed_leg, &unbound) {
+            relate_planner::reverse_path(&mut self.fixed_leg);
+        }
+
+        let multiplicity_only = self.disjoint_rels
+            && is_multiplicity_downstream(
+                &self.fixed_leg,
+                self.junction_var,
+                &self.conjuncts,
+                self.projection,
+                self.reduce,
+            );
+        let mut table =
+            JunctionBuildTable::new(self.ctx.graph, multiplicity_only, self.disjoint_rels)?;
+
+        let fixed_filters = PathFilters::resolve(self.ctx.graph, &self.fixed_leg, self.match_mode);
+        let fixed_patterns = [self.fixed_leg.clone()];
+        let fixed_scope = match_scope(self.ctx.graph, seed_input, &fixed_patterns);
+        let fixed_residual = Residual {
+            conjuncts: &self.fixed_conjuncts,
+            scope: &fixed_scope,
+        };
+        let junction_var = self.junction_var;
+        let graph = self.ctx.graph;
+        let mut build_sink = |row: Row, used: UsedSet| -> Result<bool> {
+            let key = row_node_id(&row, junction_var);
+            table.insert(graph, key, row, used)?;
+            Ok(false)
+        };
+        let mut build_rider = Rider::Stream(&mut build_sink);
+        let _ = match_one_path(
+            self.ctx,
+            &self.fixed_leg,
+            &fixed_filters,
+            seed_input.clone(),
+            UsedSet::default(),
+            self.match_mode,
+            &fixed_residual,
+            Some(&mut build_rider),
+            MatchTail::Carry,
+        )?;
+
+        #[cfg(test)]
+        super::HASH_JOIN_ENGAGED.with(|c| c.set(c.get() + 1));
+
+        if table.is_empty() {
+            count_hash_join(crate::metrics::HashJoinCounters {
+                build_rows: 0,
+                probe_rows: 0,
+                semi_mask_rejected: 0,
+            });
+            return Ok(true);
+        }
+
+        let junction_ids = table.distinct_keys();
+        let var_filters = PathFilters::resolve(self.ctx.graph, &self.var_leg, self.match_mode);
+        let var_patterns = [self.var_leg.clone()];
+        let mut emit = EmitState {
+            tail: MatchTail::Finish {
+                reduce: self.reduce,
+            },
+            cap: self.cap,
+            out,
+            out_charge: self.ctx.graph.retain_bytes(0)?,
+        };
+        let mut probe_rows: u64 = 0;
+
+        for junction_id in junction_ids {
+            self.ctx.graph.cancel_tick()?;
+            if emit.halted() {
+                break;
+            }
+            let mut seed_row = seed_input.clone();
+            seed_row.insert(
+                self.junction_var.to_string(),
+                self.ctx.graph.node_value(junction_id),
+            );
+            let var_scope = match_scope(self.ctx.graph, &seed_row, &var_patterns);
+            let var_residual = Residual {
+                conjuncts: &self.var_conjuncts,
+                scope: &var_scope,
+            };
+            let mut probe_sink = |v_row: Row, v_used: UsedSet| -> Result<bool> {
+                probe_rows += 1;
+                table.emit_matches(
+                    graph,
+                    junction_id,
+                    &v_row,
+                    |f_used| v_used.is_disjoint(f_used),
+                    &mut emit,
+                )
+            };
+            let mut probe_rider = Rider::Stream(&mut probe_sink);
+            let _ = match_one_path(
+                self.ctx,
+                &self.var_leg,
+                &var_filters,
+                seed_row,
+                UsedSet::default(),
+                self.match_mode,
+                &var_residual,
+                Some(&mut probe_rider),
+                MatchTail::Carry,
+            )?;
+        }
+
+        count_hash_join(crate::metrics::HashJoinCounters {
+            build_rows: table.build_rows,
+            probe_rows,
+            semi_mask_rejected: 0,
+        });
+        Ok(true)
+    }
+
+    /// Build `var_leg` into a charged [`JunctionBuildTable`] + [`SemiMask`],
+    /// then stream `fixed_leg` over `rows` probing the table.
+    fn exec_build_varlen(self, rows: &[Row], out: &mut Vec<Row>) -> Result<bool> {
+        let fixed_filters = PathFilters::resolve(self.ctx.graph, &self.fixed_leg, self.match_mode);
+        let PathFilters::Classic { rels, plans } = &fixed_filters else {
+            return Ok(false);
+        };
+
+        let multiplicity_only = self.disjoint_rels
+            && is_multiplicity_downstream(
+                &self.var_leg,
+                self.junction_var,
+                &self.conjuncts,
+                self.projection,
+                self.reduce,
+            );
+        let mut table =
+            JunctionBuildTable::new(self.ctx.graph, multiplicity_only, self.disjoint_rels)?;
+
+        let var_filters = PathFilters::resolve(self.ctx.graph, &self.var_leg, self.match_mode);
+        let var_patterns = [self.var_leg.clone()];
+        let var_scope = match_scope(self.ctx.graph, &Row::new(), &var_patterns);
+        let var_residual = Residual {
+            conjuncts: &self.var_conjuncts,
+            scope: &var_scope,
+        };
+        let junction_var = self.junction_var;
+        let graph = self.ctx.graph;
+        let mut build_sink = |row: Row, used: UsedSet| -> Result<bool> {
+            let key = row_node_id(&row, junction_var);
+            table.insert(graph, key, row, used)?;
+            Ok(false)
+        };
+        let mut build_rider = Rider::Stream(&mut build_sink);
+        let _ = match_one_path(
+            self.ctx,
+            &self.var_leg,
+            &var_filters,
+            Row::new(),
+            UsedSet::default(),
+            self.match_mode,
+            &var_residual,
+            Some(&mut build_rider),
+            MatchTail::Carry,
+        )?;
+
+        if table.is_empty() {
+            count_hash_join(crate::metrics::HashJoinCounters {
+                build_rows: 0,
+                probe_rows: rows.len() as u64,
+                semi_mask_rejected: 0,
+            });
+            return Ok(true);
+        }
+
+        #[cfg(test)]
+        super::HASH_JOIN_ENGAGED.with(|c| c.set(c.get() + 1));
+
+        let ids = table.distinct_keys();
+        let semi_mask = Rc::new(SemiMask::from_rows(&ids, |id| **id)?);
+
+        let fixed_patterns = [self.fixed_leg.clone()];
+        let fixed_scope = match_scope(self.ctx.graph, &Row::new(), &fixed_patterns);
+        let fixed_residual = Residual {
+            conjuncts: &self.fixed_conjuncts,
+            scope: &fixed_scope,
+        };
+
+        let mut sink = VarlenProbeSink {
+            junction_var: self.junction_var,
+            semi_mask: &semi_mask,
+            table: &table,
+            emit: EmitState {
+                tail: MatchTail::Finish {
+                    reduce: self.reduce,
+                },
+                cap: self.cap,
+                out,
+                out_charge: self.ctx.graph.retain_bytes(0)?,
+            },
+        };
+
+        for row in rows {
+            self.ctx.graph.cancel_tick()?;
+            if sink.halted() {
+                break;
+            }
+            match_resolved_path(
+                self.ctx,
+                &self.fixed_leg,
+                rels,
+                plans,
+                &fixed_residual,
+                row.clone(),
+                UsedSet::default(),
+                &mut sink,
+            )?;
+        }
+
+        count_hash_join(crate::metrics::HashJoinCounters {
+            build_rows: table.distinct_len(),
+            probe_rows: rows.len() as u64,
+            semi_mask_rejected: semi_mask.rejected(),
+        });
+        Ok(true)
+    }
+}
+
+/// Attempt to engage junction-split HashJoin + SemiMask over a mixed fixed+varlen pattern.
 pub(crate) fn try_junction_split_hash_join(
     ctx: ExecCtx<'_>,
     rows: &[Row],
@@ -259,6 +522,7 @@ pub(crate) fn try_junction_split_hash_join(
     cap: Option<&mut MatchCap<'_>>,
     projection: Option<&SinkProjection<'_>>,
     reduce: Option<&MatchReduce<'_>>,
+    planned_strategy: Option<MatchStrategy>,
 ) -> Result<Option<Vec<Row>>> {
     let MatchClauseInputs {
         optional,
@@ -291,36 +555,11 @@ pub(crate) fn try_junction_split_hash_join(
         return Ok(None);
     };
 
-    let j = split.index;
-    let fixed_on_left = split.fixed_on_left;
-    let junction_var = split.junction_var;
-
-    let mut fixed_leg = pattern.clone();
-    let mut var_leg = pattern.clone();
-    fixed_leg.variable = None;
-    fixed_leg.subpath_variable = None;
-    var_leg.variable = None;
-    var_leg.subpath_variable = None;
-
-    if fixed_on_left {
-        fixed_leg.nodes = pattern.nodes[0..=j].to_vec();
-        fixed_leg.rels = pattern.rels[0..j].to_vec();
-        var_leg.nodes = pattern.nodes[j..].to_vec();
-        var_leg.rels = pattern.rels[j..].to_vec();
-        if !pattern.elements.is_empty() {
-            fixed_leg.elements.truncate(2 * j + 1);
-            var_leg.elements.drain(0..2 * j);
-        }
-    } else {
-        fixed_leg.nodes = pattern.nodes[j..].to_vec();
-        fixed_leg.rels = pattern.rels[j..].to_vec();
-        var_leg.nodes = pattern.nodes[0..=j].to_vec();
-        var_leg.rels = pattern.rels[0..j].to_vec();
-        if !pattern.elements.is_empty() {
-            var_leg.elements.truncate(2 * j + 1);
-            fixed_leg.elements.drain(0..2 * j);
-        }
-    }
+    let junction_var = pattern.nodes[split.index]
+        .variable
+        .as_ref()
+        .expect("detect_junction_split guarantees a named junction node");
+    let (fixed_leg, var_leg) = split_junction_legs(pattern, split);
 
     let fixed_vars: HashSet<String> = path_pattern_vars(&fixed_leg)
         .filter(|v| *v != junction_var)
@@ -331,16 +570,17 @@ pub(crate) fn try_junction_split_hash_join(
         .map(|v| v.to_string())
         .collect();
 
-    let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
+    if junction_legs_have_cross_inline_refs(&fixed_leg, &var_leg, &fixed_vars, &var_vars) {
+        return Ok(None);
+    }
 
-    // Soundness guard: var_leg predicates must not reference variables from fixed_leg (except junction_var).
+    let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
     for c in &conjuncts {
         if expr_references_any(c, &var_vars) && expr_references_any(c, &fixed_vars) {
             return Ok(None);
         }
     }
 
-    // Check if input rows bind any variable internal to var_leg or fixed_leg.
     for r in rows {
         for v in &var_vars {
             if r.get_name(&SmallName::from(v.as_str())).is_some() {
@@ -349,17 +589,6 @@ pub(crate) fn try_junction_split_hash_join(
         }
     }
 
-    #[cfg(test)]
-    let forced = super::HASH_JOIN_FORCED.with(std::cell::Cell::get);
-    #[cfg(not(test))]
-    let forced = false;
-
-    // Engagement condition: sufficient rows, or forced test
-    if !forced && rows.len() < min_side_rows() {
-        return Ok(None);
-    }
-
-    // Partition conjuncts into var-leg and fixed-leg conjuncts.
     let var_conjuncts: Vec<Expr> = conjuncts
         .iter()
         .filter(|c| !expr_references_any(c, &fixed_vars))
@@ -370,146 +599,45 @@ pub(crate) fn try_junction_split_hash_join(
         .filter(|c| !expr_references_any(c, &var_vars))
         .cloned()
         .collect();
-
-    let var_where = combine_and(&var_conjuncts);
-    let fixed_where = combine_and(&fixed_conjuncts);
-
     let disjoint_rels = legs_rel_types_disjoint(&fixed_leg, &var_leg);
-    let multiplicity_only = disjoint_rels
-        && is_multiplicity_downstream_varlen(
-            &var_leg,
-            junction_var,
-            &conjuncts,
-            projection,
-            reduce,
-        );
 
-    // Decline early if fixed_leg is not Classic, avoiding wasted var_leg evaluation.
-    let fixed_filters = PathFilters::resolve(ctx.graph, &fixed_leg, match_mode);
-    let PathFilters::Classic { rels, plans } = &fixed_filters else {
-        return Ok(None);
-    };
-
-    // Evaluate var_leg once into BuildTable keyed on junction_var.
-    let var_filters = PathFilters::resolve(ctx.graph, &var_leg, match_mode);
-    let var_patterns = [var_leg.clone()];
-    let var_scope = match_scope(ctx.graph, &Row::new(), &var_patterns);
-    let var_conjuncts_owned = var_where
-        .as_ref()
-        .map(flatten_and_owned)
-        .unwrap_or_default();
-    let var_residual = Residual {
-        conjuncts: &var_conjuncts_owned,
-        scope: &var_scope,
-    };
-    let var_rows = match_one_path(
+    let job = JunctionSplitJob {
         ctx,
-        &var_leg,
-        &var_filters,
-        Row::new(),
-        UsedSet::default(),
+        fixed_leg,
+        var_leg,
+        fixed_on_left: split.fixed_on_left,
+        junction_var,
         match_mode,
-        &var_residual,
-        None,
-        MatchTail::Carry,
-    )?;
+        disjoint_rels,
+        conjuncts,
+        fixed_conjuncts,
+        var_conjuncts,
+        cap,
+        projection,
+        reduce,
+    };
 
-    if var_rows.is_empty() {
-        count_hash_join(crate::metrics::HashJoinCounters {
-            build_rows: 0,
-            probe_rows: rows.len() as u64,
-            semi_mask_rejected: 0,
-        });
-        return Ok(Some(Vec::new()));
+    let planner_selected = planned_strategy == Some(MatchStrategy::HashJoinJunctionSplit);
+    if planner_selected
+        && rows.len() == 1
+        && rows[0].get_name(junction_var).is_none()
+        && !fixed_vars
+            .iter()
+            .any(|v| rows[0].get_name(&SmallName::from(v.as_str())).is_some())
+    {
+        let mut out = Vec::new();
+        return Ok(job.exec_build_fixed(&rows[0], &mut out)?.then_some(out));
     }
 
     #[cfg(test)]
-    super::HASH_JOIN_ENGAGED.with(|c| c.set(c.get() + 1));
+    let forced = super::HASH_JOIN_FORCED.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let forced = false;
 
-    let mut counts: IdMap<NodeId, u64> = IdMap::default();
-    let mut by_key: IdMap<NodeId, Vec<(Row, UsedSet)>> = IdMap::default();
-    let mut charge = ctx.graph.retain_bytes(0)?;
-
-    for (r, u) in var_rows {
-        let node_id = row_node_id(&r, junction_var);
-        if multiplicity_only {
-            let existed = counts.contains_key(&node_id);
-            *counts.entry(node_id).or_default() += 1;
-            if !existed {
-                charge.add_bytes(ctx.graph, crate::workspace::map_entries_bytes(1))?;
-            }
-        } else {
-            charge.add_row(ctx.graph, r.values())?;
-            let existed = by_key.contains_key(&node_id);
-            by_key.entry(node_id).or_default().push((r, u));
-            if !existed {
-                charge.add_bytes(ctx.graph, crate::workspace::map_entries_bytes(1))?;
-            }
-        }
+    if !forced && rows.len() < min_side_rows() {
+        return Ok(None);
     }
 
-    let ids: Vec<NodeId> = if multiplicity_only {
-        counts.keys().copied().collect()
-    } else {
-        by_key.keys().copied().collect()
-    };
-    let semi_mask = Rc::new(SemiMask::from_rows(&ids, |id| **id)?);
-
-    // Stream fixed_leg with SemiMask filtering junction_var directly into VarlenProbeSink.
-    let fixed_patterns = [fixed_leg.clone()];
-    let fixed_scope = match_scope(ctx.graph, &Row::new(), &fixed_patterns);
-    let fixed_conjuncts_owned = fixed_where
-        .as_ref()
-        .map(flatten_and_owned)
-        .unwrap_or_default();
-    let fixed_residual = Residual {
-        conjuncts: &fixed_conjuncts_owned,
-        scope: &fixed_scope,
-    };
-
-    let tail = MatchTail::Finish { reduce };
     let mut out = Vec::new();
-    let mut out_charge = ctx.graph.retain_bytes(0)?;
-
-    let mut sink = VarlenProbeSink {
-        junction_var,
-        semi_mask: &semi_mask,
-        disjoint_rels,
-        multiplicity_only,
-        counts: &counts,
-        by_key: &by_key,
-        tail,
-        cap,
-        out: &mut out,
-        out_charge: &mut out_charge,
-    };
-
-    for row in rows {
-        ctx.graph.cancel_tick()?;
-        if sink.halted() {
-            break;
-        }
-        match_resolved_path(
-            ctx,
-            &fixed_leg,
-            rels,
-            plans,
-            &fixed_residual,
-            row.clone(),
-            UsedSet::default(),
-            &mut sink,
-        )?;
-    }
-
-    count_hash_join(crate::metrics::HashJoinCounters {
-        build_rows: if multiplicity_only {
-            counts.len() as u64
-        } else {
-            by_key.len() as u64
-        },
-        probe_rows: rows.len() as u64,
-        semi_mask_rejected: semi_mask.rejected(),
-    });
-
-    Ok(Some(out))
+    Ok(job.exec_build_varlen(rows, &mut out)?.then_some(out))
 }
