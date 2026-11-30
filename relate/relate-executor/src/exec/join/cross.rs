@@ -11,6 +11,7 @@ use std::rc::Rc;
 use relate_core::Result;
 use relate_ir::{path_pattern_vars, Expr, MatchMode, PathPattern};
 use relate_names::SmallName;
+use relate_planner::Basis;
 
 use crate::ctx::ExecCtx;
 use crate::exec::match_clause::MatchClauseInputs;
@@ -18,21 +19,38 @@ use crate::exec::sink::SinkProjection;
 use crate::hash_seed::IdMap;
 use crate::overlay::ExecGraph;
 use crate::pattern_walk::{node_candidates, LadderArm, UsedRels, WalkLadder};
-use crate::row::{row_bound, Row};
+use crate::row::Row;
 
-use super::expand::{match_node, PathMatch};
-use super::far_probe::FarProbe;
-use super::graph_stats::{element_estimate, GraphStats};
-use super::hash_join::{min_side_rows, try_row_join_key, try_row_node_id, JoinKey};
-use super::one_path::PathFilters;
-use super::pattern_policies::{MatchReduce, MatchTail, ReduceSink};
-use super::predicate_spec;
-use super::profiling::count_hash_join;
-use super::pushdown::{flatten_and_owned, residual_ok, MatchCap, Residual};
-use super::rel_seek::{first_rel_seek, RelSeek};
-use super::rider::BindingSink;
+use crate::exec::expand::{match_node, PathMatch};
+use crate::exec::far_probe::FarProbe;
+use crate::exec::graph_stats::{element_estimate, GraphStats};
+use crate::exec::one_path::PathFilters;
+use crate::exec::pattern_policies::{MatchReduce, MatchTail};
+use crate::exec::predicate_spec;
+use crate::exec::profiling::count_hash_join;
+use crate::exec::pushdown::{flatten_and_owned, residual_ok, MatchCap, Residual};
+use crate::exec::rel_seek::{first_rel_seek, RelSeek};
+use crate::exec::rider::BindingSink;
+use crate::exec::WalkTallies;
+
+use super::index::JoinKey;
 use super::semi_mask::SemiMask;
-use super::WalkTallies;
+use super::{
+    downstream_projection, internal_vars_unused_downstream, min_side_rows, try_row_join_key,
+    try_row_node_id,
+};
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SearchEnd {
+    Start,
+    End,
+}
+
+impl SearchEnd {
+    fn should_reverse(self) -> bool {
+        matches!(self, Self::End)
+    }
+}
 
 /// Detect cross-clause hash-join applicability: `rows` binds one or more node variables
 /// in `patterns`, with no rel variable intersection and supported pattern shapes.
@@ -117,18 +135,17 @@ pub(crate) fn cross_clause_hash_join_eligible_and_pays(
     if rows.len() < min_side_rows() {
         return false;
     }
-    if cross_clause_applies(
+    let Some(shared_vars) = cross_clause_applies(
         patterns,
         MatchMode::DifferentRelationships,
         rows,
         where_clause,
-    )
-    .is_none()
-    {
+    ) else {
         return false;
-    }
+    };
+    let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
     let exec_ctx = ExecCtx::new(graph, params);
-    cross_clause_hash_join_pays(exec_ctx, patterns, rows.len())
+    evaluate_cross_clause_cost(exec_ctx, &patterns[0], &shared_vars, &conjuncts, rows.len()).1
 }
 
 fn per_row_expand_cost(pat: &PathPattern, stats: &GraphStats<'_>) -> u64 {
@@ -140,24 +157,51 @@ fn per_row_expand_cost(pat: &PathPattern, stats: &GraphStats<'_>) -> u64 {
     deg.max(1) as u64
 }
 
-/// Cost gate: cross-clause hash join pays when pattern evaluation cost + row stream
-/// beats nested-loop expansion per row.
-fn cross_clause_hash_join_pays(
+/// Evaluate endpoint estimates once: returns `(cheapest_end, pays)` where
+/// `cheapest_end` is the cheaper endpoint to start scanning from and `pays` is
+/// whether a selective unshared end beats nested-loop expansion.
+fn evaluate_cross_clause_cost(
     ctx: ExecCtx<'_>,
-    patterns: &[PathPattern],
+    pat: &PathPattern,
+    shared_vars: &[&SmallName],
+    conjuncts: &[Expr],
     row_count: usize,
-) -> bool {
-    let pat = &patterns[0];
+) -> (SearchEnd, bool) {
     let stats = GraphStats::new(ctx.graph.base(), ctx.params);
     let per_row = per_row_expand_cost(pat, &stats);
     let nested_cost = per_row.saturating_mul(row_count as u64);
+
     let unbound = |_: &str| false;
-    let ends = [0, pat.nodes.len().saturating_sub(1)];
-    let [first, second] =
-        ends.map(|end| element_estimate(&stats, pat, &unbound, std::iter::empty(), end));
-    let full = first.cheaper(second);
-    let hash_join_cost = full.rows.saturating_add(row_count as u64);
-    hash_join_cost <= nested_cost
+    let last = pat.nodes.len() - 1;
+    let [est0, est1] =
+        [0, last].map(|end| element_estimate(&stats, pat, &unbound, conjuncts.iter(), end));
+
+    let can_reverse = relate_planner::can_reverse_path(pat, &unbound);
+    let cheapest_end = if can_reverse && est1.rows < est0.rows {
+        SearchEnd::End
+    } else {
+        SearchEnd::Start
+    };
+
+    let is_shared_0 = pat.nodes[0]
+        .variable
+        .as_ref()
+        .is_some_and(|v| shared_vars.contains(&v));
+    let is_shared_1 = pat.nodes[last]
+        .variable
+        .as_ref()
+        .is_some_and(|v| shared_vars.contains(&v));
+
+    let unshared_selective = [(!is_shared_0, est0), (can_reverse && !is_shared_1, est1)]
+        .into_iter()
+        .filter(|(eligible, est)| *eligible && !matches!(est.basis, Basis::Rank))
+        .map(|(_, est)| est)
+        .reduce(|a, b| a.cheaper(b));
+
+    let pays = unshared_selective
+        .is_some_and(|est| est.rows.saturating_add(row_count as u64) <= nested_cost);
+
+    (cheapest_end, pays)
 }
 
 /// Check if pattern-internal variables are unused downstream, allowing `BuildTable::Multiplicity`.
@@ -182,33 +226,11 @@ fn is_multiplicity_downstream(
             }
         }
     }
-    if internal.is_empty() {
-        return true;
-    }
-    if projection.is_none() && reduce.is_none() {
-        return false;
-    }
-
-    let mut used = HashSet::new();
-    for c in conjuncts {
-        crate::eval::expr_vars(c, &mut used);
-    }
-    if let Some(proj) = projection {
-        super::pushdown::projection_needs(proj.fields(), &mut used);
-    }
-    if let Some(r) = reduce {
-        match &r.sink {
-            ReduceSink::Filter => return false,
-            ReduceSink::Fold(_) => return false,
-            ReduceSink::Project(proj) => {
-                if let Some(w) = r.where_clause {
-                    crate::eval::expr_vars(w, &mut used);
-                }
-                super::pushdown::projection_needs(proj.fields(), &mut used);
-            }
-        }
-    }
-    !used.iter().any(|v| internal.contains(v))
+    internal_vars_unused_downstream(
+        &internal,
+        conjuncts,
+        downstream_projection(projection, reduce),
+    )
 }
 
 struct CrossBuildSink<'a> {
@@ -276,7 +298,7 @@ pub(crate) fn try_cross_clause_hash_join(
     }
 
     #[cfg(test)]
-    if super::hash_join::HASH_JOIN_DISABLED.with(std::cell::Cell::get) {
+    if super::HASH_JOIN_DISABLED.with(std::cell::Cell::get) {
         return Ok(None);
     }
 
@@ -285,7 +307,7 @@ pub(crate) fn try_cross_clause_hash_join(
     };
 
     #[cfg(test)]
-    let forced = super::hash_join::HASH_JOIN_FORCED.with(std::cell::Cell::get);
+    let forced = super::HASH_JOIN_FORCED.with(std::cell::Cell::get);
     #[cfg(not(test))]
     let forced = false;
 
@@ -295,7 +317,9 @@ pub(crate) fn try_cross_clause_hash_join(
 
     let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
     let primary_var = shared_vars[0];
-    if !forced && !cross_clause_hash_join_pays(ctx, patterns, rows.len()) {
+    let (search_end, pays) =
+        evaluate_cross_clause_cost(ctx, &patterns[0], &shared_vars, &conjuncts, rows.len());
+    if !forced && !pays {
         return Ok(None);
     }
 
@@ -304,27 +328,32 @@ pub(crate) fn try_cross_clause_hash_join(
         |&id| id,
     )?);
 
+    let mut pat = patterns[0].clone();
+    if search_end.should_reverse() {
+        relate_planner::reverse_path(&mut pat);
+    }
+
     let empty_row = Row::new();
-    let scope = super::pushdown::match_scope(ctx.graph, &empty_row, patterns);
+    let scope =
+        crate::exec::pushdown::match_scope(ctx.graph, &empty_row, std::slice::from_ref(&pat));
     let residual = Residual {
         conjuncts: &conjuncts,
         scope: &scope,
     };
 
-    let p = &patterns[0];
-    let filters = PathFilters::resolve(ctx.graph, p, match_mode);
+    let filters = PathFilters::resolve(ctx.graph, &pat, match_mode);
     let rel_filters = match filters {
         PathFilters::Classic { rels, .. } => rels,
         PathFilters::Gpm { .. } => return Ok(None),
     };
 
-    let mut probe = FarProbe::prepare(ctx.graph, p, &empty_row, ctx.params, &residual);
-    probe.install_semi_mask((*primary_var).clone(), Rc::clone(&semi_mask));
+    let mut probe = FarProbe::prepare(ctx.graph, &pat, &empty_row, ctx.params, &residual);
+    probe.install_semi_mask(primary_var.clone(), Rc::clone(&semi_mask));
 
     let seek = match rel_filters.first() {
         Some(filter) => first_rel_seek(
             ctx.graph,
-            p,
+            &pat,
             &filter.types,
             &empty_row,
             ctx.params,
@@ -347,33 +376,17 @@ pub(crate) fn try_cross_clause_hash_join(
         }
     };
 
-    let (start_k, arm) = if forced_cand.is_none() && rel_seek.is_none() {
-        match super::pivot::choose_start(
-            ctx.graph,
-            p,
-            &empty_row,
-            ctx.params,
-            residual.conjuncts,
-            &RelSeek::Decline,
-        ) {
-            Some(crate::pattern_walk::Selection::Cheapest(k)) => (k, LadderArm::Cheapest(k)),
-            _ => (0, LadderArm::Cheapest(0)),
-        }
-    } else {
-        (0, LadderArm::Cheapest(0))
-    };
-
     let ladder = WalkLadder::new(
         &ctx.graph.seat_prefixes(),
         &empty_row,
-        p,
-        arm,
-        p.has_path_name(),
+        &pat,
+        LadderArm::Cheapest(0),
+        pat.has_path_name(),
     );
-    let entry_bound = row_bound(&empty_row);
+    let entry_bound = crate::row::row_bound(&empty_row);
     let spec = predicate_spec::WalkSpec::compile(
         ctx.graph,
-        p,
+        &pat,
         ctx.params,
         residual.conjuncts,
         &entry_bound,
@@ -383,19 +396,19 @@ pub(crate) fn try_cross_clause_hash_join(
         Some(anchor) => vec![anchor],
         None => node_candidates(
             ctx.graph,
-            &p.nodes[start_k],
+            &pat.nodes[0],
             &empty_row,
             ctx.params,
             residual.conjuncts,
         )?,
     };
 
-    if p.nodes[start_k].variable.as_ref() == Some(primary_var) {
+    if pat.nodes[0].variable.as_ref() == Some(primary_var) {
         candidates.retain(|&id| semi_mask.contains(id));
     }
 
     #[cfg(test)]
-    super::hash_join::HASH_JOIN_ENGAGED.with(|c| c.set(c.get() + 1));
+    super::HASH_JOIN_ENGAGED.with(|c| c.set(c.get() + 1));
 
     let multiplicity_only =
         is_multiplicity_downstream(patterns, &shared_vars, &conjuncts, projection, reduce);
@@ -413,7 +426,7 @@ pub(crate) fn try_cross_clause_hash_join(
     let tallies = WalkTallies::default();
     let pm = PathMatch {
         graph: ctx.graph,
-        path: p,
+        path: &pat,
         params: ctx.params,
         residual: &residual,
         probe: &probe,
@@ -426,59 +439,14 @@ pub(crate) fn try_cross_clause_hash_join(
 
     for cand in candidates {
         ctx.graph.cancel_tick()?;
-        if start_k == 0 {
-            match_node(
-                &pm,
-                0,
-                empty_row.clone(),
-                UsedRels::default(),
-                Some(cand),
-                &mut build_sink,
-            )?;
-        } else {
-            let k = start_k;
-            let np = &p.nodes[k];
-            let gate = spec.gate_spec(np, &empty_row);
-            if !predicate_spec::candidate_ok(ctx.graph, gate, cand)? {
-                continue;
-            }
-            if !predicate_spec::admit(ctx.graph, gate, cand, np, &empty_row, ctx.params)? {
-                continue;
-            }
-            let mut row2 = empty_row.clone();
-            let node_rung = &ladder.node[k];
-            if !crate::pattern_walk::bind_pattern_node(
-                ctx.graph,
-                &mut row2,
-                np,
-                cand,
-                k,
-                p.has_path_name(),
-                node_rung,
-            ) {
-                continue;
-            }
-            let ready = super::pushdown::ready_conjuncts(
-                &residual,
-                &empty_row,
-                np.variable.as_ref(),
-                spec.settled_conjuncts(),
-            );
-            if !super::pushdown::conjuncts_hold(ctx.graph, &row2, &ready, ctx.params)? {
-                continue;
-            }
-            crate::ctx::phase_walk(|| {
-                super::pivot::match_backward(
-                    &pm,
-                    k,
-                    k,
-                    cand,
-                    row2,
-                    UsedRels::default(),
-                    &mut build_sink,
-                )
-            })?;
-        }
+        match_node(
+            &pm,
+            0,
+            empty_row.clone(),
+            UsedRels::default(),
+            Some(cand),
+            &mut build_sink,
+        )?;
     }
 
     count_hash_join(crate::metrics::HashJoinCounters {

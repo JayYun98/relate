@@ -37,6 +37,12 @@ fn orientation_locked(path: &PathPattern) -> bool {
             .any(|rel| rel.var_length && rel.variable.is_some())
 }
 
+/// True when `path` may be reversed without changing query semantics or
+/// element-predicate evaluation order under `bound`.
+pub fn can_reverse_path(path: &PathPattern, bound: Bound<'_>) -> bool {
+    !orientation_locked(path) && reversal_safe(path, bound)
+}
+
 /// The reversal's evaluation-order gate — the planner-side twin of the
 /// executor's `pattern_self_contained` (ADR-0350): the forward walk binds a
 /// pattern's elements left to right, so an element's predicate may legally
@@ -423,10 +429,10 @@ fn choose_orientation(
     // it. Beyond that, an orientation is forced exactly when only one
     // endpoint is bound — seed from the bound end.
     let forced = match (path.nodes.first(), path.nodes.last()) {
-        (Some(first), Some(last)) if !orientation_locked(path) => {
+        (Some(first), Some(last)) if can_reverse_path(path, bound) => {
             let first_bound = endpoint_bound(first, bound);
             let last_bound = endpoint_bound(last, bound);
-            if !reversal_safe(path, bound) || (first_bound && !last_bound) {
+            if first_bound && !last_bound {
                 Some(false)
             } else if last_bound && !first_bound {
                 Some(true)
@@ -461,7 +467,9 @@ fn pattern_touches(path: &PathPattern, bound: Bound<'_>) -> bool {
     relate_ir::path_pattern_vars(path).any(|var| var.with_str(|text| bound(text)))
 }
 
-fn reverse_path(path: &mut PathPattern) {
+/// Reverse a linear path pattern in place, flipping its node/relationship
+/// sequence and relationship directions.
+pub fn reverse_path(path: &mut PathPattern) {
     path.nodes.reverse();
     path.rels.reverse();
     for rel in &mut path.rels {

@@ -33,10 +33,8 @@ use crate::QueryResult;
 
 use super::super::take_frontier_counters;
 use super::frontier_run::single_quantified;
-use super::{
-    take_kernel_engagements, with_frontier_disabled, with_frontier_table_budget,
-    with_kernels_disabled,
-};
+use super::{with_frontier_disabled, with_frontier_table_budget};
+use crate::exec::kernels::{take_kernel_engagements, with_kernels_disabled};
 use crate::frontier_decline::FrontierRunDecline;
 
 /// A small undirected `LINK` ring (the `gpm/emit_tests` fixture's shape):
@@ -45,7 +43,7 @@ use crate::frontier_decline::FrontierRunDecline;
 /// enough (12 rels) that the stood-down DFS's full trail enumeration
 /// still finishes, so the differential can run the unbounded spelling
 /// both ways. `pub(super)`: the statement differential's ring pins.
-pub(super) fn ring_graph() -> Graph {
+pub(crate) fn ring_graph() -> Graph {
     let b = Builder::new();
     let n: Vec<_> = (0..6).map(|i| b.node(&format!("n{i}"), &["Geo"])).collect();
     for i in 0..6 {
