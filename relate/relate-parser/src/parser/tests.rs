@@ -18,6 +18,7 @@ mod label_expressions;
 mod let_filter;
 mod literals;
 mod match_mode;
+mod merge;
 mod next;
 mod patterns;
 mod qpp;
