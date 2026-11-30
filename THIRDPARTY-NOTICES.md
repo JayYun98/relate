@@ -172,7 +172,7 @@ Used by 241 crates:
 - regex-automata 0.4.18 (https://github.com/rust-lang/regex)
 - regex-syntax 0.8.11 (https://github.com/rust-lang/regex)
 - relate 1.4.1 (https://github.com/relatedb/relate)
-  - Copyright 2026 The Relate Authors
+  - Copyright 2026 Neo4j, Inc.
 - relate-arrow 1.4.1
 - relate-auth 1.4.1 (https://github.com/relatedb/relate)
 - relate-bolt 1.4.1
@@ -198,7 +198,7 @@ Used by 241 crates:
 - relate-parser 1.4.1 (https://github.com/relatedb/relate)
 - relate-planner 1.4.1 (https://github.com/relatedb/relate)
 - relate-python 1.4.1
-  - Copyright 2026 The Relate Authors
+  - Copyright 2026 Neo4j, Inc.
 - relate-serve 1.4.1 (https://github.com/relatedb/relate)
 - relate-splitter 1.4.1 (https://github.com/relatedb/relate)
 - relate-storage 1.4.1 (https://github.com/relatedb/relate)
