@@ -147,7 +147,12 @@ pub(crate) fn oriented_start(rp: &RelPattern, start: NodeId, end: NodeId) -> Opt
 /// enumeration-filtered (the LABS-161 rel seek, which can point at a
 /// since-deleted rel) spells its own miss handling — `SeekedRel::Gone`.
 pub(crate) fn expect_enumerated_candidate<T>(candidate: Option<T>, id: i64) -> T {
-    candidate.unwrap_or_else(|| panic!("enumerated candidate {id} vanished from the read snapshot"))
+    candidate.unwrap_or_else(|| vanished_enumerated_candidate(id))
+}
+
+/// The one spelling of the enumerated-candidate invariant's panic.
+fn vanished_enumerated_candidate(id: i64) -> ! {
+    panic!("enumerated candidate {id} vanished from the read snapshot")
 }
 
 /// The one SEARCH index resolution (stellar round 3, std-6): the schema
@@ -217,6 +222,42 @@ pub(crate) fn ranked_candidates(
         .collect()
 }
 
+/// The presence invariant of an enumerated node: the enumeration named it,
+/// so it must exist in the read snapshot — the shared panic, without
+/// fetching the record.
+fn expect_enumerated_node(graph: &ExecGraph<'_>, id: NodeId) {
+    if !graph.node_exists(id) {
+        vanished_enumerated_candidate(id);
+    }
+}
+
+/// One property of an enumerated node, by a single-key read. `None` only
+/// for a genuinely absent key: a node the enumeration named that has
+/// vanished from the read snapshot is an invariant violation, as
+/// [`index_population`]'s record read treats it.
+pub(crate) fn enumerated_node_prop(graph: &ExecGraph<'_>, id: NodeId, key: &str) -> Option<Value> {
+    let value = graph.node_prop(id, key);
+    if value.is_none() {
+        expect_enumerated_node(graph, id);
+    }
+    value
+}
+
+/// The node arm's enumeration alone — the exact per-label ids, sorted and
+/// deduplicated (the multi-label index is the union) — for a scan that
+/// reads one property per id instead of materializing every node's full
+/// map ([`index_population`] is this plus the record reads).
+pub(crate) fn node_population_ids(graph: &ExecGraph<'_>, detail: &IndexDetailSpec) -> Vec<NodeId> {
+    let mut ids: Vec<NodeId> = detail
+        .labels
+        .iter()
+        .flat_map(|label| graph.live_node_ids_with_label(label))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 /// One FULLTEXT/VECTOR index's entity population: every live entity the
 /// index covers as `(id, properties)` — the population half of the shared
 /// scan contract (the vector and fulltext scans both read it). It carries
@@ -254,14 +295,8 @@ pub(crate) fn index_population(
             })
             .collect()
     } else {
-        let mut ids: Vec<NodeId> = detail
-            .labels
-            .iter()
-            .flat_map(|label| graph.live_node_ids_with_label(label))
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        ids.into_iter()
+        node_population_ids(graph, detail)
+            .into_iter()
             .map(|id| {
                 let node = expect_enumerated_candidate(graph.node(id), id);
                 (id, Arc::clone(&node.properties))
@@ -312,16 +347,16 @@ impl PartialOrd for Ranked {
     }
 }
 
-/// What [`TopWindow`] does with a candidate: the admission decision
-/// (`None` drops it), so [`TopWindow::push`] enacts the decision instead
-/// of re-deriving it, and a scan can pre-gate per-candidate work on
-/// [`TopWindow::admits`] (ADR-0705's filter reads).
+/// What [`TopWindow`] does with a candidate, carrying the candidate it was
+/// decided for (`None` from `admission_for` drops it): the decision is
+/// enacted instead of re-derived, and [`TopWindow::push_if_passes`] pre-gates
+/// per-candidate work on it (ADR-0705's filter reads).
 enum Admission {
     /// Room in the window: append.
-    Append,
+    Append(Ranked),
     /// Window full and the candidate beats the worst retained entry:
     /// replace it.
-    Replace,
+    Replace(Ranked),
 }
 
 /// ADR-0256: the bounded top-k collector for the indexed scans — the one
@@ -360,35 +395,56 @@ impl TopWindow {
     /// beats the worst retained entry; equal `(score, id)` pairs never
     /// displace each other, and ids are unique per candidate so an
     /// equal-ranked push is always the same candidate. The one spelling
-    /// of the decision: [`push`] enacts it, and a scan can pre-gate
-    /// per-candidate work on [`admits`] without re-deriving anything.
+    /// of the decision: [`Self::push`] and [`Self::push_if_passes`] both
+    /// enact it.
     fn admission_for(&self, score: f64, id: i64) -> Option<Admission> {
+        let candidate = Ranked { score, id };
         if self.worst_first.len() < self.window {
-            return Some(Admission::Append);
+            return Some(Admission::Append(candidate));
         }
         self.worst_first
             .peek()
-            .is_some_and(|worst| Ranked { score, id } > worst.0)
-            .then_some(Admission::Replace)
+            .is_some_and(|worst| candidate > worst.0)
+            .then_some(Admission::Replace(candidate))
     }
 
-    /// Whether the window would retain `(score, id)`: the pre-gate for a
-    /// scan that can skip per-candidate work (a filter's property reads,
-    /// ADR-0705) for a candidate that cannot place — the answer is the
-    /// same either way.
-    pub(crate) fn admits(&self, score: f64, id: i64) -> bool {
-        self.admission_for(score, id).is_some()
+    /// The one gated collector: push `(score, id)` only when the window
+    /// would keep it AND `passes` (the filter gate, evaluated lazily — a
+    /// row that cannot place never reads its properties) accepts it.
+    /// Every windowed scan (matrix, node, relationship) offers its
+    /// candidates through this, so the pre-ranking filter semantics have
+    /// one spelling.
+    pub(crate) fn push_if_passes(
+        &mut self,
+        score: f64,
+        id: i64,
+        passes: impl FnOnce() -> Result<bool>,
+    ) -> Result<()> {
+        // The decision is made once and enacted once: the window is
+        // untouched between the two.
+        let Some(admission) = self.admission_for(score, id) else {
+            return Ok(());
+        };
+        if passes()? {
+            self.enact(admission);
+        }
+        Ok(())
     }
 
-    /// Enact the admission decision: append into room, or replace the
-    /// worst of a full window. A window with no room and no worst entry
-    /// admits nothing (a zero window), which `admission_for` already
-    /// decided.
+    /// The ungated entry point: decide via `admission_for`, hand the
+    /// decision to `enact`.
     pub(crate) fn push(&mut self, score: f64, id: i64) {
-        let candidate = Ranked { score, id };
-        match self.admission_for(score, id) {
-            Some(Admission::Append) => self.worst_first.push(Reverse(candidate)),
-            Some(Admission::Replace) => {
+        if let Some(admission) = self.admission_for(score, id) {
+            self.enact(admission);
+        }
+    }
+
+    /// Enact a decided admission: append into room, or replace the worst
+    /// of a full window.
+    fn enact(&mut self, admission: Admission) {
+        match admission {
+            Admission::Append(candidate) => self.worst_first.push(Reverse(candidate)),
+            Admission::Replace(candidate) => {
                 // A retained entry exists exactly when the window is full,
                 // which is why this arm is Replace.
                 *self
@@ -396,7 +452,6 @@ impl TopWindow {
                     .peek_mut()
                     .expect("a full window has a worst entry") = Reverse(candidate);
             }
-            None => {}
         }
     }
 

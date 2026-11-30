@@ -8,14 +8,14 @@
 
 use std::collections::BTreeMap;
 
-use relate_core::{Error, PropertyMap, Result, Value};
+use relate_core::{Error, Result, Value};
 use relate_ir::SearchIndexSpec;
 use relate_model::EntityKind;
 
 use crate::ctx::ExecCtx;
 use crate::exec::candidates::{
-    expect_enumerated_candidate, index_population, ranked_candidates, resolve_search_index,
-    TopWindow,
+    enumerated_node_prop, expect_enumerated_candidate, index_population, node_population_ids,
+    ranked_candidates, resolve_search_index, TopWindow,
 };
 use crate::exec::ddl_options::index_config;
 use crate::exec::search_filters::{
@@ -184,14 +184,14 @@ pub(crate) fn scan_candidates(
     Ok(ranked_candidates(graph, kind, top.into_sorted_rows()))
 }
 
-/// The `Value` sweep (ADR-0256): the top-k window filled from the shared
-/// index population — every live entity the index covers, already gated
-/// by the population's own per-kind label/type policies — scored per
-/// candidate and filter-gated, [`matrix_window`]'s twin over `Value`
-/// coordinate lists. The unfiltered path never materializes a `Value`
-/// per scored candidate — only the ≤ limit survivors become entities in
-/// `scan_candidates`'s tail. Filtered (CIP-235 `WITH`) searches still
-/// evaluate properties per scored candidate and take the same flat path.
+/// The `Value` sweep (ADR-0256): the top-k window filled from the index's
+/// population — every live entity the index covers, already gated by the
+/// population's own per-kind label/type policies — scored per candidate and
+/// filter-gated, [`matrix_window`]'s twin over `Value` coordinate lists.
+/// Node indexes read one property per id (ADR-0706 decision 3) and only the
+/// ≤ limit survivors become entities in `scan_candidates`'s tail; a `WITH`
+/// filter reads a node's other properties only for a row the window would
+/// keep. Relationship indexes sweep the population's records.
 fn value_window(
     graph: &ExecGraph<'_>,
     scan: &VectorScan,
@@ -204,34 +204,53 @@ fn value_window(
         property,
         metric,
     } = scan;
-    // The one per-candidate scan body: indexed-property read, coordinate
-    // parse, score, filter gate.
-    let candidate_score = |id: i64, properties: &PropertyMap| -> Result<Option<f64>> {
-        let Some(value) = properties.get(property) else {
-            return Ok(None);
-        };
-        let Some(coords) = value_coords(value) else {
-            return Ok(None);
-        };
-        let Some(score) = coords.score(*metric, prepared) else {
-            return Ok(None);
-        };
-        if !search_filter_passes(graph, id, properties, filters)? {
-            return Ok(None);
-        }
-        Ok(Some(score))
-    };
+    // The one per-candidate scan body: coordinate parse and score of the
+    // indexed property the arm fetched; the arms differ only in how they
+    // fetch it and in how the filter gate reads the row.
+    let score_of =
+        |value: Option<&Value>| -> Option<f64> { value_coords(value?)?.score(*metric, prepared) };
     // The scan ranks from the top: a VECTOR source admits no SKIP (the
     // front's 42N14), so its window is the LIMIT alone — the caller's
     // growth loop pages the survivors (ADR-0678).
     let mut top = TopWindow::new(0, limit);
-    // The one fetch-gate-push sweep.
-    for (id, properties) in index_population(graph, detail) {
-        if let Some(score) = candidate_score(id, &properties)? {
-            top.push(score, id);
+    if detail.relationship {
+        // Relationship carriers: the base has no per-type postings, so the
+        // population is the sweep and each record's properties are in hand.
+        for (id, properties) in index_population(graph, detail) {
+            if let Some(score) = score_of(properties.get(property)) {
+                top.push_if_passes(score, id, || {
+                    search_filter_passes(graph, id, &properties, filters)
+                })?;
+            }
+        }
+    } else {
+        // Node indexes (ADR-0706 decision 3): one single-key read per id,
+        // never the per-candidate full-map rebuild; the node's other
+        // properties are read only when a filter must see a row the window
+        // would keep.
+        for id in node_population_ids(graph, detail) {
+            let value = enumerated_node_prop(graph, id, property);
+            if let Some(score) = score_of(value.as_ref()) {
+                top.push_if_passes(score, id, || node_filters_pass(graph, id, filters))?;
+            }
         }
     }
     Ok(top)
+}
+
+/// The filter gate of an enumerated node: `true` with no filters (no read),
+/// otherwise the node's record read once for `search_filter_passes`. The
+/// node scan and the matrix scan share it.
+fn node_filters_pass(
+    graph: &ExecGraph<'_>,
+    id: i64,
+    filters: &[PreparedSearchFilter<'_>],
+) -> Result<bool> {
+    if filters.is_empty() {
+        return Ok(true);
+    }
+    let node = expect_enumerated_candidate(graph.node(id), id);
+    search_filter_passes(graph, id, &node.properties, filters)
 }
 
 /// The packed-matrix scan (ADR-0705): the same top-k window the `Value`
@@ -273,18 +292,9 @@ fn matrix_window(
                 let Some(score) = similarity_row(*metric, prepared, row) else {
                     continue;
                 };
-                if !filters.is_empty() {
-                    if !top.admits(score, id) {
-                        continue;
-                    }
-                    // The matrix serves this snapshot, so the row's node is
-                    // visible in it.
-                    let node = expect_enumerated_candidate(graph.node(id), id);
-                    if !search_filter_passes(graph, id, &node.properties, filters)? {
-                        continue;
-                    }
-                }
-                top.push(score, id);
+                // The matrix serves this snapshot, so the row's node is
+                // visible in it.
+                top.push_if_passes(score, id, || node_filters_pass(graph, id, filters))?;
             }
             Ok(top)
         })
