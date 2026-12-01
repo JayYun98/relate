@@ -267,3 +267,51 @@ fn cross_leg_inline_where_declines_junction_split() {
         MatchStrategy::FrontierNfa
     );
 }
+
+#[test]
+fn wcoj_intersect_selected_on_cyclic_patterns_and_declined_on_acyclic_or_guarded() {
+    let stats = StubStats::new()
+        .label("Person", 500)
+        .rel("KNOWS", 5_000)
+        .eq("Person", "name", 1);
+
+    let cyclic = [
+        "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)-[:KNOWS]->(a) RETURN count(*)",
+        "MATCH (a:Person)-[:KNOWS]-(b:Person)-[:KNOWS]-(c:Person)-[:KNOWS]-(a) RETURN count(*)",
+        "MATCH (a:Person)-[:KNOWS]->(b:Person), (b)-[:KNOWS]->(c:Person), (a)-[:KNOWS]->(c) RETURN count(*)",
+        "MATCH (a:Person {name: 'Alice'})-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)-[:KNOWS]->(a) RETURN a, b, c",
+        "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)-[:KNOWS]->(a) WHERE a.name = $who RETURN a, b, c",
+        "MATCH (a)-[:KNOWS]->(b)-[:KNOWS]->(c), (a)-[:KNOWS]->(d)-[:KNOWS]->(c) RETURN count(*)",
+        "MATCH (a)-[:T1|T2]->(b)-[:T1|T2]->(c)-[:T1|T2]->(a) RETURN count(*)",
+        "MATCH REPEATABLE ELEMENTS (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)-[:KNOWS]->(a) RETURN count(*)",
+    ];
+    for q in cyclic {
+        assert_eq!(
+            plan_strategy(q, 0, &stats),
+            MatchStrategy::WcojIntersect,
+            "expected WcojIntersect for: {q}"
+        );
+    }
+
+    let non_wcoj = [
+        // Acyclic 3-hop chain
+        "MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)-[:KNOWS]->(d:Person) RETURN count(*)",
+        // OPTIONAL MATCH
+        "OPTIONAL MATCH (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)-[:KNOWS]->(a) RETURN count(*)",
+        // Named path variable
+        "MATCH p = (a:Person)-[:KNOWS]->(b:Person)-[:KNOWS]->(c:Person)-[:KNOWS]->(a) RETURN p",
+        // Varlen cycle
+        "MATCH (a:Person)-[:KNOWS*1..2]->(b:Person)-[:KNOWS]->(c:Person)-[:KNOWS]->(a) RETURN count(*)",
+        // Disconnected patterns
+        "MATCH (a:Person)-[:KNOWS]->(b:Person), (c:Person)-[:KNOWS]->(d:Person) RETURN count(*)",
+        // Conjunction rel-type expression (types_are_complete_filter is false)
+        "MATCH (a)-[:T1&T2]->(b)-[:T1]->(c)-[:T2]->(a) RETURN count(*)",
+    ];
+    for q in non_wcoj {
+        assert_ne!(
+            plan_strategy(q, 0, &stats),
+            MatchStrategy::WcojIntersect,
+            "expected non-WcojIntersect for: {q}"
+        );
+    }
+}
