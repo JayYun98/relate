@@ -68,8 +68,21 @@ impl Graph {
         });
         self.finish_node_edit(edit, id, Some(&live));
         let before_shape = self.node_chain_shape(id);
+        // The id already owns a version slot only on a replayed re-create
+        // (hops retained from its earlier incarnation can exist only then):
+        // the label ids are taken for that path alone, so a fresh id pays
+        // neither a clone, an adjacency walk nor the histogram lock.
+        let retained_labels =
+            (before_shape != crate::memory::ChainShape::Absent).then(|| live.labels.to_vec());
         let before_array = self.nodes.array_bytes();
         install(&self.nodes, id, xmin, live);
+        // A node id re-created over a deleted rel's retained out-adjacency
+        // hops is born carrying its labels with chunks already in place:
+        // its labels enter those degree histograms here, the pairing
+        // `unbucket_removed_labels` releases against.
+        if let Some(label_ids) = retained_labels {
+            self.rebucket_added_labels(id, &label_ids);
+        }
         self.index_add(id);
         self.mark_node_dirty(id);
         // ADR-0063: lazy string postings — just dirty-mark built pairs, and
