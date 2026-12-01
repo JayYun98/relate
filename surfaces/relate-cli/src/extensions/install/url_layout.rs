@@ -49,12 +49,11 @@ pub(super) fn github_raw_url(url: &str) -> Result<String, InstallError> {
             // Any other page (a releases listing, say): the fetch answers.
             WebVerb::Other(_) => Ok(url.to_string()),
         },
-        GithubWebUrl::Repo { owner, repo } => Err(InstallError::Usage(format!(
+        GithubWebUrl::Repo(found) => Err(InstallError::Usage(format!(
             "the GitHub repository URL '{url}' is a page, not a package; point --from at the \
              manifest or the folder that holds it, e.g. \
-             https://github.com/{}/{}/blob/REF/PATH/{MANIFEST_FILE}",
-            owner.as_deref().unwrap_or("OWNER"),
-            repo.as_deref().unwrap_or("REPO")
+             https://github.com/{}/blob/REF/PATH/{MANIFEST_FILE}",
+            found.hint_slug()
         ))),
         // Any other host — a raw URL, a loopback server, another file
         // host: the URL passes through and the fetch answers for it.

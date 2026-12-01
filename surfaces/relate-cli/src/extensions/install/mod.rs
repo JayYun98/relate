@@ -240,15 +240,27 @@ fn stage_and_land(
         .write(staged)
         .map_err(|e| io("writing the provenance marker", staged, &e))?;
     let target = package_target(extensions_dir, name);
-    // The pin commits with the landing (ADR-0449 §4): it is recorded
-    // BEFORE the rename and the store's prior bytes are restored when
-    // the landing fails, so the recorded pin and the package land
-    // together or not at all. The order is what makes both failure
-    // directions safe: a failed trust write leaves nothing landed (the
-    // command reports failure and no package appeared), and a failed
-    // landing leaves the store byte-identical to before — never a
-    // landed-but-unpinned package, whose later reinstall would take the
-    // first-install path and silently approve a moved pin.
+    land_with_pin(trust, &provenance, &target, staged, args)?;
+    Ok((provenance, command.version.clone()))
+}
+
+/// The pin commits with the landing (ADR-0449 §4): it is recorded BEFORE
+/// the rename and the store's prior bytes are restored when the landing
+/// fails, so the recorded pin and the package land together or not at
+/// all. The order is what makes both failure directions safe: a failed
+/// trust write leaves nothing landed (the command reports failure and no
+/// package appeared), and a failed landing leaves the store
+/// byte-identical to before — never a landed-but-unpinned package, whose
+/// later reinstall would take the first-install path and silently approve
+/// a moved pin.
+fn land_with_pin(
+    trust: &mut TrustStore,
+    provenance: &Provenance,
+    target: &Path,
+    staged: &Path,
+    args: &InstallArgs,
+) -> Result<(), InstallError> {
+    let name = args.name.as_str();
     let committed_pin = match &provenance.pin {
         Some(pin) => {
             let prior = trust.record(name.to_string(), pin.clone())?;
@@ -257,9 +269,9 @@ fn stage_and_land(
         None => PinCommit::NotCommitted,
     };
     let landed = if target.exists() {
-        land_replacing(&target, staged, name, &args.source, args.force)
+        land_replacing(target, staged, name, &args.source, args.force)
     } else {
-        std::fs::rename(staged, &target).map_err(|e| io("landing the package", &target, &e))
+        std::fs::rename(staged, target).map_err(|e| io("landing the package", target, &e))
     };
     if let Err(err) = landed {
         // The landing failed: the commit state owns the compensation (and
@@ -267,7 +279,7 @@ fn stage_and_land(
         committed_pin.rollback(trust, name);
         return Err(err);
     }
-    Ok((provenance, command.version.clone()))
+    Ok(())
 }
 
 /// The pin commit's state around a landing (ADR-0449): nothing was

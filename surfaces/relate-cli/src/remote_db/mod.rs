@@ -195,9 +195,9 @@ fn rewrite_github_file_url(uri: &str) -> Result<String, String> {
         // A plain non-GitHub URL keeps its scheme as given (case and all)
         // — the vocabulary's `Other`, passed back exactly as it arrived.
         crate::github_url::GithubWebUrl::Other => Ok(uri.to_string()),
-        crate::github_url::GithubWebUrl::Repo { owner, repo } => Err(format!(
+        crate::github_url::GithubWebUrl::Repo(found) => Err(format!(
             "a GitHub repository URL is not a single-file store; point at a .rl bundle file: {}",
-            blob_hint(owner.as_deref(), repo.as_deref())
+            blob_hint(&found.hint_slug())
         )),
         crate::github_url::GithubWebUrl::Web {
             owner,
@@ -205,7 +205,7 @@ fn rewrite_github_file_url(uri: &str) -> Result<String, String> {
             verb,
             tail,
         } => {
-            let hint = || blob_hint(Some(&owner), Some(&repo));
+            let hint = || blob_hint(&format!("{owner}/{repo}"));
             match verb {
                 // A link to one file's bytes: `blob` is the page URL
                 // people copy, `raw` is GitHub's own redirecting verb.
@@ -239,14 +239,13 @@ fn rewrite_github_file_url(uri: &str) -> Result<String, String> {
     }
 }
 
-/// The canonical blob URL every GitHub refusal points at, with the owner and
-/// repo filled in when the URL carried them (`OWNER`/`REPO` otherwise) — one
-/// spelling, so the form the errors teach cannot drift between the arms.
-fn blob_hint(owner: Option<&str>, repo: Option<&str>) -> String {
+/// The canonical blob URL every GitHub refusal points at, for an
+/// `owner/repo` slug (placeholders when the URL lacked them, see
+/// [`crate::github_url::RepoRef::hint_slug`]) — one spelling, so the form
+/// the errors teach cannot drift between the arms.
+fn blob_hint(slug: &str) -> String {
     format!(
-        "https://github.com/{}/{}/blob/REF/PATH.{}",
-        owner.unwrap_or("OWNER"),
-        repo.unwrap_or("REPO"),
+        "https://github.com/{slug}/blob/REF/PATH.{}",
         relate_storage::BUNDLE_EXTENSION,
     )
 }

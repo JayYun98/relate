@@ -52,6 +52,36 @@ impl WebVerb {
     }
 }
 
+/// The segments a too-short `github.com` URL carried — typed so a
+/// repository without its owner is not representable.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RepoRef {
+    /// No segments at all (`https://github.com`).
+    Bare,
+    /// The owner only (`https://github.com/owner`).
+    Owner(String),
+    /// Owner and repository both.
+    Slug {
+        /// The repository owner.
+        owner: String,
+        /// The repository name.
+        repo: String,
+    },
+}
+
+impl RepoRef {
+    /// The `owner/repo` the refusal hints spell: the carried segments,
+    /// `OWNER`/`REPO` placeholders for the ones the URL lacked — the one
+    /// home of that placeholder policy for both fetchers.
+    pub(crate) fn hint_slug(&self) -> String {
+        match self {
+            Self::Bare => "OWNER/REPO".to_string(),
+            Self::Owner(owner) => format!("{owner}/REPO"),
+            Self::Slug { owner, repo } => format!("{owner}/{repo}"),
+        }
+    }
+}
+
 /// What a URL is, GitHub-wise — the one recognition both fetchers share.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum GithubWebUrl {
@@ -74,14 +104,9 @@ pub(crate) enum GithubWebUrl {
         tail: String,
     },
     /// A `github.com` URL too short to carry `owner/repo/verb` — a bare
-    /// repository or folder-shaped page. `owner`/`repo` are present when
-    /// the URL carried them, so a refusal can name the repository.
-    Repo {
-        /// The owner segment, when the URL had one.
-        owner: Option<String>,
-        /// The repository segment, when the URL had one.
-        repo: Option<String>,
-    },
+    /// repository or folder-shaped page, with the segments it did carry
+    /// so a refusal can name the repository.
+    Repo(RepoRef),
     /// Any other host — a raw URL, a loopback server, anyone else's file
     /// host: the caller passes the URL through unchanged.
     Other,
@@ -108,17 +133,19 @@ pub(crate) fn parse(url: &str) -> GithubWebUrl {
     // so `owner//repo` never masquerades as a content page.
     let path = rest.split_once('/').map_or("", |(_, path)| path);
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if segments.len() < 3 {
-        return GithubWebUrl::Repo {
-            owner: segments.first().map(|s| s.to_string()),
-            repo: segments.get(1).map(|s| s.to_string()),
-        };
-    }
-    GithubWebUrl::Web {
-        owner: segments[0].to_string(),
-        repo: segments[1].to_string(),
-        verb: WebVerb::parse(segments[2]),
-        tail: segments[3..].join("/"),
+    match segments.as_slice() {
+        [] => GithubWebUrl::Repo(RepoRef::Bare),
+        [owner] => GithubWebUrl::Repo(RepoRef::Owner(owner.to_string())),
+        [owner, repo] => GithubWebUrl::Repo(RepoRef::Slug {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+        }),
+        [owner, repo, verb, tail @ ..] => GithubWebUrl::Web {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            verb: WebVerb::parse(verb),
+            tail: tail.join("/"),
+        },
     }
 }
 
@@ -187,17 +214,14 @@ mod tests {
     fn short_github_urls_are_the_repository_shape() {
         assert_eq!(
             parse("https://github.com/relatedb/relate"),
-            GithubWebUrl::Repo {
-                owner: Some("relatedb".into()),
-                repo: Some("relate".into())
-            }
+            GithubWebUrl::Repo(RepoRef::Slug {
+                owner: "relatedb".into(),
+                repo: "relate".into()
+            })
         );
         assert_eq!(
             parse("https://github.com"),
-            GithubWebUrl::Repo {
-                owner: None,
-                repo: None
-            }
+            GithubWebUrl::Repo(RepoRef::Bare)
         );
         assert_eq!(
             parse("https://github.com/o/r/blob"),
