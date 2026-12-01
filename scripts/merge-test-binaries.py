@@ -152,7 +152,11 @@ def shared_module_pattern(name: str) -> re.Pattern[str]:
     helper module has no meaning in the merged binary, where the module is
     declared once (with its own allow) in `main.rs`.
     """
-    return re.compile(rf'(?:#\[[^\n]*\]\n|///[^\n]*\n)*mod {name};\n', re.M)
+    # An attribute is `#[` to the `]` ending a line; a rustfmt-wrapped one
+    # continues on indented lines and closes on an unindented `)]`, so it
+    # is one block too.
+    attribute = r"#\[[^\n]*(?:\n[ \t]+[^\n]*)*(?:\n[)\]]+)?(?<=\])\n"
+    return re.compile(rf"(?:{attribute}|///[^\n]*\n)*mod {name};\n", re.M)
 
 
 # A file-relative include path: one directory deeper after the move.
