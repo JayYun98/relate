@@ -21,6 +21,9 @@ from script_loader import ROOT
 TEMPLATE = ROOT / "distribution" / "chocolatey" / "tools" / "chocolateyinstall.ps1"
 ENTRY = "Install-RelateChocolatey"
 TEXT = TEMPLATE.read_text()
+# The canonical fragment that installs the verified binary: the stage-and-swap
+# shared with install.ps1 (the install harness's drift guard holds the copies).
+INSTALL_CALL = "Install-RelateBinary -Source $downloadPath"
 
 
 def position(needle: str) -> int:
@@ -52,7 +55,7 @@ class SignatureGate(unittest.TestCase):
 
     def test_signature_gate_runs_before_the_install(self) -> None:
         gate = position("Assert-RelateAuthenticodeSignature -Path $downloadPath")
-        self.assertLess(gate, position("Move-Item -LiteralPath $downloadPath"))
+        self.assertLess(gate, position(INSTALL_CALL))
         self.assertLess(gate, position("Install-BinFile"))
 
 
@@ -105,18 +108,34 @@ class Staging(unittest.TestCase):
     def test_the_binary_download_carries_the_signed_checksum(self) -> None:
         # Chocolatey moderation requires every Get-ChocolateyWebFile to pass
         # -Checksum; the binary's comes from the authenticated set.
-        self.assertIn("-Checksum $expected -ChecksumType 'sha256'", TEXT)
         self.assertEqual(TEXT.count("Get-ChocolateyWebFile -PackageName"), 1)
+        call = re.search(r"Get-ChocolateyWebFile -PackageName(?:[^\n]*`\n)*[^\n]*", TEXT)
+        self.assertIsNotNone(call)
+        self.assertIn("-Checksum $expected -ChecksumType 'sha256'", call.group(0))
         self.assertLess(
             position("Get-RelateSumsEntry -Sums $sums"),
             position("Get-ChocolateyWebFile -PackageName"),
         )
 
-    def test_staging_directory_is_removed_after_the_move(self) -> None:
+    def test_staging_directory_is_removed_after_the_install(self) -> None:
         self.assertIn("Remove-Item -LiteralPath $staging", TEXT)
         self.assertLess(
-            position("Move-Item"), position("Remove-Item -LiteralPath $staging")
+            position(INSTALL_CALL), position("Remove-Item -LiteralPath $staging")
         )
+
+    def test_the_binary_is_swapped_in_beside_its_target_not_moved_from_temp(self) -> None:
+        # Same-volume stage-and-swap (Install-RelateBinary, shared with
+        # install.ps1), never a Move-Item -Force from %TEMP% onto the path.
+        self.assertIn("function Install-RelateBinary {", TEXT)
+        self.assertNotIn("Move-Item", TEXT)
+        self.assertIn("-InstallDir $RelateToolsDir", TEXT)
+
+    def test_the_provenance_marker_lands_before_the_binary(self) -> None:
+        # A failure between the two must never leave a binary with no marker.
+        marker = position("[IO.File]::WriteAllText(\n            (Join-Path $RelateToolsDir $RelatePackageMarker)")
+        self.assertLess(marker, position(INSTALL_CALL))
+        self.assertLess(marker, position("Install-BinFile"))
+        self.assertEqual(TEXT.count("$RelatePackageMarker)"), 1)
 
     def test_the_sha256_gate_reads_the_signed_checksum_set(self) -> None:
         # The hash is computed through .NET, not Get-FileHash: Chocolatey's
@@ -142,13 +161,13 @@ class SignedChecksumSet(unittest.TestCase):
     def test_a_failed_signature_refuses_the_install(self) -> None:
         self.assertIn("SHA256SUMS signature verification failed", TEXT)
         self.assertLess(
-            position("Assert-RelateManifestSignature -Keygen"), position("Move-Item")
+            position("Assert-RelateManifestSignature -Keygen"), position(INSTALL_CALL)
         )
 
     def test_the_signed_version_header_is_bound_before_the_entry_is_read(self) -> None:
         binding = position("Assert-RelateManifestVersion -Sums $sums -Tag $Tag")
         self.assertLess(binding, position("Get-RelateSumsEntry -Sums $sums"))
-        self.assertLess(binding, position("Move-Item"))
+        self.assertLess(binding, position(INSTALL_CALL))
 
 
 class SignerPin(unittest.TestCase):
@@ -161,6 +180,14 @@ class SignerPin(unittest.TestCase):
 
     def test_a_missing_pin_refuses_the_install(self) -> None:
         self.assertIn("pins no Authenticode signer thumbprint", TEXT)
+
+    def test_thumbprint_normalization_is_one_helper(self) -> None:
+        # Both the pinned value and the signer's go through it; the
+        # strip-spaces-and-uppercase expression is written once.
+        self.assertEqual(TEXT.count("-replace ' ', ''"), 1)
+        self.assertEqual(TEXT.count("ToUpperInvariant()"), 1)
+        self.assertIn("ConvertTo-RelateThumbprint $thumbprint", TEXT)
+        self.assertIn("ConvertTo-RelateThumbprint $signature.SignerCertificate.Thumbprint", TEXT)
 
 
 if __name__ == "__main__":
