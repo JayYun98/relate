@@ -12,7 +12,7 @@ use crate::eval::bytecode::{SelectionMask, BATCH_ROWS};
 use crate::overlay::ExecGraph;
 use crate::store::RelTypes;
 
-use super::kernels::matcher::{Chain, Hop};
+use super::kernels::matcher::{self, Chain, Hop};
 use super::kernels::program::{NodeTarget, Prog};
 use super::kernels::scan_segment;
 use super::morsel_pipeline::{MorselChunk, MorselSink, PipelineRunner, PreparedNodeFilter};
@@ -90,19 +90,16 @@ fn resolve_required_labels(
 
 impl ProvenHop {
     /// Attempt to prove `O(1)` degree exactness and endpoint-label homogeneity
-    /// for a directed hop reaching `endpoint` in `dir`.
+    /// for a hop reaching `endpoint` in `dir` (`Direction::Both` is proven only
+    /// when the hop's types carry zero live self-loops and both endpoint sides
+    /// are label-homogeneous).
     pub(crate) fn prove(
         ctx: ExecCtx<'_>,
         rel: &RelPattern,
         dir: Direction,
         endpoint: &NodeTarget<'_>,
     ) -> Option<Self> {
-        if matches!(dir, Direction::Both)
-            || rel.var_length
-            || rel.properties.is_some()
-            || rel.where_clause.is_some()
-            || !rel.types_are_complete_filter()
-        {
+        if rel.var_length || !matcher::rel_plain(rel) || !rel.types_are_complete_filter() {
             return None;
         }
         if !is_labels_only(endpoint) {
@@ -262,6 +259,7 @@ impl TwoHopDegreePlan {
         };
         if first.expand_into.is_some()
             || second.expand_into.is_some()
+            || !chain.cross_filters.is_empty()
             || matches!(first.traverse, Direction::Both)
             || matches!(second.traverse, Direction::Both)
         {
@@ -367,14 +365,17 @@ pub(crate) fn try_two_hop_ungrouped_count(
 }
 
 /// Precomputed terminal-hop degree short-circuit for a `k`-hop chain (`k >= 2`)
-/// whose final hop is directed, non-`expand_into`, unfiltered, and
-/// endpoint-label homogeneous (ADR-0739).
+/// whose final hop is non-`expand_into`, unfiltered, and endpoint-label
+/// homogeneous (ADR-0739).
 pub(crate) struct TerminalHopCount {
     proven: ProvenHop,
     /// For each prior hop `i in 0..(k - 1)`:
     /// - `Some(true)`: every rel admitted by hop `i` has a type in `proven.type_ids`
     /// - `Some(false)`: no rel admitted by hop `i` can have a type in `proven.type_ids`
     /// - `None`: mixed or untyped hop `i`, check `rel_identity_at` when incident
+    ///
+    /// Stored empty when every prior hop is `Some(false)`, serving as an `O(1)`
+    /// no-overlap fast-path without parallel state.
     prefix_type_overlap: Vec<Option<bool>>,
 }
 
@@ -384,6 +385,9 @@ impl TerminalHopCount {
     pub(crate) fn prove(ctx: ExecCtx<'_>, chain: &Chain<'_>) -> Option<Self> {
         let k = chain.hops.len();
         if k < 2 {
+            return None;
+        }
+        if chain.cross_filters.iter().any(|f| f.max_slot() >= k) {
             return None;
         }
         let last = &chain.hops[k - 1];
@@ -411,73 +415,68 @@ impl TerminalHopCount {
             };
             prefix_type_overlap.push(overlap);
         }
+        if prefix_type_overlap.iter().all(|o| *o == Some(false)) {
+            prefix_type_overlap.clear();
+        }
         Some(Self {
             proven,
             prefix_type_overlap,
         })
     }
 
-    /// Exact number of valid final-hop completions from row `r` of a
-    /// `(k - 1)`-hop prefix `chunk`, excluding any relationship already used in
-    /// the path's lineage.
-    pub(crate) fn completions(
+    #[inline]
+    pub(crate) fn write_epoch(&self) -> u64 {
+        self.proven.write_epoch
+    }
+
+    /// Exact number of valid final-hop completions when `prefix_hops` starts at
+    /// `overlap_offset` in the original chain (e.g. `overlap_offset = 1` when
+    /// hop 0 was folded into a head-hop weight).
+    pub(crate) fn completions_with_offset(
         &self,
         ctx: ExecCtx<'_>,
         chunk: &MorselChunk,
         r: usize,
         prefix_hops: &[Hop<'_>],
+        overlap_offset: usize,
         tallies: &WalkTallies,
     ) -> u64 {
         let prefix_len = prefix_hops.len();
         let b = chunk.nodes[prefix_len][r];
         let deg = self.proven.degree(ctx.graph, b, tallies);
-        if deg == 0 {
-            return 0;
+        if deg == 0 || self.prefix_type_overlap.is_empty() {
+            return deg;
         }
         let mut excluded = 0u64;
         let ts = ctx.graph.snapshot_ts();
         for (i, hop) in prefix_hops.iter().enumerate() {
-            if self.prefix_type_overlap[i] == Some(false) {
+            let overlap = self.prefix_type_overlap[i + overlap_offset];
+            if overlap == Some(false) {
                 continue;
             }
             let rid = chunk.rels[i][r];
-            let (incident, cached_tid) = match hop.traverse {
-                Direction::Outgoing => {
-                    let start = chunk.nodes[i][r];
-                    let end = chunk.nodes[i + 1][r];
-                    let inc = match self.proven.dir {
-                        Direction::Outgoing => start == b,
-                        Direction::Incoming => end == b,
-                        Direction::Both => false,
-                    };
-                    (inc, None)
-                }
-                Direction::Incoming => {
-                    let start = chunk.nodes[i + 1][r];
-                    let end = chunk.nodes[i][r];
-                    let inc = match self.proven.dir {
-                        Direction::Outgoing => start == b,
-                        Direction::Incoming => end == b,
-                        Direction::Both => false,
-                    };
-                    (inc, None)
+            let (from, to, cached_tid) = match hop.traverse {
+                Direction::Outgoing => (chunk.nodes[i][r], chunk.nodes[i + 1][r], None),
+                Direction::Incoming => (chunk.nodes[i + 1][r], chunk.nodes[i][r], None),
+                Direction::Both if matches!(self.proven.dir, Direction::Both) => {
+                    (chunk.nodes[i][r], chunk.nodes[i + 1][r], None)
                 }
                 Direction::Both => {
                     let Some((start, end, tid)) = ctx.graph.base().rel_identity_at(rid, ts) else {
                         continue;
                     };
-                    let inc = match self.proven.dir {
-                        Direction::Outgoing => start == b,
-                        Direction::Incoming => end == b,
-                        Direction::Both => false,
-                    };
-                    (inc, Some(tid))
+                    (start, end, Some(tid))
                 }
+            };
+            let incident = match self.proven.dir {
+                Direction::Outgoing => from == b,
+                Direction::Incoming => to == b,
+                Direction::Both => from == b || to == b,
             };
             if !incident {
                 continue;
             }
-            let type_matches = match self.prefix_type_overlap[i] {
+            let type_matches = match overlap {
                 Some(true) => true,
                 Some(false) => false,
                 None => {
@@ -496,6 +495,59 @@ impl TerminalHopCount {
     #[inline]
     pub(crate) fn is_still_valid(&self, graph: &ExecGraph<'_>) -> bool {
         self.proven.is_still_valid(graph)
+    }
+}
+
+/// Both-end degree-count plan for `k >= 3` chains: folds `hops[0]` into an
+/// `O(1)` per-node head weight on slot 1 and `hops[k - 1]` into an `O(1)`
+/// [`TerminalHopCount`] on slot `k - 1`, traversing only the `k - 2` middle
+/// hops in `MorselPipeline`.
+pub(crate) struct BothEndDegreePlan {
+    pub(crate) head: ProvenHop,
+    pub(crate) terminal: TerminalHopCount,
+}
+
+impl BothEndDegreePlan {
+    /// Prove that both `hops[0]` and `hops[k - 1]` can be folded into `O(1)`
+    /// degrees while `hops[1..(k - 1)]` run in `MorselPipeline`.
+    pub(crate) fn prove(ctx: ExecCtx<'_>, chain: &Chain<'_>) -> Option<Self> {
+        let k = chain.hops.len();
+        if k < 3 {
+            return None;
+        }
+        if chain.hops[0].expand_into.is_some()
+            || chain.hops[1..].iter().any(|h| h.expand_into == Some(0))
+            || chain.cross_filters.iter().any(|f| f.slots().contains(&0))
+        {
+            return None;
+        }
+        let terminal = TerminalHopCount::prove(ctx, chain)?;
+        let head = ProvenHop::prove(
+            ctx,
+            chain.hops[0].rel,
+            chain.hops[0].traverse.flip(),
+            &chain.start,
+        )?;
+        if head.write_epoch != terminal.write_epoch() {
+            return None;
+        }
+        // Hop 0's relationship types must be completely disjoint from all
+        // remaining hops so no head-hop edge can collide under
+        // `DifferentRelationships`.
+        for hop in &chain.hops[1..] {
+            let other = ctx.graph.rel_types_of(hop.rel);
+            let ids = other.ids()?;
+            if ids.into_iter().any(|id| head.type_ids.contains(&id)) {
+                return None;
+            }
+        }
+        Some(Self { head, terminal })
+    }
+
+    #[inline]
+    pub(crate) fn is_still_valid(&self, graph: &ExecGraph<'_>) -> bool {
+        debug_assert_eq!(self.head.write_epoch, self.terminal.write_epoch());
+        self.terminal.is_still_valid(graph)
     }
 }
 
@@ -542,7 +594,7 @@ pub(crate) fn try_run_morsel_agg_degree_count<T: DegreeAggTarget>(
     let mode = target.group_mode();
 
     // 1. 1-hop grouped or ungrouped degree count.
-    if hops == 1 && chain.hops[0].expand_into.is_none() {
+    if hops == 1 && chain.hops[0].expand_into.is_none() && chain.cross_filters.is_empty() {
         let hop = &chain.hops[0];
         let anchor_choice: Option<(usize, &NodeTarget<'_>, ProvenHop)> = match mode {
             AggGroupMode::SingleNode(0) if bound_nodes[1].is_none() => {
@@ -662,11 +714,12 @@ pub(crate) fn try_run_morsel_agg_degree_count<T: DegreeAggTarget>(
                             if skip {
                                 continue;
                             }
-                            let completions = self.terminal.completions(
+                            let completions = self.terminal.completions_with_offset(
                                 ctx,
                                 chunk,
                                 r,
                                 self.prefix_hops,
+                                0,
                                 &self.tallies,
                             );
                             if completions > 0 {
