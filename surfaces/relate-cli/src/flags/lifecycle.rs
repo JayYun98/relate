@@ -204,6 +204,31 @@ impl LifecycleCommand {
         }
     }
 
+    /// The sub-action word the `RELATE-CLI_COMMAND` event reports, derived
+    /// from the parsed command before dispatch consumes it. Static because
+    /// [`crate::telemetry::Event::Command`] stores `&'static str` — never a user
+    /// chosen name (ADR-0079 anonymity): `run` reports `extension`
+    /// (ADR-0429 §9), not the installed package. `None` for commands with
+    /// no action and for `feedback`, whose action is known only after its
+    /// grammar parses behind the mode gate.
+    pub(crate) fn action_label(&self) -> Option<&'static str> {
+        match self {
+            #[cfg(feature = "skill")]
+            Self::Skill { args } => Some(args.action.as_str()),
+            #[cfg(feature = "upgrade")]
+            Self::Upgrade { opts } => opts.check.then_some("check"),
+            #[cfg(feature = "telemetry")]
+            Self::Telemetry { action } => Some(action.as_str()),
+            #[cfg(feature = "extensions")]
+            Self::Run { .. } => Some("extension"),
+            #[cfg(feature = "agent-context")]
+            Self::AgentContext { command } => command.map(|spec| spec.word),
+            #[cfg(feature = "extensions")]
+            Self::Extension { action } => Some(action.as_str()),
+            _ => None,
+        }
+    }
+
     /// The command word as diagnostics and telemetry report it (`update`
     /// reports "upgrade", ADR-0079 §4). Static because
     /// [`crate::telemetry::Event::Command`] stores `&'static str`.

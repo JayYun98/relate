@@ -86,6 +86,7 @@ pub(crate) fn run_lifecycle_command(
     // run's failures name the lifecycle word (the feedback surfaces' own
     // words are not visible commands, so their hints carry no --command).
     let name = cmd.name();
+    let action_label = cmd.action_label();
     agent_feedback_cmd::set_run_command(name);
     match cmd {
         // A per-command `--help` (after a compiled-in command word) prints
@@ -117,14 +118,13 @@ pub(crate) fn run_lifecycle_command(
             // The typed action, captured before run() consumes the args: the
             // ask gate reads the variant, the telemetry word derives from it
             // (LABS-1737).
-            let action = args.action;
             let asking_run = matches!(
-                action,
+                args.action,
                 skill_cmd::SkillAction::Mutate(skill_cmd::MutateAction::Install)
             );
             let exit_code = skill_cmd::run(args);
             feedback_ask::ask_after_command(exit_code, surface, asking_run);
-            finish_command(telemetry, name, Some(action.as_str()), exit_code);
+            finish_command(telemetry, name, action_label, exit_code);
         }
         #[cfg(feature = "upgrade")]
         LifecycleCommand::Upgrade { opts } => {
@@ -133,7 +133,7 @@ pub(crate) fn run_lifecycle_command(
             let check = opts.check;
             let exit_code = upgrade_cmd::run(opts);
             feedback_ask::ask_after_command(exit_code, surface, !check);
-            finish_command(telemetry, name, check.then_some("check"), exit_code);
+            finish_command(telemetry, name, action_label, exit_code);
         }
         LifecycleCommand::Feedback { args } => {
             // The mode gate runs before the grammar: the absent surface is
@@ -146,6 +146,8 @@ pub(crate) fn run_lifecycle_command(
                 Ok(action) => action,
                 Err(err) => flags::command_usage_error(help::HelpTopic::Feedback, &err),
             };
+            // The one arm whose action is parse-dependent: the grammar
+            // runs after the mode gate, so `action_label` cannot name it.
             let action_word = action.as_str();
             let exit_code = feedback_cmd::run(action);
             finish_command(telemetry, name, Some(action_word), exit_code);
@@ -160,7 +162,7 @@ pub(crate) fn run_lifecycle_command(
                 Err(err) => flags::command_usage_error(help::HelpTopic::AgentFeedback, &err),
             };
             let exit_code = agent_feedback_cmd::run(&input);
-            finish_command(telemetry, name, None, exit_code);
+            finish_command(telemetry, name, action_label, exit_code);
         }
         #[cfg(feature = "telemetry")]
         LifecycleCommand::Telemetry { action } => {
@@ -169,26 +171,26 @@ pub(crate) fn run_lifecycle_command(
             // this same handle resolved, so env layers override the
             // config file exactly as in Telemetry::new.
             let exit_code = telemetry_cmd::run(action, telemetry);
-            finish_command(telemetry, name, Some(action.as_str()), exit_code);
+            finish_command(telemetry, name, action_label, exit_code);
         }
         #[cfg(feature = "pull")]
         LifecycleCommand::Pull { cmd } => {
             let exit_code = pull_cmd::run(cmd);
-            finish_command(telemetry, name, None, exit_code);
+            finish_command(telemetry, name, action_label, exit_code);
         }
         #[cfg(feature = "push")]
         LifecycleCommand::Push { cmd } => {
             let exit_code = push_cmd::run(cmd);
-            finish_command(telemetry, name, None, exit_code);
+            finish_command(telemetry, name, action_label, exit_code);
         }
         #[cfg(feature = "import")]
         LifecycleCommand::Import { cmd } => {
             let exit_code = import_cmd::run(cmd);
-            finish_command(telemetry, name, None, exit_code);
+            finish_command(telemetry, name, action_label, exit_code);
         }
         LifecycleCommand::Clone { cmd } => {
             let exit_code = clone_cmd::run(cmd);
-            finish_command(telemetry, name, None, exit_code);
+            finish_command(telemetry, name, action_label, exit_code);
         }
         #[cfg(feature = "extensions")]
         LifecycleCommand::Run { cmd } => {
@@ -198,33 +200,32 @@ pub(crate) fn run_lifecycle_command(
             // `&'static str` fields honest: the installed name is
             // data, not a static.
             let exit_code = crate::extensions::run::run(cmd, telemetry);
-            finish_command(telemetry, name, Some("extension"), exit_code);
+            finish_command(telemetry, name, action_label, exit_code);
         }
         #[cfg(feature = "info")]
         LifecycleCommand::Info { cmd } => {
             let exit_code = info_cmd::run(cmd);
-            finish_command(telemetry, name, None, exit_code);
+            finish_command(telemetry, name, action_label, exit_code);
         }
         #[cfg(feature = "serve")]
         LifecycleCommand::Serve { cmd } => {
             // `serve` runs until SIGINT/SIGTERM (ADR-0232), then returns the
             // shutdown code; the COMMAND event and exit happen here.
             let exit_code = serve_cmd::run(cmd);
-            finish_command(telemetry, name, None, exit_code);
+            finish_command(telemetry, name, action_label, exit_code);
         }
         #[cfg(feature = "agent-context")]
         LifecycleCommand::AgentContext { command } => {
             let exit_code = agent_context_cmd::run(command, surface);
-            finish_command(telemetry, name, command.map(|spec| spec.word), exit_code);
+            finish_command(telemetry, name, action_label, exit_code);
         }
         #[cfg(feature = "extensions")]
         LifecycleCommand::Extension { action } => {
             // ADR-0431 §3: the action word is the event's action — an
             // `&'static str`, never a package name (ADR-0079 anonymity),
             // the `skill` command's pattern.
-            let action_word = action.as_str();
             let exit_code = extension_cmd::run(action);
-            finish_command(telemetry, name, Some(action_word), exit_code);
+            finish_command(telemetry, name, action_label, exit_code);
         }
     }
 }
