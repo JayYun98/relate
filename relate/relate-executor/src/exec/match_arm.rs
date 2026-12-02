@@ -69,8 +69,8 @@ pub(super) fn exec_match_arm<'a>(
     sink_class: &'a OnceCell<ProjectionClass<'a>>,
     scope: Option<&'a Row>,
     profile: Option<PlanMetricsSite<'a>>,
-    planned_strategy: Option<MatchStrategy>,
 ) -> Result<MatchArm<'a>> {
+    let planned_strategy = ctx.strategy(i);
     let ExecCtx { graph, params, .. } = ctx;
     let Clause::Match {
         optional,
@@ -106,7 +106,7 @@ pub(super) fn exec_match_arm<'a>(
             None
         } else {
             open_match_consumer(
-                ctx,
+                ctx.at_clause_offset(i),
                 &clauses[i..],
                 fold_class,
                 sink_class,
@@ -225,7 +225,7 @@ pub(super) fn exec_match_arm<'a>(
                 // to rows (ADR-0555, `match_chain.rs`).
                 let consumer = if cap.is_none() && !optional {
                     open_match_consumer(
-                        ctx,
+                        ctx.at_clause_offset(i),
                         &clauses[i..],
                         fold_class,
                         sink_class,
@@ -336,7 +336,7 @@ pub(super) fn exec_match_arm<'a>(
     Ok(out)
 }
 
-fn hash_join_disabled() -> bool {
+pub(super) fn hash_join_disabled() -> bool {
     #[cfg(test)]
     {
         super::join::HASH_JOIN_DISABLED.with(std::cell::Cell::get)

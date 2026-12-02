@@ -57,11 +57,14 @@ use std::collections::HashSet;
 
 use relate_core::Result;
 use relate_ir::{Clause, Expr, MatchMode, PathPattern};
+use relate_planner::MatchStrategy;
 
 use crate::ctx::ExecCtx;
 use crate::metrics::ParkedRecord;
 use crate::overlay::{ExecGraph, RetainedTotal};
 use crate::row::Row;
+
+use super::match_arm::hash_join_disabled;
 
 use super::aggregate::Aggregation;
 use super::classification::ProjectionClass;
@@ -241,6 +244,14 @@ fn stage_transform<'a>(
             using_join: _,
         } => {
             let ExecCtx { graph, params, .. } = ctx;
+            // A MATCH planned as HashJoinCrossClause builds a hash table /
+            // SemiMask over the whole entering row set; chopping it into
+            // CHAIN_BATCH streaming batches would re-scan the unshared probe
+            // side once per batch instead of once for the whole clause.
+            if ctx.strategy(0) == Some(MatchStrategy::HashJoinCrossClause) && !hash_join_disabled()
+            {
+                return Ok(None);
+            }
             // The widest cap arming (one entering row) is the conservative
             // question.
             if match_limit_cap(
@@ -291,7 +302,7 @@ fn stage_run<'a>(
         let Some(rest) = clauses.get(run.len()..).filter(|rest| !rest.is_empty()) else {
             break;
         };
-        let Some(transform) = stage_transform(ctx, rest, scope)? else {
+        let Some(transform) = stage_transform(ctx.at_clause_offset(run.len()), rest, scope)? else {
             break;
         };
         run.push(transform);
@@ -321,7 +332,7 @@ pub(crate) fn open_match_chain<'a>(
     scope: Option<&'a Row>,
     record: Option<ParkedRecord<'a>>,
 ) -> Result<Option<MatchChain<'a>>> {
-    let mut transforms = stage_run(ctx, &clauses[1..], scope)?;
+    let mut transforms = stage_run(ctx.at_clause_offset(1), &clauses[1..], scope)?;
     let stages = transforms.len();
     if stages == 0 {
         return Ok(None);
