@@ -4,7 +4,7 @@ area: engine
 claim: 4e6ea42ef37c846b4a73ddcd104330316cb6a720
 date: 2026-11-27
 name: 0712-value-aware-range-pricing
-status: proposed
+status: accepted
 tags:
   - perf
   - planner
