@@ -483,8 +483,26 @@ impl Graph {
     /// label conjunction matches nothing. The one spelling of the rule
     /// the keyed lookup's label-only arm, the shortest-bucket choice,
     /// and `finish_ids`' re-check all read.
-    fn intern_labels(&self, labels: &[String]) -> Option<Vec<u32>> {
+    pub(in crate::graph) fn intern_labels(&self, labels: &[String]) -> Option<Vec<u32>> {
         labels.iter().map(|l| self.interner.get_id(l)).collect()
+    }
+
+    /// Raw-version per-candidate re-check shared by [`Self::finish_ids`] and
+    /// streaming declared-index walks: true when `id` has a visible version at
+    /// `ts` carrying every label in `lids` and a `kid` property passing `pred`.
+    pub(in crate::graph) fn raw_node_matches(
+        &self,
+        id: NodeId,
+        lids: &[u32],
+        kid: u32,
+        ts: u64,
+        pred: &impl Fn(&Value) -> bool,
+    ) -> bool {
+        self.nodes.get(&id).is_some_and(|vers| {
+            visible_version(&vers, ts).is_some_and(|ver| {
+                ver.live.has_labels(lids) && ver.live.props.get(kid).is_some_and(pred)
+            })
+        })
     }
 
     /// Re-check each posted candidate against the snapshot at `ts`: the
@@ -514,13 +532,7 @@ impl Graph {
         };
         let mut ids: Vec<_> = acc
             .into_iter()
-            .filter(|id| {
-                self.nodes.get(id).is_some_and(|vers| {
-                    visible_version(&vers, ts).is_some_and(|ver| {
-                        ver.live.has_labels(&lids) && ver.live.props.get(kid).is_some_and(&pred)
-                    })
-                })
-            })
+            .filter(|&id| self.raw_node_matches(id, &lids, kid, ts, &pred))
             .collect();
         ids.sort_unstable();
         ids.dedup();

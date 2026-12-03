@@ -3,7 +3,7 @@
 //! (REL8-2030 split this cluster out of `order`).
 
 use std::collections::BTreeMap;
-use std::ops::Bound;
+use std::ops::{Bound, ControlFlow};
 
 use relate_core::Value;
 use relate_ir::BinaryOp;
@@ -126,28 +126,60 @@ fn int_cross_start(f: f64, side: OrderingSide) -> OrderKey {
     })
 }
 
-/// Every posting under `start..end`, through the one range walk.
+/// Every posting under `start..end`, through the one range walk; stops
+/// early when `visit` returns [`ControlFlow::Break`].
+pub(super) fn try_visit_range<B>(
+    order: &BTreeMap<OrderKey, Postings>,
+    start: Bound<OrderKey>,
+    end: Bound<OrderKey>,
+    mut visit: impl FnMut(&Postings) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    for (_, ids) in order.range((start, end)) {
+        visit(ids)?;
+    }
+    ControlFlow::Continue(())
+}
+
+/// Every posting under `start..end` (non-breaking adapter over [`try_visit_range`]).
 pub(super) fn visit_range(
     order: &BTreeMap<OrderKey, Postings>,
     start: Bound<OrderKey>,
     end: Bound<OrderKey>,
     mut visit: impl FnMut(&Postings),
 ) {
-    for (_, ids) in order.range((start, end)) {
+    let _ = try_visit_range(order, start, end, |ids| {
         visit(ids);
-    }
+        ControlFlow::Continue::<()>(())
+    });
 }
 
+/// Every posting across `seek_ranges(op, bound)`, stopping early when `visit`
+/// returns [`ControlFlow::Break`].
+pub(super) fn try_visit_range_postings<B>(
+    order: &BTreeMap<OrderKey, Postings>,
+    op: BinaryOp,
+    bound: &Value,
+    mut visit: impl FnMut(&Postings) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    let Some(seek) = seek_ranges(op, bound) else {
+        return ControlFlow::Continue(());
+    };
+    for (start, end) in seek.ranges() {
+        try_visit_range(order, start, end, &mut visit)?;
+    }
+    ControlFlow::Continue(())
+}
+
+/// Every posting across `seek_ranges(op, bound)` (non-breaking adapter over
+/// [`try_visit_range_postings`]).
 pub(super) fn visit_range_postings(
     order: &BTreeMap<OrderKey, Postings>,
     op: BinaryOp,
     bound: &Value,
     mut visit: impl FnMut(&Postings),
 ) {
-    let Some(seek) = seek_ranges(op, bound) else {
-        return;
-    };
-    for (start, end) in seek.ranges() {
-        visit_range(order, start, end, &mut visit);
-    }
+    let _ = try_visit_range_postings(order, op, bound, |ids| {
+        visit(ids);
+        ControlFlow::Continue::<()>(())
+    });
 }

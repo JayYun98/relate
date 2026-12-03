@@ -96,26 +96,28 @@ impl Postings {
     /// rest are never read. A walker that must carry an answer out without
     /// holding the pair's guard copies the ids ([`Self::copy_ids`]) and
     /// walks the copy itself.
-    pub(super) fn each(&self, mut visit: impl FnMut(NodeId) -> ControlFlow<()>) {
+    pub(super) fn each<B>(
+        &self,
+        mut visit: impl FnMut(NodeId) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
         match self {
-            Postings::One(id) => {
-                let _ = visit(*id);
-            }
+            Postings::One(id) => visit(*id),
             Postings::Many(set) => {
                 for id in set {
-                    if visit(*id).is_break() {
-                        break;
-                    }
+                    visit(*id)?;
                 }
+                ControlFlow::Continue(())
             }
         }
     }
 
     fn extend_into(&self, out: &mut HashSet<NodeId>) {
-        self.each(|id| {
-            out.insert(id);
-            ControlFlow::Continue(())
-        });
+        match self {
+            Postings::One(id) => {
+                out.insert(*id);
+            }
+            Postings::Many(set) => out.extend(set.iter().copied()),
+        }
     }
 }
 
@@ -629,7 +631,7 @@ pub(super) fn equality_each(
     visit: impl FnMut(NodeId) -> ControlFlow<()>,
 ) {
     if let Some(postings) = equality_postings(st, value) {
-        postings.each(visit);
+        let _ = postings.each(visit);
     }
 }
 
@@ -678,6 +680,17 @@ pub(super) fn range_ids(
     let mut out = HashSet::new();
     scan::visit_range_postings(order, op, bound, |ids| ids.extend_into(&mut out));
     out
+}
+
+/// Visit candidate ids in the range superset without allocating an intermediate
+/// collection; stops early when `visit` returns [`ControlFlow::Break`].
+pub(super) fn each_range_id<B>(
+    order: &BTreeMap<OrderKey, Postings>,
+    op: BinaryOp,
+    bound: &Value,
+    mut visit: impl FnMut(NodeId) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    scan::try_visit_range_postings(order, op, bound, |ids| ids.each(&mut visit))
 }
 
 /// Upper bound on [`range_ids`], summed from posting lengths. A node posted

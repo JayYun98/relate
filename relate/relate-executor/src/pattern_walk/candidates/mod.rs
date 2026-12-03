@@ -28,12 +28,13 @@ use crate::overlay::{intersect_ids, union_ids, ExecGraph};
 use crate::pattern_walk::PatternMapRole;
 use crate::pattern_walk::{binding, pattern_props, Binding, NodeBinding};
 use crate::row::Row;
-use crate::tiered_set::{TieredWordSet, WordHash};
+use crate::tiered_set::{id_word, TieredWordSet, WordHash};
 
 mod seek;
 #[cfg(test)]
 mod tests;
 
+use seek::ServeOutcome;
 pub(crate) use seek::{id_fn_conversion, leaf_seek, IdConversion, Seek, ServedIds};
 
 /// Whether the funnel's scan answers `node` with its exact matches: a
@@ -46,49 +47,83 @@ fn scan_answers_exactly(node: &NodePattern) -> bool {
     !matches!(node.label_scan(), LabelScanShape::All)
 }
 
+/// Per-arm source for a disjunction union serve: either an index-served id list
+/// or a label list deferred to a label scan on a crossover-declined arm.
+enum ArmSource {
+    Served(Vec<NodeId>),
+    Scan(Vec<String>),
+}
+
+/// Result of attempting a per-arm disjunction union for one seek:
+/// - `Full`: every arm was index-served (no label scan needed).
+/// - `Partial`: at least one arm was index-served while at least one sibling
+///   arm exceeded ADR-0493's crossover gate; its label scans stay deferred so
+///   [`Prepared::first_answered`] can prefer a later fully-served seek first.
+enum UnionAttempt {
+    Full(Vec<NodeId>),
+    Partial(Vec<ArmSource>),
+}
+
 /// The disjunction fold's union serve (LABS-1083): every arm's label set
 /// is a static conjunction, so the seek answers as the union of the
 /// per-arm keyed postings — consult each disjunct arm's index in turn,
 /// accumulate into one id set deduplicated by `NodeId` through
 /// [`union_dedup`] (a node carrying two disjunct labels yields ONE
-/// candidate; the `Or` predicate yields each node once). Every arm must
-/// pass the seek eligibility and be served by its index — one declined
-/// arm (a missing index, ADR-0493's crossover-declined window) declines
-/// the whole union, the OR-union pass's every-arm-served rule, and the
-/// funnel falls to the next seek or the scan tail. The union is a
-/// superset exactly as each arm's serve is (an indexed serve can
-/// over-answer); the per-candidate check — the label expression and every
-/// predicate re-applied — stays the exactness net, so the union arm
-/// bypasses [`ServedIds::narrowed`] whose label/property narrowing would
-/// key against the pattern's own (empty) label list and scan every node.
+/// candidate; the `Or` predicate yields each node once). An arm with no
+/// serving index (`ServeOutcome::Unserved`) declines the whole union, as
+/// does a union where every arm exceeds ADR-0493's crossover threshold;
+/// when at least one arm is index-served, crossover-declined sibling arms
+/// are returned as [`UnionAttempt::Partial`] with their label scans deferred
+/// until [`Prepared::first_answered`] confirms no later seek serves in full.
+/// The union is a superset exactly as each arm's serve is (an indexed serve
+/// can over-answer, and a label-scanned arm carries unfiltered members); the
+/// per-candidate check — the label expression and every predicate
+/// re-applied — stays the exactness net, so the union arm bypasses
+/// [`ServedIds::narrowed`] whose label/property narrowing would key
+/// against the pattern's own (empty) label list and scan every node.
 fn seek_union(
     graph: &ExecGraph<'_>,
     seek: &Seek,
     arms: &DisjunctionArms<'_>,
-) -> Result<Option<Vec<NodeId>>> {
-    let mut per_arm: Vec<Vec<NodeId>> = Vec::with_capacity(arms.disjuncts().len());
+) -> Result<Option<UnionAttempt>> {
+    let mut plan: Vec<ArmSource> = Vec::with_capacity(arms.disjuncts().len());
     for arm in arms.arms() {
         // Map-bridge: the graph's label lookups stay String-keyed; one
         // arm's labels render once per candidate selection, at the graph
         // call itself — the arms stay the classifier's borrowed views.
         let labels: Vec<String> = arm.map(|label| label.to_string()).collect();
-        // Each arm IS a static conjunction by construction of the arm
-        // classifier, so the arm's own label criterion passes; the
-        // crossover prices the arm's own scan population. The union is
-        // all-or-nothing: one unserved arm declines the whole conjunct.
-        let Some(ids) = served(seek, graph, &labels, true, None) else {
-            return Ok(None);
-        };
-        per_arm.push(ids.into_ids());
+        match seek.try_serve_conjunction(graph, &labels, None) {
+            ServeOutcome::Served(ids) => plan.push(ArmSource::Served(ids.into_ids())),
+            ServeOutcome::CrossoverDeclined => plan.push(ArmSource::Scan(labels)),
+            ServeOutcome::Unserved => return Ok(None),
+        }
     }
-    union_dedup(per_arm.into_iter()).map(Some)
+    if !plan
+        .iter()
+        .any(|source| matches!(source, ArmSource::Served(_)))
+    {
+        return Ok(None);
+    }
+    if plan
+        .iter()
+        .any(|source| matches!(source, ArmSource::Scan(_)))
+    {
+        return Ok(Some(UnionAttempt::Partial(plan)));
+    }
+    materialize_union(graph, plan).map(|ids| Some(UnionAttempt::Full(ids)))
 }
 
-/// A node id as the raw word the tiered set holds: `NodeId` is `i64` and
-/// the bit-pattern cast is injective over its whole range, so distinct ids
-/// stay distinct words whatever their sign.
-fn id_word(id: NodeId) -> u64 {
-    id as u64
+/// Materialize a prepared disjunction union plan, running deferred per-arm
+/// label scans only when the plan is actually chosen.
+fn materialize_union(graph: &ExecGraph<'_>, plan: Vec<ArmSource>) -> Result<Vec<NodeId>> {
+    let empty_props = BTreeMap::new();
+    let per_arm = plan.into_iter().map(|source| match source {
+        ArmSource::Served(ids) => ids,
+        ArmSource::Scan(labels) => graph
+            .lookup_nodes_upto(&labels, &empty_props, None)
+            .expect("an arm's labels are non-empty: lookup_nodes always serves"),
+    });
+    union_dedup(per_arm)
 }
 
 /// The union of the per-arm served answers, deduplicated by node id and
@@ -321,20 +356,29 @@ impl Prepared<'_> {
     }
 
     /// The funnel's "which seek answers" walk over the prepared seeks, in
-    /// rank order: the first seek an index serves. A union-only seek
-    /// answers as the union of the per-arm postings; every other seek
-    /// answers through [`served`].
+    /// rank order: the first seek an index serves in full. A union-only seek
+    /// answers as the union of the per-arm postings; a partially label-scanned
+    /// union is held as a fallback so a later fully-served seek wins without
+    /// paying the deferred label scan.
     fn first_answered(&self, graph: &ExecGraph<'_>) -> Result<Option<Answered>> {
+        let mut partial_fallback: Option<Vec<ArmSource>> = None;
         for seek in &self.seeks {
             if let Some(arms) = self.union_step(seek) {
-                if let Some(ids) = seek_union(graph, seek, arms)? {
-                    return Ok(Some(Answered::Union(ids)));
+                match seek_union(graph, seek, arms)? {
+                    Some(UnionAttempt::Full(ids)) => return Ok(Some(Answered::Union(ids))),
+                    Some(UnionAttempt::Partial(plan)) => {
+                        partial_fallback.get_or_insert(plan);
+                    }
+                    None => {}
                 }
                 continue;
             }
             if let Some(ids) = self.served_plain(seek, graph, None) {
                 return Ok(Some(Answered::Serve { ids }));
             }
+        }
+        if let Some(plan) = partial_fallback {
+            return Ok(Some(Answered::Union(materialize_union(graph, plan)?)));
         }
         Ok(None)
     }

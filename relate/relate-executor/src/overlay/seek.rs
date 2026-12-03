@@ -218,6 +218,24 @@ impl<'a> ExecGraph<'a> {
         self.base.range_seek_cardinality(labels, key, seek)
     }
 
+    /// Count distinct visible nodes across `arms` whose `key` satisfies `op bound`,
+    /// declining (`Ok(None)`) whenever a write scratch overlay is active.
+    pub(crate) fn count_range_arms(
+        &self,
+        arms: &[Vec<String>],
+        key: &str,
+        op: relate_ir::BinaryOp,
+        bound: &Value,
+    ) -> relate_core::Result<Option<usize>> {
+        if self.has_write_overlay() {
+            return Ok(None);
+        }
+        self.base
+            .count_range_seek_arms(arms, key, op, bound, self.snapshot_ts(), || {
+                self.cancel_tick()
+            })
+    }
+
     pub(crate) fn lookup_spatial(
         &self,
         labels: &[String],

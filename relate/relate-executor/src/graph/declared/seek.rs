@@ -4,14 +4,17 @@
 //! The pair wiring (build, drain, drop) these read stays in the parent.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ops::ControlFlow;
 
-use relate_core::{NodeId, Value};
+use relate_core::{NodeId, Result, Value};
+use relate_ir::BinaryOp;
 
 use super::index_lookup::RecheckSpec;
 use super::index_postings::EqualityRoute;
 use super::order::{self, RangeSeek, SpatialSeek};
 use super::{intersect_acc, point, text, DrainState};
 use crate::graph::*;
+use crate::tiered_set::{id_word, TieredWordSet, WordHash};
 
 impl Graph {
     /// The shared seek: drain each indexed label's pair, scan it, intersect
@@ -369,5 +372,88 @@ impl Graph {
                     .is_some_and(|pk| self.indexes.range_pairs.contains_key(&pk))
             })
         })
+    }
+
+    /// Count distinct live nodes at `ts` matching at least one label conjunction
+    /// arm in `arms` whose `key` property satisfies `op bound`, streaming
+    /// directly over declared range index postings without materializing
+    /// candidate vectors or rows. Returns `Ok(None)` if any arm cannot be served
+    /// by a declared range index.
+    pub(crate) fn count_range_seek_arms(
+        &self,
+        arms: &[Vec<String>],
+        key: &str,
+        op: BinaryOp,
+        bound: &Value,
+        ts: u64,
+        mut on_tick: impl FnMut() -> Result<()>,
+    ) -> Result<Option<usize>> {
+        if arms.is_empty() || order::order_key(bound).is_none() {
+            return Ok(None);
+        }
+        // Validate and choose the tightest indexed label per arm before reading
+        // any postings so an unindexed later arm declines cheaply.
+        let mut resolved = Vec::with_capacity(arms.len());
+        for labels in arms {
+            let Some((kid, lids)) = self.indexed_labels(labels, key, &self.indexes.range_pairs)
+            else {
+                return Ok(None);
+            };
+            let Some(all_lids) = self.intern_labels(labels) else {
+                continue;
+            };
+            let mut best: Option<(usize, u32)> = None;
+            for lid in lids {
+                self.drain_pair(&self.indexes.range_pairs, lid, kid);
+                let Some(st) = self.indexes.range_pairs.get(&(lid, kid)) else {
+                    return Ok(None);
+                };
+                if !st.unbounded.is_empty() {
+                    continue;
+                }
+                let est = order::range_count(&st.order, op, bound);
+                if best.is_none_or(|(least, _)| est < least) {
+                    best = Some((est, lid));
+                }
+            }
+            let Some((_, best_lid)) = best else {
+                return Ok(None);
+            };
+            resolved.push((kid, best_lid, all_lids));
+        }
+
+        let mut examined = 0u64;
+        let result: Result<Option<usize>> = (|| {
+            let mut seen = TieredWordSet::new(WordHash::Id);
+            let mut matched = 0usize;
+            let pred = |v: &Value| order::cmp_holds(v, op, bound);
+            for (kid, best_lid, all_lids) in resolved {
+                let Some(st) = self.indexes.range_pairs.get(&(best_lid, kid)) else {
+                    return Ok(None);
+                };
+                if let ControlFlow::Break(e) = order::each_range_id(&st.order, op, bound, |id| {
+                    examined += 1;
+                    if let Err(e) = on_tick() {
+                        return ControlFlow::Break(e);
+                    }
+                    // Check label conjunction, snapshot visibility, and predicate before
+                    // recording `id` in `seen` so a multi-labeled node rejected by an
+                    // earlier arm is still counted if a later arm admits it.
+                    if self.raw_node_matches(id, &all_lids, kid, ts, &pred) {
+                        match seen.insert(id_word(id), "count") {
+                            Ok(true) => matched += 1,
+                            Ok(false) => {}
+                            Err(e) => return ControlFlow::Break(e),
+                        }
+                    }
+                    ControlFlow::Continue(())
+                }) {
+                    return Err(e);
+                }
+            }
+            Ok(Some(matched))
+        })();
+        crate::ctx::count_node_reads(examined);
+        result
     }
 }

@@ -98,6 +98,7 @@ pub(crate) mod match_consumer;
 pub(crate) mod match_folds;
 pub(crate) mod morsel_agg;
 mod morsel_agg_types;
+mod morsel_agg_zero_hop;
 pub(crate) mod morsel_cross_filter;
 pub(crate) mod morsel_pipeline;
 pub(crate) mod named_path;
@@ -874,6 +875,8 @@ mod match_fold_tests;
 mod match_memory_tests;
 #[cfg(test)]
 mod morsel_agg_tests;
+#[cfg(test)]
+mod morsel_agg_zero_hop_tests;
 #[cfg(test)]
 mod morsel_pipeline_tests;
 #[cfg(test)]

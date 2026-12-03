@@ -136,6 +136,43 @@ impl Seek {
         }
     }
 
+    /// Outcome of attempting to serve a seek against a static label conjunction:
+    /// checks [`Self::servable`] once so callers can distinguish a crossover
+    /// decline from a missing index without re-running the crossover probe.
+    pub(super) fn try_serve_conjunction(
+        &self,
+        graph: &ExecGraph<'_>,
+        labels: &[String],
+        cap: Option<usize>,
+    ) -> ServeOutcome {
+        if !self.servable(graph, labels, true) {
+            return ServeOutcome::CrossoverDeclined;
+        }
+        match self.serve(graph, labels, cap) {
+            Some(ids) => ServeOutcome::Served(ids),
+            None => ServeOutcome::Unserved,
+        }
+    }
+
+    /// Count distinct visible nodes matching this range comparison seek across
+    /// static label-conjunction `arms`, declining (`Ok(None)`) when this seek
+    /// is not a range comparison, when every arm exceeds ADR-0493's crossover
+    /// threshold, or when the graph's range-count path declines (active write
+    /// overlay or missing index).
+    pub(crate) fn count_range_arms(
+        &self,
+        graph: &ExecGraph<'_>,
+        arms: &[Vec<String>],
+    ) -> relate_core::Result<Option<usize>> {
+        let Seek::Range(key, RangeSeek::Cmp { op, bound }) = self else {
+            return Ok(None);
+        };
+        if !arms.iter().any(|arm| self.servable(graph, arm, true)) {
+            return Ok(None);
+        }
+        graph.count_range_arms(arms, key, *op, bound)
+    }
+
     /// ADR-0493's crossover, this seek's own arm: a range window at or
     /// above a quarter of the scan population it replaces — the
     /// smallest label the pattern names (the label conjunction the
@@ -166,6 +203,14 @@ impl Seek {
         );
         relate_planner::range_seek_gated(window as u64, scan_rows)
     }
+}
+
+/// Typed outcome of attempting to serve one seek against a static label
+/// conjunction (`try_serve_conjunction`).
+pub(super) enum ServeOutcome {
+    Served(ServedIds),
+    CrossoverDeclined,
+    Unserved,
 }
 
 /// One served seek answer, tagged by exactness — the tag the funnel's

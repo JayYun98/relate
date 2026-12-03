@@ -750,6 +750,100 @@ fn only_exact_scan_shapes_answer_a_capped_probe() {
     assert!(!super::scan_answers_exactly(&not));
 }
 
+/// Mixed-crossover disjunction: when one arm (`Person`) exceeds ADR-0493's
+/// crossover threshold while a sibling arm (`Post`) stays index-served,
+/// `seek_union` serves `Post` from its range index and falls back to a label
+/// scan for `Person`, returning the deduplicated union rather than declining
+/// to an all-nodes scan.
+#[test]
+fn mixed_crossover_disjunction_seeks_indexed_arm_and_scans_declined_arm() {
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    test_support::seed_id_nodes(&g, &["Person"], 0..499, &[]);
+    let far_person = g
+        .create_node(
+            vec!["Person".into()],
+            BTreeMap::from([("id".into(), Value::Int(499))]),
+        )
+        .unwrap();
+    test_support::seed_id_nodes(&g, &["Post"], 0..1299, &[]);
+    let far_post = g
+        .create_node(
+            vec!["Post".into()],
+            BTreeMap::from([("id".into(), Value::Int(1299))]),
+        )
+        .unwrap();
+    let dual = g
+        .create_node(
+            vec!["Person".into(), "Post".into()],
+            BTreeMap::from([("id".into(), Value::Int(42))]),
+        )
+        .unwrap();
+    g.commit_write();
+    test_support::range_index(&g, "Person", "id");
+    test_support::range_index(&g, "Post", "id");
+
+    let ids = candidates_with(
+        &g,
+        &or_node(Some("n"), &["Person", "Post"]),
+        &[comparison("n", "id", BinaryOp::Lt, Expr::Int(300))],
+    );
+    // Only a label scan on the crossover-declined `Person` arm can admit a
+    // `Person` node past the `< 300` window.
+    assert!(
+        ids.contains(&far_person),
+        "declined Person arm should fall back to label scan"
+    );
+    // Only a range seek on the `Post` arm excludes a `Post` node past `< 300`.
+    assert!(
+        !ids.contains(&far_post),
+        "indexed Post arm should stay range-seeked"
+    );
+    // Dual-labeled node inside the window appears once in the deduplicated union.
+    assert_eq!(ids.iter().filter(|&&id| id == dual).count(), 1);
+}
+
+/// When an earlier disjunction seek is only partially index-served (one arm
+/// crossover-declined) and a later conjunct is fully index-served across every
+/// arm, `Prepared::first_answered` prefers the fully-served seek instead of
+/// preempting it with a label-scanned union.
+#[test]
+fn partially_scanned_disjunction_defers_to_later_fully_indexed_seek() {
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    let other = [("name", Value::String("other".into()))];
+    test_support::seed_id_nodes(&g, &["Person"], 0..500, &other);
+    test_support::seed_id_nodes(&g, &["Post"], 0..1300, &other);
+    let target = g
+        .create_node(
+            vec!["Person".into()],
+            BTreeMap::from([
+                ("id".into(), Value::Int(42)),
+                ("name".into(), Value::String("target".into())),
+            ]),
+        )
+        .unwrap();
+    g.commit_write();
+    test_support::range_index(&g, "Person", "id");
+    test_support::range_index(&g, "Post", "id");
+    test_support::range_index(&g, "Person", "name");
+    test_support::range_index(&g, "Post", "name");
+
+    let ids = candidates_with(
+        &g,
+        &or_node(Some("n"), &["Person", "Post"]),
+        &[
+            comparison("n", "id", BinaryOp::Lt, Expr::Int(300)),
+            comparison("n", "name", BinaryOp::Eq, Expr::String("target".into())),
+        ],
+    );
+    assert_eq!(
+        ids,
+        vec![target],
+        "fully-indexed `name = 'target'` union must preempt partially-scanned `id < 300`"
+    );
+}
+
 /// OR-union admits row-derived bounds (entering-row variables and
 /// properties) when every non-target variable in each leaf is bound in the
 /// entering row, keeping `node_reads` O(hits) instead of O(|L|). A null
