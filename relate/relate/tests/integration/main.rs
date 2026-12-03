@@ -63,6 +63,7 @@ mod distinct_bounded;
 mod distinct_differential;
 mod distinct_order_by_base_variable;
 mod duration_between_month_ends;
+mod duration_between_time_datetime;
 mod duration_component_grammar;
 mod duration_float_scaling;
 mod duration_fraction_truncation;
