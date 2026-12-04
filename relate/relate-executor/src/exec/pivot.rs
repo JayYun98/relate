@@ -27,6 +27,7 @@ use super::predicate_spec;
 use super::pushdown::residual_ok_skipping;
 use super::rel_seek::RelSeek;
 use super::rider::BindingSink;
+use super::walk_plans::{StartPlan, WalkPlans};
 
 #[cfg(test)]
 thread_local! {
@@ -200,47 +201,177 @@ pub(super) fn forced_pivot_expansion(
 /// forward walk's left-to-right binding. `RepeatableElements` and GPM
 /// paths never reach `match_resolved_path`: `match_one_path` and
 /// `exists_probe`'s `plain_match` route them away before this point.
-pub(super) fn choose_start(
+pub(crate) fn choose_start(
     graph: &ExecGraph<'_>,
     path: &PathPattern,
     row: &Row,
     params: &BTreeMap<String, Value>,
     conjuncts: &[Expr],
     seek: &RelSeek,
+    plans: Option<&WalkPlans>,
 ) -> Option<Selection> {
     #[cfg(test)]
     if pivot_disabled() {
         return None;
     }
-    // ADR-0350: the LABS-161 first-rel seek anchors node 0's walk
-    // specifically, so BOTH start-selection mechanisms — the bound
-    // pivot and the ADR-0351 cheapest start — stand down in its
-    // presence and keep today's index-0 start. `Gone` returned at the
-    // caller, so any non-`Decline` seek is the whole stand-down
-    // condition.
-    if !matches!(seek, RelSeek::Decline) {
+    // ADR-0350: the first-rel seek anchors node 0's walk specifically, so
+    // BOTH start-selection mechanisms — the bound pivot and the ADR-0351
+    // cheapest start — stand down in its presence and keep index-0 start.
+    // `Gone` returned at the caller, so any non-`Decline` seek is the whole
+    // stand-down condition.
+    if !matches!(seek, RelSeek::Decline) || path.is_shortest_path_function {
         return None;
     }
-    if path.is_shortest_path_function {
-        return None;
+    if let Some(plans) = plans {
+        return match plans.start_plan(graph, path, params, conjuncts, row) {
+            StartPlan::Dynamic => {
+                let stats = crate::exec::graph_stats::GraphStats::with_row(graph, row, params);
+                let bound = row_bound(row);
+                select_start(path, row, &stats, &bound, conjuncts)
+            }
+            plan => resolve_start_plan(plan, path, row),
+        };
     }
-    // The order-safety gate is k-independent and decided once, as an
-    // early return before any estimate runs (the estimate can descend
-    // an index; a gate that voids every candidate must not pay for it
-    // first — stellar F-2-14, and the per-k filter must not re-decide
-    // it per candidate index — F-2-4). A non-self-contained pattern
-    // takes no alternative start at all.
+    // The order-safety gate is k-independent and decided once, as an early
+    // return before any estimate runs. A non-self-contained pattern takes no
+    // alternative start at all.
     if !pattern_self_contained(path, row) {
         return None;
     }
-    // A start selection can actually run (a bound pivot to gate, or
-    // the cheapest-start arm): the compound estimate inputs derive
-    // once per row and are shared by both — the estimate can descend
-    // indexes, so a dead derivation per row is not a small cost
-    // (stellar F-8-x; q19 measured the unconditional form at 2x).
     let stats = crate::exec::graph_stats::GraphStats::with_row(graph, row, params);
     let bound = row_bound(row);
     select_start(path, row, &stats, &bound, conjuncts)
+}
+
+/// Compute the schema-level [`StartPlan`] for `path` under `row`'s entry
+/// schema (called on a [`WalkPlans::start_plan`] cache miss).
+pub(super) fn plan_start(
+    graph: &ExecGraph<'_>,
+    path: &PathPattern,
+    params: &BTreeMap<String, Value>,
+    conjuncts: &[Expr],
+    row: &Row,
+) -> StartPlan {
+    if !pattern_self_contained(path, row) {
+        StartPlan::IndexZero
+    } else if has_row_dependent_node_predicate(path, conjuncts, row) {
+        StartPlan::Dynamic
+    } else {
+        let stats = crate::exec::graph_stats::GraphStats::new(graph.base(), params);
+        let bound = row_bound(row);
+        select_start_plan(path, &stats, &bound, conjuncts)
+    }
+}
+
+/// Resolve a schema-level [`StartPlan`] against `row`'s concrete bindings.
+fn resolve_start_plan(plan: StartPlan, path: &PathPattern, row: &Row) -> Option<Selection> {
+    match plan {
+        StartPlan::IndexZero | StartPlan::Dynamic => None,
+        StartPlan::BoundPivot(k) => Some(match bound_node(&path.nodes[k], row) {
+            Some(id) => Selection::Pivot((k, id)),
+            None => Selection::Cheapest(k),
+        }),
+        StartPlan::Cheapest(k) => Some(Selection::Cheapest(k)),
+    }
+}
+
+/// Schema-level start-selection ranker shared by [`select_start`] and
+/// [`plan_start`]: scores element 0 and every eligible element `k >= 1` and
+/// returns the winning [`StartPlan`].
+fn select_start_plan(
+    path: &PathPattern,
+    stats: &crate::exec::graph_stats::GraphStats<'_>,
+    bound: relate_planner::Bound<'_>,
+    conjuncts: &[Expr],
+) -> StartPlan {
+    // Element 0's price derives once, here, for the beats-element-0 gate
+    // of the bound pivot and the cheapest arm alike.
+    let est0 = element_estimate(stats, path, bound, conjuncts.iter(), 0);
+    let Some((k, _)) = (1..path.nodes.len())
+        .filter(|&k| path.nodes[k].variable.is_some() && prefix_plain(path, k))
+        .map(|k| (k, element_estimate(stats, path, bound, conjuncts.iter(), k)))
+        // Strictly fewer rows than element 0: the basis only orders
+        // candidates priced alike (R1), it never admits a dearer one.
+        .filter(|&(_, est)| est.rows < est0.rows)
+        .min_by_key(|&(k, est)| (est.key(), k))
+    else {
+        return StartPlan::IndexZero;
+    };
+    if path.nodes[k]
+        .variable
+        .as_ref()
+        .is_some_and(|v| v.with_str(bound))
+    {
+        StartPlan::BoundPivot(k)
+    } else {
+        StartPlan::Cheapest(k)
+    }
+}
+
+/// Whether any eligible unbound labeled node in `path` has an inline property
+/// map, inline `WHERE`, or clause `WHERE` property predicate referencing a
+/// variable already bound in `row` (which can supply row-derived index seeks
+/// and alter per-row cardinality estimates).
+fn has_row_dependent_node_predicate(path: &PathPattern, conjuncts: &[Expr], row: &Row) -> bool {
+    if row.is_empty() {
+        return false;
+    }
+    let entry_bound = row_bound(row);
+    let mut refs: HashSet<String> = HashSet::new();
+    for (k, np) in path.nodes.iter().enumerate() {
+        if k > 0 && (np.variable.is_none() || !prefix_plain(path, k)) {
+            continue;
+        }
+        if np.labels.is_empty() {
+            continue;
+        }
+        if np
+            .variable
+            .as_ref()
+            .is_some_and(|v| v.with_str(&entry_bound))
+        {
+            continue;
+        }
+        for expr in [np.properties.as_ref(), np.where_clause.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            refs.clear();
+            crate::eval::expr_vars(expr, &mut refs);
+            if refs.iter().any(|v| entry_bound(v)) {
+                return true;
+            }
+        }
+        if let Some(var) = np.variable.as_ref() {
+            for expr in conjuncts {
+                if !conjunct_prices_var_property(expr, var) {
+                    continue;
+                }
+                refs.clear();
+                crate::eval::expr_vars(expr, &mut refs);
+                if refs.iter().any(|v| entry_bound(v)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_var_property(expr: &Expr, var: &relate_names::SmallName) -> bool {
+    matches!(
+        expr,
+        Expr::Property { expr: inner, .. }
+            if matches!(inner.as_ref(), Expr::Variable(v) if v == var)
+    )
+}
+
+fn conjunct_prices_var_property(expr: &Expr, var: &relate_names::SmallName) -> bool {
+    matches!(
+        expr,
+        Expr::Binary { left, right, .. }
+            if is_var_property(left, var) || is_var_property(right, var)
+    )
 }
 
 /// The one start-selection ranker (ADR-0351/LABS-351, ADR-0350): every
@@ -271,20 +402,7 @@ fn select_start(
     bound: relate_planner::Bound<'_>,
     conjuncts: &[Expr],
 ) -> Option<Selection> {
-    // Element 0's price derives once, here, for the beats-element-0 gate
-    // of the bound pivot and the cheapest arm alike.
-    let est0 = element_estimate(stats, path, bound, conjuncts.iter(), 0);
-    let (k, _) = (1..path.nodes.len())
-        .filter(|&k| path.nodes[k].variable.is_some() && prefix_plain(path, k))
-        .map(|k| (k, element_estimate(stats, path, bound, conjuncts.iter(), k)))
-        // Strictly fewer rows than element 0: the basis only orders
-        // candidates priced alike (R1), it never admits a dearer one.
-        .filter(|&(_, est)| est.rows < est0.rows)
-        .min_by_key(|&(k, est)| (est.key(), k))?;
-    Some(match bound_node(&path.nodes[k], row) {
-        Some(id) => Selection::Pivot((k, id)),
-        None => Selection::Cheapest(k),
-    })
+    resolve_start_plan(select_start_plan(path, stats, bound, conjuncts), path, row)
 }
 
 /// The prefix `rels[..k]` is plain — every hop single, no variable-length
