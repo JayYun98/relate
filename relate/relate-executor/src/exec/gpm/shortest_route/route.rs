@@ -205,12 +205,6 @@ impl<'a> Route<'a> {
             .get_or_init(|| unbounded_dfs_cap(self.ctx.graph, self.shape.match_mode))
     }
 
-    /// Whether a count selector (`SHORTEST k`, ADR-0607) picks this
-    /// route's trails.
-    pub(super) fn counted(&self) -> bool {
-        matches!(self.arm, PartitionArm::Counted(_))
-    }
-
     /// Whether an inline predicate filters this route's search — the
     /// arm's own fact ([`PartitionArm::Filtered`]), read through it so the
     /// selector+filter decision keeps its one home ([`Self::try_new`]'s
@@ -422,7 +416,7 @@ impl<'a> Route<'a> {
         }
     }
 
-    fn qpp_endpoints_admitted(&self, head_at: NodeId, tail_at: NodeId) -> Result<bool> {
+    pub(super) fn qpp_endpoints_admitted(&self, head_at: NodeId, tail_at: NodeId) -> Result<bool> {
         let Some(filters) = self.qpp_filters.as_ref() else {
             return Ok(true);
         };

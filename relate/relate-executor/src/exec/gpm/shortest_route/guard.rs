@@ -230,30 +230,34 @@ pub(super) fn route_shape<'p>(
     let selection = match path.selector.as_ref()? {
         PathSelector::AnyShortest => Selection::Single,
         PathSelector::AllShortest => Selection::AllShortest,
-        // The count may arrive as a parameter: the plan cache's
-        // auto-parameterization turns a literal `SHORTEST 1` into one, so
-        // it resolves through the canonical count helper. A count that
-        // does not resolve (or is zero) stays on GPM, which owns the
-        // selector's count errors.
-        PathSelector::Shortest {
-            count: Some(count),
-            group,
-        } => {
-            let n = resolve_gpm_count(Some(count), 1, params).ok()?;
+        // The count may arrive as a parameter or be omitted (defaulting to 1,
+        // matching `exec/gpm/selector.rs`): a count that does not resolve or
+        // is zero stays on GPM, which owns the selector's count errors.
+        PathSelector::Shortest { count, group } => {
+            let n = resolve_gpm_count(count.as_ref(), 1, params).ok()?;
             counted(n, *group)?
         }
-        // `ANY k` keeps the `k` shortest, as `SHORTEST k` does (the
-        // selector's own reading); `ANY` alone stays on GPM.
+        // `ANY` / `ANY k` keeps the `k` shortest with the engine's tie-break
+        // (ADR-0203), matching `exec/gpm/selector.rs`. Bare `ANY` routes
+        // through `Keep::Paths(1)` so equal-length ties keep deterministic
+        // tie-break parity with GPM.
+        PathSelector::Any(None) => Selection::Count(Keep::Paths(1)),
         PathSelector::Any(Some(count)) => {
             let n = resolve_gpm_count(Some(count), 1, params).ok()?;
             counted(n, false)?
         }
-        PathSelector::Shortest { .. } | PathSelector::Any(_) | PathSelector::All => return None,
+        PathSelector::All => return None,
     };
-    if explicit_walk && selection.counted().is_some() {
+    let mut hop = routed_hop(path, filters, selection, spelling, match_mode, row)?;
+    // 1-hop QPP single-path selectors (`ANY SHORTEST`, `SHORTEST 1`, `ANY 1`)
+    // route through `Keep::Paths(1)` so equal-length ties keep deterministic
+    // ADR-0203 tie-break parity with GPM (matching bare `ANY`).
+    if hop.qpp_inner.is_some() && hop.selection == Selection::Single {
+        hop.selection = Selection::Count(Keep::Paths(1));
+    }
+    if explicit_walk && hop.selection.counted().is_some() {
         return None;
     }
-    let hop = routed_hop(path, filters, selection, spelling, match_mode, row)?;
     if hop.min > 1
         || !followable(hop.start, hop.rel, hop.end)
         // ADR-0776: a rel property map or inline `WHERE` rides the
@@ -354,7 +358,7 @@ fn routed_hop<'p>(
             if let Some(rel) = qpp.implicit_var_length_rel() {
                 (rel, filter, None, qpp.min, qpp.max)
             } else {
-                let (rel, inner) = qpp_hop(path, start, end, qpp, selection, row)?;
+                let (rel, inner) = qpp_hop(path, start, end, qpp, row)?;
                 (rel, filter, Some(inner), qpp.min, qpp.max)
             }
         }
@@ -384,13 +388,9 @@ fn qpp_hop<'p>(
     start: &'p NodePattern,
     end: &'p NodePattern,
     qpp: &'p QuantifiedPathPattern,
-    selection: Selection,
     row: &Row,
 ) -> Option<(&'p RelPattern, QppInner<'p>)> {
-    if !matches!(selection, Selection::Single | Selection::AllShortest)
-        || qpp.subpath_variable.is_some()
-        || qpp.where_clause.is_some()
-    {
+    if qpp.subpath_variable.is_some() || qpp.where_clause.is_some() {
         return None;
     }
     let [PatternElement::Node(head), PatternElement::Relationship(rel), PatternElement::Node(tail)] =

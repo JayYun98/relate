@@ -4,11 +4,14 @@
 use std::collections::BTreeMap;
 
 use relate_core::Value;
+use relate_ir::Direction;
 
 use crate::exec::test_support::exec_autocommit;
 use crate::graph::Graph;
 
-use super::fixtures::{parity, parity_params, InnerPlanKind};
+use super::fixtures::{
+    parity, parity_params, rich_mixed_graph, DirectionExt, EndpointCase, InnerPlanKind,
+};
 
 #[test]
 fn one_hop_qpp_interior_predicates_bytecode_and_fallback() {
@@ -104,4 +107,80 @@ fn one_hop_qpp_interior_predicates_bytecode_and_fallback() {
         !counts.qpp_plans.contains(&InnerPlanKind::Fallback),
         "parameterized query must not prepare fallback: {q_param}"
     );
+}
+
+#[test]
+fn pair_anchor_counted_selectors_on_one_hop_qpp_match_gpm() {
+    let g = rich_mixed_graph();
+
+    let selectors = [
+        "ANY",
+        "ANY 1",
+        "ANY 2",
+        "SHORTEST 1",
+        "SHORTEST 2",
+        "SHORTEST 2 GROUPS",
+        "SHORTEST GROUP",
+    ];
+    let endpoints = [
+        EndpointCase {
+            lhs: "(a {id: 0})",
+            rhs: "(b {id: 5})",
+            closed: false,
+        },
+        EndpointCase {
+            lhs: "(a {id: 0})",
+            rhs: "(b {id: 0})",
+            closed: false,
+        },
+    ];
+    let dirs = [
+        (
+            Direction::Outgoing,
+            "u:X WHERE u.active = true",
+            "v:Y WHERE v.age > 20",
+        ),
+        (Direction::Incoming, "u WHERE u.age > 10", "v:Y"),
+        (Direction::Both, "u WHERE u.active = true", "v"),
+    ];
+
+    for sel in selectors {
+        for ep in &endpoints {
+            let ret = ep.projection(true);
+            for (dir, u_pat, v_pat) in dirs {
+                let (l, r) = dir.arrows();
+                let edge = format!("({u_pat}){l}[r:A|B]{r}({v_pat})");
+                for quant in ["{0,3}", "{1,3}"] {
+                    let q = format!(
+                        "MATCH p = {sel} {} ({edge}){quant} {} RETURN {ret}",
+                        ep.lhs, ep.rhs
+                    );
+                    let counts = parity(&g, &q);
+                    assert!(counts.route_runs > 0, "must engage route: {q}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pair_anchor_qpp_single_path_selectors_match_gpm_tie_break() {
+    let g = Graph::default();
+    exec_autocommit(
+        &g,
+        "CREATE (s:N {id: 0, ok: true}), (t:N {id: 9, ok: true}),
+                (m1:N {id: 1, ok: true}), (m2:N {id: 2, ok: true}), (m3:N {id: 3, ok: true}),
+                (s)-[:B]->(m1)-[:B]->(t),
+                (s)-[:A]->(m2)-[:A]->(t),
+                (s)-[:A]->(m3)-[:A]->(t)",
+    )
+    .unwrap();
+    for sel in ["ANY", "ANY 1", "ANY SHORTEST", "SHORTEST 1"] {
+        let q = format!(
+            "MATCH p = {sel} (a:N {{id: 0}}) ((u:N WHERE u.ok = true)-[r:A|B]->(v:N WHERE v.ok = true))+ (b:N {{id: 9}}) \
+             RETURN [n IN nodes(p) | n.id], [x IN r | type(x)]"
+        );
+        let counts = parity(&g, &q);
+        assert!(counts.route_runs > 0, "must engage route: {q}");
+    }
 }

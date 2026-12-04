@@ -108,7 +108,9 @@ impl<'a, 'g> Ball<'a, 'g> {
                 }
                 if let std::collections::hash_map::Entry::Vacant(slot) = self.depth.entry(node) {
                     slot.insert(next_depth);
-                    next.push(node);
+                    if self.search.admits_interior(node)? {
+                        next.push(node);
+                    }
                 }
             }
         }
@@ -388,6 +390,10 @@ impl<'a, 'g> ClassWalk<'a, 'g> {
                 if stop? {
                     return Ok(true);
                 }
+                continue;
+            }
+            if !self.search.admits_interior(next)? {
+                walk.leave();
                 continue;
             }
             frames.push(Frame {
