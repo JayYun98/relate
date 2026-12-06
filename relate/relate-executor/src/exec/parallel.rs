@@ -9,7 +9,7 @@ use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[cfg(not(target_arch = "wasm32"))]
-use relate_core::tokens::WorkspaceCharge;
+use relate_core::tokens::{available_headroom, rounded_logical_bytes};
 use relate_core::{NodeId, Result};
 
 use crate::ctx::ExecCtx;
@@ -349,6 +349,8 @@ mod native {
         zone_skips: u64,
         memo: MemoCounters,
         expr_bytes: u64,
+        #[cfg(test)]
+        path_fold_bindings: u64,
     }
 
     /// Snapshot taken on a worker thread after arming coordinator flags; drops
@@ -364,6 +366,8 @@ mod native {
         start_frontier: FrontierCounters,
         start_zone_skips: u64,
         start_memo: MemoCounters,
+        #[cfg(test)]
+        start_path_fold_bindings: u64,
     }
 
     impl WorkerProfileGuard {
@@ -401,6 +405,8 @@ mod native {
                 start_frontier: frontier_counters(),
                 start_zone_skips: zone_skips(),
                 start_memo,
+                #[cfg(test)]
+                start_path_fold_bindings: crate::exec::agg_fold::path_fold_bindings(),
             }
         }
 
@@ -413,6 +419,9 @@ mod native {
                 frontier: frontier_counters().since(self.start_frontier),
                 zone_skips: zone_skips().saturating_sub(self.start_zone_skips),
                 expr_bytes: worker_graph.expression_budget_bytes(),
+                #[cfg(test)]
+                path_fold_bindings: crate::exec::agg_fold::path_fold_bindings()
+                    .saturating_sub(self.start_path_fold_bindings),
                 ..Default::default()
             };
             if self.flags.store_armed {
@@ -467,6 +476,10 @@ mod native {
             if self.expr_bytes > 0 {
                 coordinator_graph.record_expression_bytes(self.expr_bytes);
             }
+            #[cfg(test)]
+            if self.path_fold_bindings > 0 {
+                crate::exec::agg_fold::note_path_bindings(self.path_fold_bindings);
+            }
         }
     }
 
@@ -495,25 +508,102 @@ mod native {
     }
 }
 
-/// Reserve workspace memory upfront for up to `max_workers` workers, halving
-/// down to `2` if the memory pool is tight. Returns `None` when serial
-/// execution should be used (`max_workers <= 1`, already inside a worker, or
-/// pool cannot fit 2 workers).
+/// Fast pre-check for whether parallel execution can engage on `graph`
+/// (threads > 1, not already inside a worker, read-only snapshot without
+/// pending writes, and non-`wasm32`). Callers can check this before opening a
+/// [`CandidateStream`] so serial runs avoid extra work.
+pub(crate) fn can_run_parallel(graph: &ExecGraph<'_>) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = graph;
+        false
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        relate_core::resolve_query_threads() > 1
+            && !native::in_parallel_worker()
+            && graph.shared_read_view().is_some()
+    }
+}
+
+/// Size worker count from the active ledger's remaining headroom without
+/// mutating `peak_bytes`, `peak_reserved`, or the backing `PeakPool`, halving
+/// down to `2` if the pool is tight. Each spawned worker retains its own live
+/// `WorkspaceCharge` directly against the shared `TokenLedger`.
+/// Returns `None` when serial execution should be used (`max_workers <= 1`,
+/// already inside a worker, or headroom cannot fit 2 workers).
 #[cfg(not(target_arch = "wasm32"))]
-fn reserve_workers(max_workers: usize, per_worker_bytes: u64) -> Option<(usize, WorkspaceCharge)> {
+fn reserve_workers(max_workers: usize, per_worker_bytes: u64) -> Option<usize> {
     if max_workers <= 1 || native::in_parallel_worker() {
         return None;
     }
+    let Some(headroom) = available_headroom() else {
+        return Some(max_workers);
+    };
     let mut w = max_workers;
     while w >= 2 {
-        if let Some(charge) =
-            WorkspaceCharge::try_retain_with(|| (w as u64).saturating_mul(per_worker_bytes))
-        {
-            return Some((w, charge));
+        let needed = rounded_logical_bytes((w as u64).saturating_mul(per_worker_bytes));
+        if needed <= headroom {
+            return Some(w);
         }
         w /= 2;
     }
     None
+}
+
+/// Run one `NodeId` slice through parallel morsel work-stealing if it meets
+/// `hint.min_starts` and `reserve_workers` succeeds. Returns `Ok(true)` if
+/// parallel workers ran, or `Ok(false)` when declined.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn run_ids_morsels<Acc, Out, Work, Merge>(
+    ctx: ExecCtx<'_>,
+    shared: &crate::overlay::SharedReadView<'_>,
+    configured: usize,
+    ids: &[NodeId],
+    prior_lids: &[Option<u32>],
+    count_reads: bool,
+    hint: MorselWorkHint,
+    per_worker_bytes: u64,
+    abort: &AtomicBool,
+    acc: &mut Acc,
+    work: &Work,
+    merge: &mut Merge,
+) -> Result<bool>
+where
+    Out: Send,
+    Work: Fn(ExecCtx<'_>, &MorselSource<'_>) -> Result<Out> + Sync,
+    Merge: FnMut(&mut Acc, Out) -> Result<()>,
+{
+    if ids.len() < hint.min_starts {
+        return Ok(false);
+    }
+    let chunk_size = hint.chunk_size(ids.len(), configured);
+    let num_chunks = ids.len().div_ceil(chunk_size);
+    let Some(workers) = reserve_workers(configured.min(num_chunks), per_worker_bytes) else {
+        return Ok(false);
+    };
+    let cursor = AtomicUsize::new(0);
+    let source = MorselSource {
+        kind: MorselSourceKind::Ids {
+            ids,
+            prior_lids,
+            chunk_size,
+            count_reads,
+            cursor: &cursor,
+            abort,
+        },
+    };
+    spawn_workers(
+        ctx,
+        shared,
+        workers,
+        abort,
+        acc,
+        |worker_ctx| work(worker_ctx, &source),
+        merge,
+    )?;
+    Ok(true)
 }
 
 /// Run a [`CandidateStream`] in parallel across read-only MVCC worker threads
@@ -530,19 +620,19 @@ fn reserve_workers(max_workers: usize, per_worker_bytes: u64) -> Option<(usize, 
 /// - `Err(e)` when any worker failed (propagating the first error after
 ///   signaling siblings to abort at the next morsel boundary).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_stream_parallel<Out, Work, Merge>(
+pub(crate) fn run_stream_parallel<Acc, Out, Work, Merge>(
     ctx: ExecCtx<'_>,
     stream: &CandidateStream,
     hint: MorselWorkHint,
     per_worker_bytes: u64,
-    init_acc: Out,
+    init_acc: Acc,
     work: Work,
     mut merge: Merge,
-) -> Result<Option<Out>>
+) -> Result<Option<Acc>>
 where
     Out: Send,
     Work: Fn(ExecCtx<'_>, &MorselSource<'_>) -> Result<Out> + Sync,
-    Merge: FnMut(&mut Out, Out) -> Result<()>,
+    Merge: FnMut(&mut Acc, Out) -> Result<()>,
 {
     #[cfg(target_arch = "wasm32")]
     {
@@ -570,52 +660,41 @@ where
 
         match stream {
             CandidateStream::Ids(ids) => {
-                if ids.len() < hint.min_starts {
-                    return Ok(None);
-                }
-                let chunk_size = hint.chunk_size(ids.len(), configured);
-                let num_chunks = ids.len().div_ceil(chunk_size);
-                let Some((workers, _charge)) =
-                    reserve_workers(configured.min(num_chunks), per_worker_bytes)
-                else {
-                    return Ok(None);
-                };
                 let mut acc = init_acc;
-                let cursor = AtomicUsize::new(0);
                 let abort = AtomicBool::new(false);
-                let source = MorselSource {
-                    kind: MorselSourceKind::Ids {
-                        ids,
-                        prior_lids: &[],
-                        chunk_size,
-                        count_reads: false,
-                        cursor: &cursor,
-                        abort: &abort,
-                    },
-                };
-                spawn_workers(
+                if run_ids_morsels(
                     ctx,
                     &shared,
-                    workers,
+                    configured,
+                    ids,
+                    &[],
+                    false,
+                    hint,
+                    per_worker_bytes,
                     &abort,
                     &mut acc,
-                    |worker_ctx| work(worker_ctx, &source),
+                    &work,
                     &mut merge,
-                )?;
-                Ok(Some(acc))
+                )? {
+                    Ok(Some(acc))
+                } else {
+                    Ok(None)
+                }
             }
             CandidateStream::AllNodes => {
                 let span = ctx.graph.base().node_scan_span();
                 if span < hint.min_starts {
                     return Ok(None);
                 }
-                let Some((workers, _charge)) = reserve_workers(configured, per_worker_bytes) else {
-                    return Ok(None);
-                };
-                let partitions = ctx.graph.node_scan_partitions(workers * 8);
+                let partitions = ctx.graph.node_scan_partitions(configured * 8);
                 if partitions.len() < 2 {
                     return Ok(None);
                 }
+                let Some(workers) =
+                    reserve_workers(configured.min(partitions.len()), per_worker_bytes)
+                else {
+                    return Ok(None);
+                };
                 let chunk_size = hint.chunk_size(span, workers);
                 let mut acc = init_acc;
                 let cursor = AtomicUsize::new(0);
@@ -631,7 +710,7 @@ where
                 spawn_workers(
                     ctx,
                     &shared,
-                    workers.min(partitions.len()),
+                    workers,
                     &abort,
                     &mut acc,
                     |worker_ctx| work(worker_ctx, &source),
@@ -655,35 +734,20 @@ where
                             .expect("label ids bytes fit in u64"),
                     )?;
                     let halted = AtomicBool::new(false);
-                    let chunk_size = hint.chunk_size(ids.len(), configured);
-                    let num_chunks = ids.len().div_ceil(chunk_size);
-                    let reservation = if ids.len() >= hint.min_starts {
-                        reserve_workers(configured.min(num_chunks), per_worker_bytes)
-                    } else {
-                        None
-                    };
-                    if let Some((active_workers, _charge)) = reservation {
-                        let cursor = AtomicUsize::new(0);
-                        let source = MorselSource {
-                            kind: MorselSourceKind::Ids {
-                                ids: &ids,
-                                prior_lids: &prior_lids,
-                                chunk_size,
-                                count_reads: true,
-                                cursor: &cursor,
-                                abort: &halted,
-                            },
-                        };
-                        spawn_workers(
-                            ctx,
-                            &shared,
-                            active_workers,
-                            &halted,
-                            &mut acc,
-                            |worker_ctx| work(worker_ctx, &source),
-                            &mut merge,
-                        )?;
-                    } else {
+                    if !run_ids_morsels(
+                        ctx,
+                        &shared,
+                        configured,
+                        &ids,
+                        &prior_lids,
+                        true,
+                        hint,
+                        per_worker_bytes,
+                        &halted,
+                        &mut acc,
+                        &work,
+                        &mut merge,
+                    )? {
                         let source = MorselSource {
                             kind: MorselSourceKind::SerialIds {
                                 ids: &ids,
@@ -760,26 +824,34 @@ where
     let params = ctx.params;
     let principal = ctx.principal;
 
-    let results: Vec<std::thread::Result<Result<(Out, native::WorkerProfileDelta)>>> =
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(workers);
-            for _ in 0..workers {
-                handles.push(s.spawn(|| {
-                    let mut abort_guard = AbortOnDrop::new(abort);
-                    let _nest = native::WorkerNestGuard::enter();
-                    let profile = native::WorkerProfileGuard::enter(flags);
-                    let worker_graph = shared.materialize();
-                    let worker_ctx = ExecCtx::new(&worker_graph, params).with_principal(principal);
-                    let out = work(worker_ctx)?;
-                    abort_guard.disarm();
-                    // `work` has returned, so all worker-local `WalkTallies` and
-                    // `MemoState` guards have already dropped and flushed into TLS.
-                    let delta = profile.finish(&worker_graph);
-                    Ok((out, delta))
-                }));
-            }
-            handles.into_iter().map(|h| h.join()).collect()
-        });
+    // SAFETY: `spawn_workers` does not own or drop the caller's `LedgerGuard`;
+    // the coordinator's guard remains installed for the entire `std::thread::scope`.
+    let results: Vec<std::thread::Result<Result<(Out, native::WorkerProfileDelta)>>> = unsafe {
+        relate_core::tokens::with_active_ledger_scope(|ledger_ref| {
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    handles.push(s.spawn(|| {
+                        relate_core::tokens::with_worker_ledger(ledger_ref, || {
+                            let mut abort_guard = AbortOnDrop::new(abort);
+                            let _nest = native::WorkerNestGuard::enter();
+                            let profile = native::WorkerProfileGuard::enter(flags);
+                            let worker_graph = shared.materialize();
+                            let worker_ctx =
+                                ExecCtx::new(&worker_graph, params).with_principal(principal);
+                            let out = work(worker_ctx)?;
+                            abort_guard.disarm();
+                            // `work` has returned, so all worker-local `WalkTallies` and
+                            // `MemoState` guards have already dropped and flushed into TLS.
+                            let delta = profile.finish(&worker_graph);
+                            Ok((out, delta))
+                        })
+                    }));
+                }
+                handles.into_iter().map(|h| h.join()).collect()
+            })
+        })
+    };
 
     let mut first_panic: Option<Box<dyn std::any::Any + Send>> = None;
     let mut first_err = None;
@@ -865,9 +937,7 @@ where
         let Some(shared) = ctx.graph.shared_read_view() else {
             return Ok(None);
         };
-        let Some((workers, _charge)) =
-            reserve_workers(configured.min(num_chunks), per_worker_bytes)
-        else {
+        let Some(workers) = reserve_workers(configured.min(num_chunks), per_worker_bytes) else {
             return Ok(None);
         };
 
