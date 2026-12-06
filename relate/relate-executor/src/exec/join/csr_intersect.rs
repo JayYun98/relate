@@ -7,16 +7,66 @@ use std::rc::Rc;
 
 use relate_core::{NodeId, RelId, Result};
 use relate_ir::{Direction, MatchMode};
+use relate_names::SmallName;
 
-use crate::graph::PeerHop;
+use crate::graph::{AdjReadGuards, PeerHop, RelReadGuard};
 use crate::hash_seed::IdMap;
 use crate::overlay::{ExecGraph, RetainedTotal};
 use crate::store::RelTypes;
+use crate::UsedSet;
 
 /// Soft entry cap on the per-query lazy sorted CSR cache (~4 MiB of `PeerHop`).
 /// Entries beyond this cap are returned as transient charged [`LoadedSlice`]s
 /// released when the level finishes, keeping peak memory bounded (ADR-0463, ADR-0555).
-const MAX_CSR_CACHE_ENTRIES: usize = 262_144;
+pub(super) const MAX_CSR_CACHE_ENTRIES: usize = 262_144;
+
+struct TypeSlot {
+    key: Vec<SmallName>,
+    resolved: RelTypes,
+}
+
+/// Deduplicated relationship type filters shared across pattern edges.
+pub(super) struct TypeTable {
+    slots: Vec<TypeSlot>,
+}
+
+impl TypeTable {
+    pub(super) fn new() -> Self {
+        Self { slots: Vec::new() }
+    }
+
+    pub(super) fn intern(
+        &mut self,
+        graph: &ExecGraph<'_>,
+        rel: &relate_ir::RelPattern,
+    ) -> Result<u16> {
+        let mut names: Vec<SmallName> = rel.type_names().cloned().collect();
+        names.sort_unstable();
+        names.dedup();
+        if let Some(pos) = self.slots.iter().position(|s| s.key == names) {
+            return u16::try_from(pos).map_err(|_| {
+                relate_core::Error::Semantic(
+                    "pattern has more than 65535 distinct relationship type filters".into(),
+                )
+            });
+        }
+        let slot = u16::try_from(self.slots.len()).map_err(|_| {
+            relate_core::Error::Semantic(
+                "pattern has more than 65535 distinct relationship type filters".into(),
+            )
+        })?;
+        self.slots.push(TypeSlot {
+            key: names,
+            resolved: graph.rel_types_of(rel),
+        });
+        Ok(slot)
+    }
+
+    #[inline]
+    pub(super) fn resolved(&self, slot: u16) -> &RelTypes {
+        &self.slots[slot as usize].resolved
+    }
+}
 
 /// Direction tag for CSR cache keying.
 #[inline]
@@ -73,29 +123,28 @@ impl CsrCache {
         })
     }
 
-    /// Ensure `(node, dir, type_slot)` is loaded and sorted, returning a zero-copy
-    /// detached [`LoadedSlice`].
-    pub(crate) fn load(
-        &mut self,
-        graph: &ExecGraph<'_>,
+    /// Return a cached slice for `(node, dir, type_slot)` without touching
+    /// store locks, or `None` on a cache miss.
+    #[inline]
+    pub(crate) fn get_cached(
+        &self,
         node: NodeId,
         dir: Direction,
         type_slot: u16,
-        types: &RelTypes,
-    ) -> Result<LoadedSlice> {
+    ) -> Option<LoadedSlice> {
         let key = (node, dir_key(dir), type_slot);
-        if let Some(&idx) = self.index.get(&key) {
-            return Ok(LoadedSlice {
-                slice: Rc::clone(&self.entries[idx]),
-                _charge: None,
-            });
-        }
+        self.index.get(&key).map(|&idx| LoadedSlice {
+            slice: Rc::clone(&self.entries[idx]),
+            _charge: None,
+        })
+    }
 
-        let mut list = Vec::new();
-        graph.try_for_each_hop_resolved(node, dir, types, |rid, peer| {
-            list.push(PeerHop { peer, rid });
-            Ok::<(), relate_core::Error>(())
-        })?;
+    fn finish_load(
+        &mut self,
+        graph: &ExecGraph<'_>,
+        key: (NodeId, u8, u16),
+        mut list: Vec<PeerHop>,
+    ) -> Result<LoadedSlice> {
         self.store_reads += list.len() as u64;
         list.sort_unstable_by_key(|h| (h.peer, h.rid));
 
@@ -120,6 +169,66 @@ impl CsrCache {
                 _charge: Some(charge),
             })
         }
+    }
+
+    /// Ensure `(node, dir, type_slot)` is loaded and sorted, returning a zero-copy
+    /// detached [`LoadedSlice`].
+    pub(crate) fn load(
+        &mut self,
+        graph: &ExecGraph<'_>,
+        node: NodeId,
+        dir: Direction,
+        type_slot: u16,
+        types: &RelTypes,
+    ) -> Result<LoadedSlice> {
+        if let Some(hit) = self.get_cached(node, dir, type_slot) {
+            return Ok(hit);
+        }
+
+        let key = (node, dir_key(dir), type_slot);
+        let mut list = Vec::new();
+        graph.try_for_each_hop_resolved(node, dir, types, |rid, peer| {
+            list.push(PeerHop { peer, rid });
+            Ok::<(), relate_core::Error>(())
+        })?;
+        self.finish_load(graph, key, list)
+    }
+
+    /// Ensure `(node, dir, type_slot)` is loaded and sorted using already-held
+    /// per-morsel read guards (valid only when `graph.has_no_pending_writes()`),
+    /// eliminating per-miss `RwLock` acquisitions and `Direction::Both`
+    /// `UsedSet` heap allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_with_guards(
+        &mut self,
+        graph: &ExecGraph<'_>,
+        adj: &AdjReadGuards<'_>,
+        rels: &RelReadGuard<'_>,
+        node: NodeId,
+        dir: Direction,
+        type_slot: u16,
+        types: &RelTypes,
+        seen_scratch: &mut UsedSet,
+    ) -> Result<LoadedSlice> {
+        debug_assert!(graph.has_no_pending_writes());
+        if let Some(hit) = self.get_cached(node, dir, type_slot) {
+            return Ok(hit);
+        }
+
+        let key = (node, dir_key(dir), type_slot);
+        let mut list = Vec::new();
+        adj.for_each_hop_at(
+            rels,
+            node,
+            dir,
+            graph.snapshot_ts(),
+            types,
+            seen_scratch,
+            |rid, peer| {
+                list.push(PeerHop { peer, rid });
+            },
+        );
+        self.finish_load(graph, key, list)
     }
 }
 
