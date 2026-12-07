@@ -7,6 +7,1389 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] — 2026-12-07
+
+### Added
+
+- `SHOW DATABASES YIELD` now exposes Neo4j's verbose id and polled columns —
+  `databaseID`, `serverID`, `lastCommittedTxn`, `replicationLag`,
+  `currentPrimariesCount`, `currentSecondariesCount`,
+  `requestedPrimariesCount` and `requestedSecondariesCount` — with the
+  single-primary standalone values; a bare `SHOW DATABASES` keeps its thirteen
+  default columns.
+- `CypherValue` carries the UUID kind (ADR-0747): a UUID — `uuid()`'s
+  result or a stored UUID property — now keeps its type across every
+  surface instead of degrading to a string. The HTTP typed response tags
+  it `{"$type":"UUID","_value":"<canonical hyphenated text>"}` where it
+  tagged `STRING` before, and `columnTypes` stamps `UUID`. Python binds
+  `uuid.UUID` parameters as the UUID kind (so they now compare equal to
+  stored UUID properties) and returns `uuid.UUID` results; the C ABI
+  gains the additive `RELATE_V_UUID` kind with `relate_value_string`
+  serving the text, read by the Go/Java/JavaScript/Swift/.NET clients
+  into their natural UUID types.
+- `DEFINE PROCEDURE p() :: VOID { … }` (behind `RELATE_PREVIEW=local-callables`)
+  declares a local procedure with no output, the same as omitting the output
+  list.
+- `new RelateDb` and `RelateDb.open` take an `options` object for the
+  engine knobs other surfaces read from environment variables
+  (`maxTraversalDepth`, `expressionMemoryLimit`, `expressionMemoBudget`,
+  `logicalGraphSizeLimit`, `concurrentLogicalWorkspaceLimit`, `safeMode`).
+  An unknown key or a value the engine refuses throws at the open.
+- Android: the Java client now ships as `ai.relatedb:relate-android`, an AAR
+  with 64-bit `arm64-v8a` and `x86_64` natives (16 KB page aligned, minimum
+  API 26), published to Maven Central with every release. See
+  `docs/api/java/spec.md`.
+- `relate import --graph-type` installs a graph type derived from the import's
+  headers: the id column is the key, every other property is typed and
+  optional, and each relationship type gets a pattern. The imported store
+  declares its model like a notebook-built one, refuses a mistyped value or a
+  duplicate key afterwards, and the import costs the same time and memory as
+  without the flag. Conflicting declarations of one label are a validation
+  error naming both files.
+- The WASM bundle ships `parseEnvelope` (`@relate/relate-wasm/envelope.js`):
+  it parses an envelope's text without rounding 64-bit integers — an integer
+  beyond ±(2^53 − 1) comes back as a `bigint`, small integers and floats stay
+  `number`, as in the JavaScript client. `JSON.parse` on the same text
+  still rounds.
+- The structured plan document (`relate.plan/v1`: Python `consume().plan`, the
+  C ABI and the clients over it, MCP) now carries the operator counter groups
+  the CLI, HTTP and Bolt output already had, under an operator's `actual`, each
+  only when that operator ran: `vector_scan` (`{matrix, value_scan}`, which path
+  served a vector `SEARCH` — the packed matrix, or the value sweep it declined
+  to), `expand_into` and `hash_join`. The Java client models them as
+  `PlanVectorScan`, `PlanExpandInto` and `PlanHashJoin`.
+- A binary vector companion for node vector indexes (ADR-0424, experimental,
+  off unless `RELATE_VECTOR_COMPANION=on`): a vector `SEARCH` over a
+  BINARY-quantized index estimates every vector's score from a derived 1-bit
+  code and reranks the best candidates exactly, so returned scores are the
+  exact scores while recall is approximate. `vector.default_search_expansion_factor`
+  sets the rerank width. `PROFILE` reports the path as `VectorScanCompanion` (the
+  `companion` count of `ClauseMetrics::vector_scan`) beside `VectorScanMatrix` and
+  `VectorScanValue`, and the plan document (`relate.plan/v1`: Python, the C ABI
+  and the clients, MCP) carries it as `actual.vector_scan.companion` (Java:
+  `PlanVectorScan.companion`).
+- Node client (`@relate/relate`): `Database#close()` and
+  `Connection#close()` release a handle — `db.close()` is the one way a
+  file store becomes reopenable in the same process, `conn.close()`
+  rolls back an open transaction. Both idempotent; calls on closed
+  handles throw `ClosedError`, and a synchronous call during an
+  in-flight async query throws `SyncRefusalError` (both caught with
+  `instanceof`, like Go's `ErrClosed`); a garbage-collected handle is
+  closed by a finalizer as the safety net.
+- Python: `Connection.memory_usage()` returns the engine's logical memory
+  charge as a `relate.MemoryUsage(used, limit)` named tuple — the live
+  graph and index bytes the logical graph size limit is enforced on, not
+  process RSS (a vector payload is a 16-byte header plus its packed bytes).
+- Rust API: `Connection::classify(cypher, params) -> Result<QueryResult>`
+  (ADR-0773) — the access gate's classifier: the plan-derived query type,
+  structured plan tree and plan-time notifications of the statement as
+  sent, with parameters bound, never executed (a caller-typed `PROFILE`
+  included).
+- `relate query --classify "<statement>"` classifies each statement through
+  `Connection::classify` (ADR-0773) instead of executing it — the plan-derived
+  query type, structured plan tree and plan-time notifications of the
+  statement as typed, rendered exactly like an `EXPLAIN` run's result. The
+  machine modes (`json`, `jsonl`, `envelope`, `toon`) carry the
+  classification as a new `queryType` key beside the plan on every
+  plan-carrying result (`EXPLAIN`/`PROFILE` included); a `--classify` run of
+  a `PROFILE`-prefixed write reports the write and leaves the graph
+  untouched, and a statement that cannot be planned fails with the same text
+  and exit code a plain run reports. The flag is scoped to the `query` verb:
+  the bare path-first form rejects it as an unknown flag (exit 2).
+- Statement classification without execution on every client surface
+  (ADR-0773, ADR-0774): plan a statement **as sent** — parameters bound,
+  nothing executed — and read the plan-derived query type, the structured
+  plan and the plan-time notifications. A caller-typed `PROFILE`
+  classifies as the statement it wraps and never runs; a syntax error
+  echoes the caller's own statement (no injected `EXPLAIN` prefix),
+  byte-identical to the plain run's report. New entry points:
+  `relate_classify_params` (C ABI), `Connection.classify` and native
+  `Database.classify` (Python), `RelateDb.classify` (WASM, its envelope
+  carrying `queryType`), `classify` / `classifyAsync` (JavaScript),
+  `Connection.classify` (Java), `Classify` / `ClassifyParams` (Go),
+  `Connection.classify(_:_:)` (Swift) and `Classify` / `ClassifyAsync`
+  (.NET).
+- The wasm package's `RelateDb` exposes the connection's explicit
+  transaction: `begin()`, `commit()`, and `rollback()` (ADR-0775).
+  Statements between `begin()` and the end — including a whole
+  `executeScript` — run inside it: they see their own uncommitted
+  writes, nothing is durable until `commit()`, and `rollback()` (or
+  dropping the handle, including `reset()`) discards them. `commit()`
+  returns the store's bookmark (`relate:<n>`) or `undefined` when the
+  transaction committed nothing. `BEGIN`/`COMMIT`/`ROLLBACK` remain
+  Cypher parse errors — the methods are the surface, as on the Python
+  package and the C ABI.
+- `--load-csv-max-bytes SIZE` on the query session and `RELATE_LOAD_CSV_MAX_BYTES` everywhere: the per-file `LOAD CSV` byte cap (default 8 MiB, ADR-0081) is now raisable from the CLI and the environment, 1 byte through 64 MiB — previously only `OpenOptions.load_csv_max_bytes` could raise it, so a 9 MiB CSV could not be loaded except by splitting it.
+- `VectorCoords::map_coords` maps a vector's coordinates to a `Vec<R>` with one
+  family dispatch per vector (the collecting form of `iter`), and an internal
+  early-exit walk beside it. `Database::open` of a store holding FLOAT32 vectors
+  uses both, so the open path no longer pays the per-coordinate dispatch that
+  the half-width vector families introduced: a 100k-vector open retires 1.013x
+  the instructions of the build before those families (it had regressed to
+  1.32x). The vector codec, search, and every durable format are unchanged.
+- Relationship patterns accept the openCypher Unicode dash and
+  arrowhead spellings exactly where the grammar admits them: `MATCH
+  (a)-[r]–(b)` parses and runs, every position mixing the ASCII and
+  Unicode spellings freely (`⟨–`, `<–`, `–[r]–⟩`), while arithmetic
+  minus, unary minus, `-=` and list-slice negatives still reject a
+  Unicode dash as `InvalidUnicodeCharacter`.
+
+### Changed
+
+- A vector is now stored as its packed buffer instead of one JSON number per
+  coordinate: a family tag and the little-endian coordinate bytes as base64, in
+  the WAL, the Parquet checkpoint and the JSON snapshot (ADR-0735). On a
+  10,000 x 384 FLOAT32 store the checkpoint shrinks from 63 MB to 21 MB and the
+  peak memory while opening drops from 306 MiB to 82 MiB (Parquet) and from 441
+  MiB to 54 MiB (JSON). Stores written by earlier builds still open and are
+  rewritten at the next checkpoint; the new format is refused by older
+  binaries.
+- Under a typed request content type (`application/vnd.neo4j.query` and
+  its versioned family), payload shapes now match the Query API wire
+  contract: `Integer`/`Float` and Vector coordinates must be JSON
+  strings, a `Point` must be its EWKT string (the legacy
+  `{coordinates, crs}` object no longer folds to a map), a `Vector`
+  must carry its `coordinatesType`, and the non-finite Float spellings
+  are exactly `Infinity`/`-Infinity`/`NaN` — anything else is a 400
+  naming the parameter and tag. Plain `application/json` requests are
+  unchanged.
+- `CALL db.ontology.set` accepts a document whose `schema` URL names any
+  released Ontology Graph Spec version at its canonical base — today
+  1.0.0 and 1.1.0 (ADR-0744). An accepted older version is re-stamped:
+  the stored canonical form, and the URI `db.ontology.get` returns, is
+  always the latest one. Stored 1.0.0-URI documents open, render and
+  `apply` like 1.1.0 documents; URLs at any other base — the retired
+  draft line, unreleased versions — are refused exactly as before
+  (the tolerant spellings of a released version's canonical URI, such
+  as a missing `schema.json`, are accepted), and an older version's
+  URI never revives its retired members.
+- The C ABI's error shape gains a machine-readable `kind` field — the engine's binding kind (`"StorageError"`, `"SyntaxError"`, `"WriteConflict"`, …) — and every embedded client (JS, Java, Go, Swift, .NET) exposes it beside the classification, so a caller branches on the failure class without parsing the message.
+- The embedded clients show the engine's own storage, locked and IO message text — naming the store their own process supplied — where they previously reported the fixed `internal error`; caught panic payloads keep the fixed text, and the remote surfaces (Bolt, HTTP) keep the genericized text (ADR-0745).
+- `db.ontology.set`'s document engine is now the published
+  `ontology-graph-spec` library (ADR-0744 §4) — the same decode,
+  validation and canonical-form semantics Neo4j's own ontology
+  procedures run. Generated constraint names and ids follow the
+  library (`id_Person_key`, entry id `key_Person_id`); a relationship
+  entry without a `type` is a validation error again; a `label` naming
+  a different label than `labels.identifier` is carried; an explicit
+  `false` shorthand flag is preserved in the stored form and an empty
+  `labels` object omitted from it. Validation messages are the
+  library's: a `null` inside a `custom` payload, an empty
+  existence-constraint property list, a negative endpoint count and a
+  `pattern`+`one_of` pair are now refused at validation.
+- A range filter on an unindexed key whose bound is a parameter
+  (`WHERE p.age > $min`) is now priced from the parameter's value and the
+  key's observed minimum and maximum, instead of a fixed third of the
+  label, so the planner picks the cheaper start for selective and
+  unselective values alike. A cached plan priced from a value is
+  re-checked on every hit and re-planned when a later value's selectivity
+  falls in another factor-of-two bucket; a template that keeps moving
+  settles after a bounded number of re-plans. `EXPLAIN` with parameters
+  shows the same estimate the executed plan uses (ADR-0712).
+- A FLOAT16 or BFLOAT16 vector now holds two bytes per coordinate in memory and
+  in the durable form instead of four (ADR-0736): the value keeps its 16-bit
+  family, the scan converts in place, and the packed `f32` search matrix
+  declines such a vector rather than copy it back to four bytes. A store written
+  by an earlier build, which kept these vectors as `f32`, still opens and
+  narrows them exactly. FLOAT32 stays the stored type when no kind is declared
+  until the recall gate of that ADR passes; declared kinds are never narrowed.
+- `substring()`, `left()`, `right()` and string slicing are about 26×
+  faster at long ASCII offsets: they no longer decode every character
+  before the start index. Results are unchanged.
+- A vector stored with no declared coordinate type now defaults to FLOAT16
+  instead of FLOAT32 (ADR-0772): two bytes per coordinate in memory and in the
+  stored form. A declared FLOAT32, FLOAT64 or integer coordinate type is never
+  narrowed, and a coordinate outside the FLOAT16 range fails with the typed
+  inexact-coordinate error rather than saturating. No query input changes today
+  because every current producer names its coordinate type.
+- A product carrying number literals now evaluates the way the reference
+  engine does: the literals multiply together first and the other operand
+  by their product last (ADR-0779). `WITH 0.0 AS x RETURN x * 1.0E308 * 10`
+  answers `NaN` (was `0.0`), `x * 0.2 * 0.3` answers `0.006` for `x = 0.1`,
+  an overflowing integer literal pair fails whatever it multiplies, and
+  `duration('PT0S') * 1.0E308 * 10` is rejected. Sums, differences and
+  quotients keep their written order.
+- A map value now stores up to 16 entries in a fitted sorted vector instead
+  of a `BTreeMap`, cutting the fixed memory cost of small maps: a list of
+  500k one-key maps peaks near 230 MB instead of 625 MB. Rust code builds
+  map values with `Value::map(..)`; `Value::Map` now holds `Arc<ValueMap>`.
+- A BINARY-quantized vector index (the DDL default) is now served by the
+  RaBitQ binary companion automatically: vector `SEARCH` keeps exact scores
+  and recall@10 at or above 0.99 at the default rerank width, at a few
+  percent of the stored vector memory; `RELATE_VECTOR_COMPANION=off` restores
+  the exact scan (ADR-0780).
+- Full-text SEARCH and the `db.index.fulltext.query*` procedures read
+  the index's posting lists instead of walking every indexed document:
+  a term no document holds, or one few documents hold, no longer costs
+  a scan of the whole population, and repeated scans of one index inside
+  a statement (growth rounds, combined sources, driven rows) stop
+  re-scanning the population per row. Scores and results are unchanged.
+- The over-limit refusal names the configured cap and the ways past it — `LOAD CSV file exceeds byte limit: the per-file cap is 8 MiB (8388608 bytes); split the file, raise it with --load-csv-max-bytes or RELATE_LOAD_CSV_MAX_BYTES (up to 64 MiB), or build a new store with relate import` — instead of stopping at `LOAD CSV file exceeds byte limit`.
+- An out-of-range `OpenOptions.load_csv_max_bytes` fails the open naming the field (`invalid load_csv_max_bytes: must be between 1 and 67108864 bytes (64 MiB)`); a bad CSV root keeps the generic `LOAD CSV invalid configuration`.
+- Full-text `SEARCH` and `db.index.fulltext.query*` now cache each fulltext
+  index's inverted corpus at the graph level across statements with selective
+  write-dirt invalidation (ADR-0781): after the first committed read warms an
+  index, later queries over an unchanged index skip rebuilding the corpus so
+  absent and rare terms answer in O(1)/O(df) end-to-end while unrelated writes
+  keep cached corpora warm.
+- The accepted Ontology Graph Spec version rises to 1.2.0 (from 1.1.0):
+  documents stamped with the 1.2.0 canonical URI are now accepted by
+  `db.ontology.set` and the vault's committed ontology file; older
+  released versions (1.0.0, 1.1.0) stay accepted and re-stamped to 1.2.0
+  at `set`; the `ontology.supported.version` capability row reads
+  `1.2.0`; and every data-source mapping entry (node, relationship,
+  query) carries a `custom` map of the same null-free payload the
+  document-level `custom` takes. Delivered by the `ontology-graph-spec`
+  0.14.3 bump under ADR-0810 — the read-range gate reads the
+  released-version list from the library, so the ceiling follows the
+  crate.
+
+### Removed
+
+- The packed `f32` vector matrix is deleted (ADR-0786). A `NONE`- or
+  `SCALAR`-quantized vector index — and a `BINARY` one the RaBitQ companion
+  declines — answers `SEARCH` with the exact `Value` scan, within about 1.4x
+  of the deleted matrix's p50 while resident memory drops by the matrix's
+  second copy of the vectors (about 404 MiB at 100,000 x 1024). `PROFILE` and
+  the `relate.plan/v1` document report the vector-scan group as `{value_scan,
+  companion}`; the `VectorScanMatrix` wire arg and the `matrix` plan key are
+  gone. `RELATE_VECTOR_COMPANION=off` now selects the exact scan for every
+  index.
+
+### Fixed
+
+- A list of points stored as a property now requires one CRS: a list
+  mixing SRIDs — geographic beside cartesian, or 2D beside 3D within one
+  family — fails with live Neo4j's `TypeError` (`Collections containing
+  point values with different CRS can not be stored in properties.`)
+  instead of silently storing. A mixed-CRS list is still a valid
+  statement result, and a single point property is unaffected. A list
+  mixing temporal types (for example a date beside a duration) is refused
+  the same way, with the generic invalid-property-type error.
+- A quantified path pattern whose inner `WHERE` reads a singleton declared
+  later in the pattern (`(a)-[e]->(b) WHERE a.h > u.h` before `(u)`) no
+  longer drops trails that are valid once that singleton is bound: the
+  predicate is evaluated per iteration against the singleton's final
+  binding, as Neo4j does. The fast pattern operators leave such a pattern
+  to the per-row walker.
+- A call to a local procedure (`DEFINE PROCEDURE`, behind
+  `RELATE_PREVIEW=local-callables`) that ends a `CALL { … }` body is a unit
+  subquery: its yielded names stay inside the subquery, so sibling subqueries
+  may yield the same name and a yielded name no longer collides with an outer
+  variable.
+- `relate push` now writes to Neo4j 2026.04: every write batch used to be
+  sent as `Content-Type: application/vnd.neo4j.query.v1.2`, which that
+  server rejects with HTTP 415 (the UUID typed-JSON dialect only arrives
+  with Neo4j 2026.07) — so `push` could not write to it at all while
+  `pull` worked. Each batch is now sent at the lowest typed-JSON version
+  that carries its values (base types as v1.0; a batch carrying a VECTOR
+  as v1.1, Neo4j 2025.11; a UUID as v1.2, 2026.07), and a server that
+  still rejects the dialect fails that batch loudly, naming the media
+  type and the value type that gated it.
+- Typed request parameters on `relate serve` bind the Cypher type their
+  `$type` tag names instead of silently degrading: a temporal parameter
+  (`Date`, `Time`, `LocalTime`, `LocalDateTime`, `OffsetDateTime`,
+  `ZonedDateTime`, `Duration`) binds its temporal type (not its ISO
+  STRING), a `UUID` parameter binds `UUID` (not STRING), and a `Vector`
+  parameter honors its `coordinatesType` — `vector([1,2,3],3,INT8)`
+  lands a `VECTOR` with INTEGER8 coordinates, not `LIST<FLOAT>`
+  (ADR-0743). `relate push` into a served remote now keeps every pushed
+  property's Cypher type, as its spec always claimed.
+- A conditional whose arms disagree on what they do — one returns rows,
+  another updates the graph or finishes, a third only reads — is now
+  refused at plan time with
+  `SyntaxError: IncompatibleConditionalQuery: conditional arms must either all return rows or all update the graph`,
+  matching Neo4j's 42N3A. Same-class arms (all returning, all updating
+  or `FINISH`, or all read-only such as two reading `CALL … YIELD`
+  arms) compose as before, and a lone arm of any class still runs.
+- A negative `SKIP`/`LIMIT` after a `SHOW … YIELD` is now rejected at compile
+  time as a `SyntaxError`, and a non-string `SHOW DATABASE $name` parameter is
+  an `ArgumentError`, matching Neo4j.
+- Concurrent writable first opens of a store that still carries the legacy `.cypherlite.*` ownership markers serialize instead of failing spuriously: the loser of the adoption race now proceeds once the winner finishes (or fails with the typed `storage locked:` refusal), and no open reports the both-spellings hand repair for a shape a racing rename only appeared to leave behind.
+- Opening a markdown vault no longer silently loads a file whose
+  frontmatter does not parse as a body-only node (properties and links
+  absent, invisible to every property-keyed query). The open now fails
+  naming the vault file and the parse error with its line — the same
+  fail-closed shape as the key-mismatch refusal (ADR-0746). A vault
+  that opens is a vault whose every node is fully loaded; fix or remove
+  a broken-frontmatter file to open a vault that carries one.
+- `datetime('2024-02')` and `localdatetime('2024-02')` (year-and-month-only
+  strings) parse as year and month — `2024-02-01T00:00:00Z` and
+  `2024-02-01T00:00:00` — instead of reading the `-02` as a zone offset and
+  defaulting the month to January (`2024-01-01T00:00:00-02:00`).
+- Zoned `datetime` plus or minus a duration across a DST change now
+  re-resolves the UTC offset in the value's zone instead of keeping the old
+  one: the duration's month/day components move the wall clock civilly
+  (same local time on the new day, at the zone's own offset there), and
+  the sub-day components move the instant (the wall time follows the
+  offset change). Values in offset-only zones (`Z`, `+01:00`, `GMT+03:00`)
+  are unchanged.
+- Procedure calls inside nested bodies are judged by their call site, as
+  Neo4j judges them: a non-void `CALL` without `YIELD` inside a
+  `CALL { … }` body, a `WHEN`/`ELSE` arm or an `EXISTS`/`COUNT`/`COLLECT`
+  body now fails with the missing-`YIELD` error (42N25) instead of
+  silently running — a nested body never inherits the standalone-call
+  exemption, not even a naked `CALL { … }` as the whole statement — and
+  a body stage followed by `NEXT` (its `UNION` arms included, in a
+  `CALL { … }` body, a `WHEN` arm or an expression subquery alike) can no
+  longer conclude with `CALL … YIELD` (the incomplete-query error, 42N71).
+  A body's final stage keeps the lone-call leniency, and a void call
+  without `YIELD` still concludes any stage.
+- `CALL { … } IN TRANSACTIONS` bodies that both read and write the graph now run one execution per row, so each execution observes the writes of the earlier executions of its batch — matching Neo4j at every batch size. Previously a read inside the body saw either no other execution's writes (a read before the write) or later executions' writes too (a read after the write), depending on clause order; write-only bodies (bulk `CREATE`, the `MERGE` upsert, the scope-clause bulk delete) keep their one-pass-per-batch bulk path, and a body carrying a procedure call runs per row.
+- A node or relationship pattern whose label expression nests a
+  parenthesised conjunction under `&` — for example
+  `MATCH (n:(City&Person)&City)` — no longer matches every node: the
+  requirement was dropped entirely, so such a query returned the whole
+  population instead of only the nodes carrying every label of the
+  chain. The grouped spelling now plans and answers exactly like the
+  flat `A&B&C` chain.
+- A relationship pattern whose types are a conjunction — `[:A&B]` or
+  the legacy `[:A:B]` — no longer matches every relationship: it
+  answers no relationship, as the reference engine does.
+- JSON and markdown checkpoints no longer degrade a stored UUID property
+  to a STRING on disk: the property round-trips under a `uuid` tag, and
+  a checkpoint whose content carries a UUID stamps `value_encoding: 4`
+  (a store that old binary refuses closed at its gate rather than
+  misreading — the WAL and Parquet paths already kept UUIDs). CLI
+  table/CSV output renders UUID cells unquoted, and the Cypher literal
+  form is `uuid('…')`.
+- `linenumber()` and `file()` inside `LOAD CSV` now answer after a
+  non-aggregating `WITH` (`WITH row RETURN linenumber()`), as Neo4j does, instead
+  of returning `null`; an aggregating `WITH` still yields `null` (ADR-0731).
+- A `LOAD CSV` row variable is visible to the later clauses of a `CALL () { … }` /
+  `CALL (*) { … }` / `CALL (x) { … }` body; it was reported as undefined.
+- `MATCH (n:L {p: v}) USING INDEX n:L(p)` is accepted: the pattern's inline property map
+  (and an element-pattern `WHERE`) fulfils the index hint like a clause `WHERE`.
+  It was rejected as an unfulfillable hint.
+- An expression that starts with a parenthesised operand followed by a
+  subtraction — for example `WITH 5 AS l2 RETURN (l2) - 3` or
+  `(l2) - (avg(m))` — no longer fails with `expected -> or -`: the `-`
+  was read as the start of a relationship pattern. It now evaluates as
+  a subtraction; real patterns such as `WHERE (a)-[:R]->(b)` and
+  `[(a)--(m) | m.x]` are unaffected.
+- `WITH DISTINCT * WHERE …` (and `… ORDER BY … WHERE …`) after a
+  `CALL … YIELD` no longer fails with `variable not defined`: the star
+  projection now carries the yielded variables into the scope the
+  subclauses see, exactly like `MATCH`/`UNWIND` variables. The same fix
+  covers `MERGE`-bound variables (`MERGE (n:X) WITH DISTINCT * WHERE
+  n.p …`) and `CALL { … }` subquery exports
+  (`CALL { … RETURN x AS y } WITH DISTINCT * WHERE x …`), which were
+  dropped from that scope the same way.
+- `toFloat()`/`toFloatOrNull()` (and `toFloatList()` string elements) no
+  longer fold a second leading sign into the parsed value:
+  `toFloat('--1')` and `toFloat('+-1')` return null now, as in Neo4j,
+  instead of `1.0`/`-1.0`.
+- A temporal value on the right of `IN` is now the compile-time type
+  mismatch (`IN requires a list, got a temporal value`) live Neo4j
+  reports, instead of answering `false` — the temporal constructor
+  family's declared result domain is never a list, so `1 IN
+  date('2024-02-29')` and every constructor spelling reject during
+  semantic analysis; list and null right operands keep their answers.
+- A `localdatetime` or `localtime` string carrying an offset or zone is
+  now a parse error instead of a silently dropped zone
+  (`localdatetime('2024-02-29T10:15+02:00')`), matching the reference
+  engine. A compact time's fraction tail must be a pure digit run.
+- `relate pull` from a Neo4j 5.x source (default language Cypher 5) now
+  copies node and relationship uniqueness constraints: the Cypher 5
+  spellings of the `SHOW CONSTRAINTS` `type` column (`UNIQUENESS`,
+  `RELATIONSHIP_UNIQUENESS`) parse to the same DDL as their Cypher 25
+  renames instead of being skipped as unsupported kinds. The pulled store
+  refuses duplicate keys again, and `relate push` from it derives its
+  merge keys from those constraints instead of planning every row as
+  `(unkeyed)`.
+- The Linux native libraries the release ships — `librelate_ffi.so` in
+  `@relate/relate-linux-x64`/`@relate/relate-linux-arm64`, and the same
+  bytes in the Java natives and the NuGet package — and the
+  `relate-linux-arm64` binary required glibc 2.39, above the documented
+  2.35 floor, so the Node client and the arm64 CLI refused to load on
+  Debian 12 and Ubuntu 22.04. Every Linux artifact now builds in the
+  pinned baseline container and the release fails if any shipped
+  glibc-linked Linux artifact exceeds the floor (#1138).
+- A failed multi-statement run reported `"committed": 0` whenever an open
+  `.begin` transaction was open, even when earlier statements had already
+  committed (an autocommit statement or an earlier committed
+  `.begin`…`.commit` block). The field now states the true durability
+  partition: autocommit statements and committed blocks count, a block
+  closed by `.rollback` counts none of its statements, and the statements
+  of the still-open transaction — from its `.begin` on — are not durable.
+  The stderr line partitions the same way:
+  `3 completed (1 committed, 2 in the open transaction, not committed)`,
+  with rolled-back slices reading `2 rolled back`.
+- `EXISTS { … }` over a void procedure call now answers `true` and a
+  `COUNT { … }` body counts the rows the call passed through, as Neo4j
+  does: a body concluding in a void call (`CALL db.awaitIndexes()`) kept
+  its rows dropped before — the fold read the terminal call's empty unit
+  result (a statement-boundary fact) as the body's rows, so
+  `RETURN EXISTS { CALL db.awaitIndexes() } AS e` answered `false` and
+  `RETURN COUNT { MATCH (n) CALL db.awaitIndexes() } AS c` counted `0`.
+  A lone void-call body now keeps its one unit row (`e = true`, `c = 1`)
+  and a void call after other clauses keeps the driving rows
+  (`c = <row count>`); a hand-built IR expression-subquery body with a
+  write is now refused in `COUNT`/`COLLECT` too, with the planner's
+  message.
+- The `=~` operator's regular-expression class escapes are now ASCII, as
+  in the Java dialect it documents, which changes the results of existing
+  queries whose patterns use them: `\w` is `[a-zA-Z_0-9]`, `\s` is
+  `[ \t\n\x0B\f\r]`, `\d` is `[0-9]`, and `\W`, `\S`, `\D` are their exact
+  complements — so `'é' =~ '\\w+'` and `'\u00A0' =~ '\\s'` now answer
+  `false` where they answered `true`. A pattern meant to match Unicode
+  letters spells it as a property class, `'é' =~ '\\p{L}+'`, which is
+  unchanged; `.`, negated classes, `\p{…}`, inline flags, `\b` and
+  non-ASCII literals keep their Unicode behavior, as they have in the
+  reference dialect. `string.regexReplace` compiles through the same seam
+  and follows.
+- `SET`/`REMOVE` of a label on a node reached through another variable
+  after a `DELETE` already removed it (same statement) now raises
+  `EntityNotFound` instead of silently applying; a label `SET` issued
+  before the `DELETE`, and a property write on the deleted node, stay
+  accepted as before.
+- `ORDER BY`, `min()` and `max()` on `DURATION` values now rank by approximate
+  length (the Cypher manual's fixed conversion: year = 365.2425 days, month =
+  30.436875 days, day = 24h) instead of the internal `(months, days, nanos)`
+  storage order. Duration equality and the always-null strict comparisons
+  (`<`, `>`, `<=`, `>=`) are unchanged.
+- `true OR zz` / `false AND zz` with an undefined variable `zz` is now
+  rejected (`Variable 'zz' not defined`) instead of silently evaluating to
+  `true`/`false` — this now matches a RETURN projection item, either
+  operand order, and a quantifier's own predicate, the positions a prior
+  fix for the `WHERE`-clause case didn't cover.
+- A POSIX-looking bracket class in an `=~` pattern is now the literal set
+  the Java dialect reads, which changes the results of existing queries
+  that use the syntax: Java has no POSIX bracket classes, so
+  `[[:alpha:]]` is a nested set of the characters `:`, `a`, `l`, `p`, `h`
+  — `'A' =~ '[[:alpha:]]'` now answers `false` where it answered `true`,
+  `':' =~ '[[:alpha:]]'` answers `true`, and a name with no POSIX meaning
+  (`'b' =~ '[[:bogus:]]'`) is an ordinary literal set rather than a
+  compile error. A pattern meant to match letters spells it as a range
+  (`[a-zA-Z]`) or a property class (`\p{L}`). `string.regexReplace`
+  compiles through the same seam and follows.
+- A cancelled or timed-out query whose cost is a hub-heavy shortest-path
+  search now returns within about a millisecond of the cancel instead of
+  running up to half the search past it (ADR-0757).
+- A `NEXT`-chain column beside an aggregate (`RETURN c0 - count(*)`) now
+  errors with `AmbiguousAggregationExpression` unless repeated as a
+  grouping key, matching Neo4j; Relate previously accepted it.
+- WASM (and any small-stack embedder) no longer aborts with `Maximum call
+  stack size exceeded` on deep variable-length traversals: the walk engine
+  that serves them — a filtered or bound endpoint, `count(*)`, a bound path
+  variable, quantified groups, the postfix quantifier, REPEATABLE ELEMENTS,
+  predicate-filtered shortest routes — is now an explicit-stack machine,
+  stack-safe at any depth the relationship count admits (Relate 1.5.0
+  trapped at ~450 hops on the 16 MiB WebAssembly stack), with unchanged
+  answers, row order and plans (ADR-0758).
+- The calendar `…Of…` component accessors of a negative duration now read
+  the truncated remainder of the stored component, matching Neo4j:
+  `duration('P-10M').monthsOfYear` answers `-10` where it answered `2`,
+  `duration('-P5M').quartersOfYear` answers `-1` (was `2`),
+  `duration('-P5M').monthsOfQuarter` answers `-2` (was `1`), and
+  `duration('-P20D').daysOfWeek` answers `-6` (was `1`). Positive
+  durations and every other duration accessor read exactly as before.
+- Zoned `datetime` literals whose wall clock occurs twice on a DST
+  fall-back night now resolve at the earlier, pre-transition occurrence
+  instead of erroring with `ambiguous datetime`
+  (`datetime('2024-10-27T01:30[Europe/London]')` is
+  `2024-10-27T01:30:00+01:00[Europe/London]`); an offset written beside
+  the bracket still selects its own occurrence, and a spring-forward gap
+  still shifts the clock forward
+- `split('', '')` now returns `['']` — one empty part — instead of `[]`,
+  matching Neo4j's split, which answers an empty input with one empty
+  part whatever the separator shape (`split('', [''])` follows it); a
+  null separator still returns null, and every non-empty input is
+  unchanged.
+- A chained `=~` is now the ordinary syntax error instead of silently
+  answering a comparison nobody wrote: `RETURN 'abc' =~ 'a' =~ 'b' AS x`
+  used to return `false` — the AND-folded chain
+  `('abc' =~ 'a') AND ('a' =~ 'b')` — and
+  `RETURN false ENDS WITH 0 =~ 'a' AS x` used to return `null`. Both now
+  fail with `parse error: unexpected token "=~"`, the same rejection a
+  doubled string predicate such as
+  `RETURN 'abc' CONTAINS 'b' CONTAINS 'c' AS x` already reports, matching
+  the reference parser (the grammar makes `=~` an advanced comparison
+  operator alongside `CONTAINS`/`IN`, a single optional suffix that never
+  chains). A single `=~`, the string predicates and the chainable simple
+  comparisons (`1 < 2 < 3`) are unchanged, as is the simple-CASE
+  `WHEN =~ <regex>` operand.
+- `toString()` of a float now returns Java's `Double.toString` form, as
+  Neo4j does: scientific notation when `|d| >= 1e7` or `|d| < 1e-3`
+  (`toString(1.0E10)` is `"1.0E10"`, `toString(1.0E-4)` is `"1.0E-4"`,
+  `toString(12345678.5)` is `"1.23456785E7"`), plain decimal in between.
+  The coordinates in `toString(point(...))` follow the same rule, and so
+  do `toStringOrNull()` and `toStringList()` elements. Bare float values,
+  string concatenation and wire encodings are unchanged.
+- Slicing a STRING with a range subscript is now a compile-time type error
+  wherever the operand type is statically known (`'abc'[1..]` → error
+  `InvalidArgumentType: subscript requires a list or map`), matching the
+  reference server's list requirement; list slicing, the single-index form,
+  and values whose type is only known per row are unchanged.
+- An unbound variable inside a short-circuited boolean operand
+  (`WHERE true OR zz9.name = 1`, `RETURN false AND zz9.x AS y`) is now
+  the compile-time unbound-variable error instead of silently skipping
+  the operand and answering rows, matching the reference engine — at
+  every expression position, including projection items and their
+  ORDER BY / SKIP / LIMIT, `UNWIND` sources, and
+  `EXISTS`/`COUNT`/`COLLECT` subquery bodies.
+- `keys()` over a runtime value outside the map, node and relationship
+  family — a temporal, a point, a UUID, a vector, a byte array, a path, a
+  projected scalar, a bound parameter — now raises the type error Neo4j
+  raises, `Type mismatch: expected Map, Node or Relationship but was
+  <Type>` naming the value's own type, instead of silently returning
+  null. `keys(null)` still answers null, and maps, nodes and
+  relationships keep listing their keys.
+- A statement that deletes a node and then, in a later clause, deletes its
+  remaining relationships — `MATCH (a)-[r]->(b) DELETE a DELETE r` — now
+  succeeds, as in Neo4j: the `DeleteConnectedNode` check runs when the
+  statement's writes close, not at the node delete. A node still related
+  at that point fails with the same `ConstraintVerificationFailed:
+  DeleteConnectedNode` error as before, and `DETACH DELETE` is unchanged.
+- A large list carried unchanged in a `reduce` state is no longer re-walked on every step: the depth check measures it once per reduce, so `reduce(st = [big, 0], i IN range(1, 10000) | [st[0], st[1] + 1])` over a 100k-element list drops from 3.3 s to 20 ms and a 1M-element list stays near its own size instead of growing with the step count.
+- `AND` and `OR` now stop once the left operand decides the result, so a
+  guard on the left protects the right: `WITH 0 AS x RETURN x = 1 AND 1/x
+  > 0` returns `false` instead of raising a division by zero, as on Neo4j
+  (ADR-0761).
+- A doubled `IS` in a pattern element (`[ IS IS !DIRECTED]`, `( IS IS !A)`)
+  now parses: the first `IS` binds the element variable and the second
+  introduces the label expression, the reading Neo4j gives the form. A
+  doubled `IS` with nothing that can continue a label expression
+  (`[ IS IS]`) still reads as the introducer plus a label named `IS`.
+- An index hint Neo4j cannot serve is now refused at compile time with the
+  unfulfillable-hint error, matching Neo4j: a `USING TEXT INDEX` hint whose
+  predicate compares the property against a value known not to be a STRING
+  (`n.age = 30`, `n.name IN ['Alice', null]`), and any index hint whose
+  property occurs only under `XOR`. Hints reached through `AND`, `OR`, `NOT`
+  and parentheses, and TEXT hints against strings or parameters, are
+  unchanged.
+- A temporal constructor call as a boolean-operator operand
+  (`RETURN date('2024-02-29') OR true`) now rejects at compile time with
+  `Type mismatch: expected Boolean but was Date`, as the reference
+  server's semantic analysis does, instead of answering `true` when the
+  absorbing-constant fold skipped the operand (or failing at runtime);
+  a temporal value through a variable or a parameter keeps its runtime
+  behavior.
+- A quoted string-literal key in a map-literal expression (`RETURN
+  {'a': 1}`) is now a syntax error instead of returning `{a: 1}`,
+  matching Neo4j — a Cypher map key is a name (identifier, keyword, or
+  backticked). Identifier, backticked and keyword keys are unchanged,
+  as are pattern property maps (`CREATE (n {'a': 1})`). The vector
+  index `OPTIONS` reference now spells the nested `indexConfig` keys
+  backticked (`` `vector.dimensions` ``), the spelling the map-literal
+  grammar accepts — a single-quoted nested key is a syntax error, as in
+  Neo4j.
+- A temporal literal naming second-of-minute 60 (`localtime('00:00:60')`,
+  `datetime('2024-02-29T23:59:60')`) is now rejected with the reference
+  engine's `Invalid value for SecondOfMinute (valid values 0 - 59): 60`
+  instead of being decoded and kept as an invalid `:60` time.
+- A present sub-second component field in a temporal map now replaces the
+  base's sub-second part instead of adding to it, matching Neo4j:
+  `datetime({epochMillis: 3, nanosecond: 2})` answers
+  `1970-01-01T00:00:00.000000002Z` (was `.003000002Z`) and
+  `datetime({epochMillis: 3, microsecond: 2})` answers `.000002Z` (was
+  `.003002Z`) — the epoch instant contributes only its whole seconds once
+  a group is named. The same replace rule now holds over an embedded
+  temporal source, and a truncation keeps the sub-second groups its unit
+  names (`{truncate: 'millisecond', microsecond: 5}` keeps the
+  milliseconds) while a field at or above the unit replaces the whole
+  part. With no sub-second field every value reads exactly as before.
+- A query ending in a result-returning `CALL { … }` subquery call now fails
+  with the incomplete-query error ("query must conclude with RETURN,
+  FINISH, an update, or a unit subquery") instead of silently returning an
+  empty result, matching Neo4j's conclusion rule; unit subquery calls,
+  procedure calls, `CALL { … } IN TRANSACTIONS` conclusions, and every
+  `CALL { … }` followed by another clause are unchanged.
+- SET on a null entity no longer evaluates the item's right-hand side:
+  `OPTIONAL MATCH (n:Person {name:'nobody'}) SET n.age = 1/0` now
+  succeeds as a no-op (the whole right-hand side is skipped, matching
+  Neo4j) instead of failing with `type error: / by zero`. The same skip
+  covers the `+=` map form and the dynamic label/property-key payloads
+  of SET and REMOVE, and a null-target item no longer fails while a
+  sibling item in the same SET clause still applies. A present target
+  evaluates the right-hand side exactly as before. A non-entity target
+  of the map forms (`SET x = <map>` / `SET x += <map>`) now fails with
+  the runtime type error, matching Neo4j's per-row rejection, instead
+  of a syntax-class error.
+- A SET/REMOVE label list (or a MERGE `ON CREATE`/`ON MATCH` item)
+  carrying the `$any()` quantifier is now rejected at validation time
+  regardless of rows, matching Neo4j's parse-time rejection — a
+  zero-row `MATCH (n:NoSuch) SET n:$any([1])` now fails instead of
+  silently passing, and a null-target row can no longer skip the
+  rejection.
+- A uniqueness (`IS UNIQUE` / key) constraint is now checked at each write
+  that sets a constrained value, as in Neo4j, not only over the state the
+  statement leaves: `CREATE (c:City {name: 'Paris'}) REMOVE c.name` over an
+  existing `Paris` now fails with the usual `ConstraintValidationFailed`
+  uniqueness error instead of succeeding, and so does a later `UNWIND` row
+  duplicating an earlier row's write or a one-`SET` swap of two constrained
+  values. A write whose duplicate an earlier clause already deleted or
+  changed still succeeds.
+- An invalid `percentileCont`/`percentileDisc` argument — a number
+  outside [0, 1] — now raises the range rejection over an empty
+  aggregation input too (keyless or keyed), instead of answering null;
+  valid arguments, 0.0 and 1.0 included, keep the null answer.
+- `duration.between` and `duration.inMonths` at a month end now count a
+  month only when the end day of month has covered the start day, matching
+  Neo4j: `duration.between(date('2024-01-31'), date('2024-02-29'))` is
+  `P29D` (was `P1M`) and
+  `duration.inMonths(date('2024-01-30'), date('2024-02-29'))` is `PT0S`
+  (was `P1M`). Far-year (beyond ±262143) pairs decompose exactly as their
+  chrono-range twins, and `inDays` over a datetime pair counts the whole
+  days covered in the direction of travel on every path.
+- `avg()` over floats now follows the reference engine's incremental
+  average bit for bit instead of a divided sum — `avg([0.1, 0.2, 0.3])`
+  returns 0.2, not 0.20000000000000004 — while all-integer samples keep
+  the exact divided integer sum, durations and null-skipping are
+  unchanged, and the pinned opposite-max-double pair keeps its 0.0
+  (degenerate overflow shapes otherwise follow the reference engine,
+  e.g. `avg([1e308, 1e308, -1e308])` is -Infinity). Grouped averages
+  that merge parallel partial results carry the same last-digit order
+  sensitivity `sum()` already has.
+- `toInteger()` of a digit string in non-ASCII digits now converts like
+  Neo4j: the digits are read the way the JDK reads them, so fullwidth
+  `toInteger('１２٣')`, Arabic-Indic `toInteger('١٢٣')` and mixed-script
+  runs answer the integer their digit values spell (`123`), in the
+  exact-decimal step too (`toInteger('１２.５')` = 12, `toInteger('1e２')`
+  = 100), and leading zeros still parse. Signs stay ASCII and a non-digit
+  in any script (`'１x'`) is still null; `toFloat()` is unchanged.
+- A property value whose range-index key exceeds Neo4j's 8175-byte cap
+  (a string over 8164 UTF-8 bytes) now fails the statement when it lands
+  on a property a range index or a uniqueness/key constraint covers,
+  with the `ArgumentError` message naming the index and the computed
+  size; the same value on a non-indexed property, or under a text index
+  alone, still commits.
+- Regular expressions in `=~` and `string.regexReplace` now accept the
+  Java-dialect constructs they were rejecting: lookahead and lookbehind
+  (`'a' =~ '(?=a)a'`, `'a' =~ 'a(?!b)'`), backreferences
+  (`'aa' =~ '(a)\1'`), `\R` (any Unicode linebreak) and `\Q…\E`
+  (literal quoting) — `\R` and the quote translated onto both engines,
+  lookaround and backreference patterns compiled on a bounded
+  backtracking engine whose budget refusal is a typed error
+  (ADR-0763)
+- A `NEXT` chain whose stage ends in `RETURN` no longer holds and copies
+  every intermediate row: `RETURN a, c NEXT RETURN count(*)` over many
+  node rows is no longer refused under the retained-rows cap where the
+  equivalent `WITH` passes. The boundary now lowers to a `WITH`
+  (ADR-0766), so `EXPLAIN` and `PROFILE` show one pipeline with no `Next`
+  stage link for such a chain.
+- An updating query without `RETURN` whose pipeline carries an in-query
+  procedure call (`CALL db.ping() YIELD success CREATE (:Z)`) now returns
+  no rows, matching the reference engine, instead of leaking the call's
+  yielded columns and the update's bound variables as the statement
+  result; queries concluding in the call itself, or with a `RETURN` after
+  the update, are unchanged.
+- A duration text with a repeated (`P1Y1Y`) or out-of-order (`P1D1Y`,
+  `PT1S1M`) component, or a seconds fraction wider than the nanosecond
+  resolution (`PT0.0000000001S`), is now rejected with the reference
+  engine's `Text cannot be parsed to a Duration` instead of being
+  summed, reordered, or silently truncated; every other malformed
+  duration text answers the same message, a fractional
+  datetime-style field followed by another field
+  (`P2012-02-02T01.5:30`) is rejected like the numeral spelling's twin,
+  and the mark-only `P.Y` no longer parses as a zero duration.
+- MATCH patterns juxtaposing two node patterns after a quantified
+  relationship (`(a)-[:R]-{0,1}(b) (c)`, the legacy `[:R*1..2]` alike),
+  beside or inside a quantified path pattern, under a selector or a path
+  mode, now fail with the reference engine's `Juxtaposition is currently
+  only supported for quantified path patterns` instead of executing; the
+  plain adjacent-node spelling moves to the same message, and the comma
+  form and the legal node↔group, group↔group juxtapositions are
+  unchanged.
+- `SET n[expr] = v` / `REMOVE n[expr]` on a null entity now evaluates the
+  dynamic property key, so a wrong-typed runtime key (e.g. an INTEGER or
+  NULL) raises the property-key type error instead of being silently
+  ignored; the right-hand side value stays skipped on a null target.
+- An unknown function name or a builtin call with the wrong number of
+  arguments is now refused when the statement compiles, even when no row
+  ever evaluates the call (`MATCH (n:Nope) RETURN toInteger()` used to
+  return no rows). A map projection over a value that is not a map, node
+  or relationship (`'x'{}`) is now a type error instead of an empty map —
+  at compile time when the target is a statically known non-map.
+- MCP `read_cypher`/`write_cypher` and HTTP `READ` transactions: a syntax
+  error in a gated statement now quotes the statement as sent, with the
+  caret at the caller's own column — byte-identical to the CLI's error for
+  the same statement — instead of quoting an `EXPLAIN`-prefixed text the
+  caller never sent. Statements the wrapped `EXPLAIN` could never parse now
+  classify correctly: `PROFILE <read>` is served by `read_cypher`,
+  `PROFILE <write>` is refused as a write (and never executes), and a
+  caller-typed `EXPLAIN` (`CYPHER 25 EXPLAIN …` included) classifies its
+  inner statement.
+- A standalone `CALL` on an empty store answers its result columns from
+  the procedure's signature: `CALL db.labels()` on a fresh store returns
+  `columns: ['label']` with no rows — Python `Cursor.description` lists
+  the column instead of `None`, the CLI envelope prints the column list —
+  matching the `YIELD … RETURN` spelling. An empty column list still
+  means a void procedure, never "no rows yet" (#1194).
+- An aggregate combined with a constant that has a property access —
+  `count(*) * {a: 1}.a`, `count(*) * date('2024-01-01').year`,
+  `count(*) * point({x: 1.0, y: 2.0}).x`, and arithmetic over one —
+  is now accepted and answers the constant's value instead of the
+  `non-aggregated expression must be a grouping key` rejection, exactly
+  like the call and indexing shapes the check already admitted
+  (`count(*) * size('abc')`, `count(*) * [1, 2][0]`); properties of
+  real variables, and of parameters, keep rejecting as before.
+- A `USING INDEX` hint on a variable whose pattern label is a disjunction —
+  `MATCH (n:Movie|Genre) USING INDEX n:Movie(title) WHERE n.title = 'Heat'`
+  — is no longer refused as unfulfillable: a pattern label disjunction now
+  serves a hint on an arm's label, as Neo4j does, in the plain, RANGE and
+  TEXT spellings. Hints whose label no arm carries, and a disjunctive label
+  predicate in WHERE, are still refused.
+- A usage error no longer suggests the rejected flag back as its own
+  correction: `relate skill list --force` printed `Did you mean
+  '--force'?` — the flag belongs to `skill install` and `skill remove`,
+  so the exact rejected spelling is now silent, while near-miss
+  corrections (`--forc` → `--force`) are unchanged.
+- A temporal string carrying surrounding whitespace — `date(' 2024-02-29')`,
+  `datetime('2024-02-29 ')`, `duration(' P1D')` — is now rejected with the
+  reference engine's `Text cannot be parsed to a <Type>` instead of being
+  silently trimmed and parsed, on every constructor family that takes a
+  string (`date`, `datetime`, `localdatetime`, `time`, `localtime`,
+  `duration`), on either side and on both; every other unparseable temporal
+  text answers the same per-kind message (previously `cannot parse date
+  '…'` and siblings, with `datetime('junk')` misnaming itself a
+  localdatetime), while canonical spellings, map/component forms and
+  interior whitespace behave exactly as before.
+- Two wrongly-accepted date spellings now reject with the same message,
+  matching the reference engine: a second leading sign character before
+  the year (`date('++2024-01-01')` answered `2024-01-01`,
+  `date('+-2024-01-01')` answered `-2024-01-01`) is not a year, and a
+  fourth dash field (`date('2024-01-01-05')` answered `2024-01-01`,
+  dropping the field) has no slot — the same three-field rule the
+  duration grammar's date half carries; the single-sign spellings
+  (`+2024-01-01`, `-2024-01-01`, `+10000-01-01`) and the three-field
+  forms keep parsing.
+- CREATE and MERGE patterns juxtaposing two node patterns (`CREATE (a)
+  (b)`, `MERGE (a) (b)` — the pair at the pattern's head, tail or
+  middle, the named-path spelling, a parenthesized unquantified group's
+  body as the whole pattern) now fail with the reference engine's
+  `Juxtaposition is currently only supported for quantified path
+  patterns` instead of being accepted and silently executing; the
+  comma-separated forms (`CREATE (a), (b)`) and every legal write
+  spelling are unchanged.
+- A seconds fraction wider than nine digits — the nanosecond
+  resolution's documented maximum — in a temporal string literal is now
+  rejected with the reference engine's per-type text (`Text cannot be
+  parsed to a LocalDateTime`, … to a DateTime, … to a Time, … to a
+  LocalTime) instead of being silently truncated to the nanosecond tier;
+  every spelling answers it — both datetime kinds in any zone form, both
+  time kinds in colon and compact spellings, the decimal comma — and a
+  tenth digit rejects even when it names no more value (the budget
+  counts digits, not value), while nine-digit-or-fewer fractions keep
+  parsing. The rejection answers the kind's own parse-fault class — the
+  `SyntaxError` a literal reports at the query level, the class every
+  other unparseable temporal text of that kind carries; the duration
+  text's own fraction budget keeps its `ArgumentError` class.
+- Closed dynamic unions mixing `NOT NULL` and bottom-type members (`x IS
+  :: INTEGER NOT NULL | NOTHING`) now parse and answer like their
+  non-bottom members, matching the reference engine — the bottom type
+  holds no values at all, not even null, so every spelling that
+  simplifies to it (CIP-100: `NOTHING`, `NOTHING NOT NULL`, `NULL NOT
+  NULL`) is exempt from the all-or-none `NOT NULL` rule of closed
+  unions. An `ANY<...>` bracket component's members now splice into the
+  outer union's component list flat (the CIP-100 flattening, done at
+  parse), so the bracket spelling and the bare spelling of one type
+  parse the same — `ANY<STRING NOT NULL> | INTEGER` is the mixed
+  spelling it always denoted.
+- A path pattern juxtaposed inside a pattern comprehension (`RETURN
+  [p = (a)(b) | p]` — the pair at the body's head, in a longer run of
+  bare nodes, anonymous, mid-body, or joined at a shared boundary
+  variable, a `WHERE`-committed body alike) now fails at parse time with
+  a positioned `JuxtaposedNodePatterns` syntax error at the `(` of the
+  second element, matching the reference engine's `Invalid input '('`,
+  instead of parsing and failing later in the lowered nested query with
+  the unpositioned planner juxtaposition message; the legal
+  comprehension bodies — a single path pattern, a parenthesized group,
+  the `shortestPath()` wrapper, and juxtaposition beside a parenthesized
+  quantified path pattern — are unchanged.
+- A map-form SET (`SET n = <expr>` / `SET n += <expr>`, MERGE's
+  `ON CREATE`/`ON MATCH SET` included) whose right-hand side can never be
+  a map is now rejected at compile time, matching Neo4j: `Type mismatch:
+  expected to be MAP, NODE or RELATIONSHIP but was 'INTEGER'` for a
+  literal-typed source such as `1/0` or `'x'`, and `... but was 'ANY'`
+  for a property read off a node or relationship (`SET n = h.lbl`).
+  Previously these failed only at runtime, or silently did nothing when
+  the target was null. Sources that can be a map (parameters, map
+  variables, `properties(m)`, map projections) are unaffected.
+- An aggregate nested inside another aggregate now rejects at compile time
+  wherever the nesting hides — through a `CASE` arm, through a scalar
+  wrapper's arguments (`size(collect(sum(x)))`), and inside a `CALL { … }`
+  subquery body or a UNION arm beyond the head — with the same
+  "aggregation functions cannot be nested" error the direct spelling
+  raises, instead of silently answering `null` or `0`.
+- `avg()` over `DURATION` values keeps the days/seconds split of its
+  inputs, matching the reference engine: `avg([duration('P1D'),
+  duration('PT36H')])` now answers `P1DT6H` (was `PT30H`), and
+  `avg([duration('PT24H')])` answers `P1D`. `sum()` over durations and
+  duration `*`/`/` are unchanged.
+- `datetime('2024-02-29T10:15[UTC]')` keeps its bracketed zone id —
+  rendering `2024-02-29T10:15:00Z[UTC]` — instead of collapsing it to the
+  offset (`2024-02-29T10:15:00Z`), matching the reference engine; the
+  whole `UTC`/`GMT`-prefixed family (`[UTC]`, `[GMT]`, `[UTC+03:00]`, …,
+  and the map constructor's `timezone: 'UTC'`) renders, compares and
+  travels as a named zone — so such a value never equals the `Z` it
+  prints beside, and crosses Bolt as a DateTimeZoneId with its zone id; a mixed-case spelling
+  canonicalizes (`utc` is `UTC`, `gmt+3` is `GMT+03:00`)
+- A label predicate with a parenthesised label expression inside an INSERT
+  property map — `MATCH (n1:Person) INSERT (c:Person {active: n1:(Movie)})`
+  and the `n1:Movie&(Person)` spelling — now parses and runs as the
+  reference engine answers it, instead of failing with the
+  pattern-position `Invalid input '('`; the flat predicate INSERT always
+  accepted and every CREATE spelling are unchanged. INSERT still rejects
+  the grouping in a pattern's own label/type specs, and the check no
+  longer misfires on an earlier clause's or a nested subquery body's
+  grouped specs (a `CALL () { CREATE (c:(A&B)) INSERT (m:Person) }` body
+  used to fail the same way).
+- A `time` key holding `null` in the `datetime` map constructor now raises
+  the reference engine's `ArgumentError` `Cannot construct time from:
+  NO_VALUE` instead of being ignored: `datetime({date: date('2024-02-29'),
+  time: null})` no longer answers `2024-02-29T00:00:00Z`, and the epoch
+  and timezone-only map forms (`datetime({epochSeconds: 0, time: null})`,
+  `datetime({time: null, timezone: '+01:00'})`) no longer answer an
+  instant or the current time. An absent `time` key, the other null
+  components, a map of nulls only, and the `localdatetime`/`time`/
+  `localtime` constructors are unchanged, and `duration({days: null})`
+  keeps its `At least one temporal unit must be specified.` rejection.
+- The temporal `truncate` builtins (`date`, `localdatetime`, `datetime`,
+  `localtime`, `time`) now accept exactly Neo4j's unit names, spelled
+  case-sensitively: `'nanosecond'`, case variants such as `'Year'` or
+  `'weekyear'`, and unknown names fail with
+  `UnsupportedTemporalUnit: Unsupported unit: <name>` (GQLSTATUS
+  `50N00`), matching Neo4j. Previously `'nanosecond'` truncated to the
+  value itself, case variants were accepted, and unknown names failed
+  with `type error: unknown truncate unit`. The supported units —
+  `millennium`, `century`, `decade`, `year`, `weekYear`, `quarter`,
+  `month`, `week`, `day`, `hour`, `minute`, `second`, `millisecond`,
+  `microsecond` — behave as before.
+- Temporal-returning builtin calls outside the constructor spellings —
+  the clock spellings (`date.realtime()`, `datetime.transaction()`),
+  `duration.between()` and its `in*` siblings, `datetime.fromepoch()`,
+  `<kind>.truncate()` — now reject at compile time in boolean positions
+  (`RETURN date.realtime() OR true` is `Type mismatch: expected Boolean
+  but was Date`) and on the right of `IN` (`IN requires a list, got a
+  temporal value`), as the reference server's semantic analysis does,
+  instead of the absorbing-constant fold skipping the operand and
+  answering `true`; a temporal value through a variable or a parameter
+  keeps its runtime behavior.
+- A temporal string with an unsigned year of five or more digits is now
+  rejected, matching the reference engine: `date('10000-01-01')` fails
+  with `Text cannot be parsed to a Date` (was `+10000-01-01`), and
+  `localdatetime`/`datetime` strings with an unsigned far year fail with
+  their own kind's text. A year past 9999 is written with its sign
+  (`date('+10000-01-01')`); four-digit years are unchanged.
+- `DATETIME` and `LOCAL DATETIME` arithmetic with a duration of more than
+  about 292 years expressed in seconds (or other sub-day units) now
+  returns the result instead of `temporal value out of range`, matching
+  the reference engine: `datetime('2024-02-29T10:15:30+02:00') +
+  duration({seconds: -63800000000})` is `0002-06-03T12:02:10+02:00`.
+  Results past the supported datetime range still error.
+- `toUpper`, `toLower`, `upper` and `lower` now reject an argument that is
+  statically known not to be a string — a literal or a constant
+  expression such as `1`, `true`, `['a']` or `1 + 2` — at compile time,
+  matching Neo4j: `Type mismatch: expected String but was Integer`, a
+  syntax error. Previously the call was checked only when a row reached
+  it, so a statement over an empty match (`MATCH (n:Nope) RETURN
+  toUpper(1)`) silently returned no rows, and an evaluated call raised a
+  runtime type error. Arguments whose type only the data decides
+  (properties, variables, parameters) keep the runtime type error.
+  `char_length()`'s compile-time rejection, and the `=~` operand and
+  temporal-pattern rejections, now render the same sentence with the
+  type spelled `Integer` rather than `INTEGER`.
+- `time` and `localtime` string arguments carrying the ISO 8601 `T`
+  designator (`time('T101530')`, `localtime('T10:15')`) now parse, as the
+  reference engine admits them; `localtime('T10:15')` returns `10:15` and
+  `time('T101530')` returns `10:15:30Z`
+- `duration * <float>` and `duration / <float>` now match the reference
+  engine bit-for-bit: each stored component scales as one `double` and
+  folds through the reference's per-component cascade, so a large factor
+  no longer rounds the nanosecond total
+  (`duration('PT1H') * 1.0E15` is now exactly `PT1000000000000000H`) and
+  fractional results reproduce the reference's last-nanosecond rounding.
+- `datetime('2024-02-29T10:15[GMT+2]')` and
+  `datetime('2024-02-29T10:15[UTC+02:00]')` — a `GMT`/`UTC` zone prefix
+  carrying an offset tail — are rejected with the reference engine's
+  `SyntaxError` instead of being silently read as the offset `+02:00`;
+  the bare prefix (`[UTC]`, `[GMT]`), IANA regions and written offsets
+  are unchanged
+- The temporal `truncate` builtins (`date`, `localdatetime`, `datetime`,
+  `localtime`, `time`) now reject a null value argument with
+  `ProcedureError: Invalid call signature for Truncate`
+  (`Neo.ClientError.Procedure.ProcedureCallFailed`, GQLSTATUS `42001`),
+  matching Neo4j. Previously `<kind>.truncate(unit, null)` returned
+  `null`.
+- A list comprehension in a boolean position — a `WHERE` predicate root
+  (`MATCH (n:Person) WHERE [x IN n.tags | 1] RETURN n.name`), a
+  `NOT`/`AND`/`OR`/`XOR` operand, or `allReduce()`'s predicate — now
+  rejects at compile time with the reference server's `SyntaxError`
+  ("Coercion of list to boolean is not allowed. Please use
+  `NOT isEmpty(...)` instead.") instead of being silently accepted and
+  coerced per row; a list predicate whose type is only known per row (a
+  variable, a parameter, a property read) keeps its runtime behavior.
+- `duration.between`, `duration.inSeconds` and `duration.inDays` over a
+  `time` and a `datetime` now read the time on the datetime's date at its
+  own offset and answer the instant difference:
+  `duration.between(time('10:00Z'), datetime('1999-12-31T23:59:59-05:00'))`
+  is `PT18H59M59S`, not `PT-5H-1S`.
+- An aggregate in a MATCH `WHERE` beside a quantified path pattern is now a
+  compile-time `InvalidAggregation` error, matching the reference engine,
+  instead of a deferred execution error (or a silent empty result on an
+  empty graph) — e.g. `MATCH (:Genre)-[:IN_GENRE*2]-(n:Person) WHERE
+  (count(*) > 1) OR true RETURN n.name`
+- Unary `-` on a temporal value is now the typed mismatch the reference
+  engine reports (`Type mismatch: expected Float or Integer but was
+  <Kind>`) instead of returning a negated duration: `RETURN
+  -duration('P1D')` fails at compile time for the temporal-returning
+  builtin spellings (a duration, and the other temporal kinds alike) and
+  per row for dynamically typed operands (a variable, a bound parameter,
+  a subscript). Binary `duration - duration`, unary `+duration('P1D')`,
+  and negation on numbers are unchanged.
+- A property `SET`/`REMOVE` (or any property read) on an `UNWIND`/`FOR`
+  variable whose list literal's elements are all one statically-known
+  non-map kind — `UNWIND [1] AS t SET t.x = 1`, `FOR t IN ['a'] SET t.x = 1` —
+  is now rejected at compile time (`InvalidArgumentType: property access
+  on a non-map value`), matching the reference engine, instead of being
+  silently accepted when no row reaches the write. Map, null, temporal
+  and dynamically-typed sources are unchanged.
+- The temporal `truncate` builtins' unit-vs-kind rejections carry the
+  reference engine's error codes and messages: a time-granularity unit on
+  `date.truncate` — and on a date-only value under
+  `datetime`/`localdatetime.truncate` — fails with GQLSTATUS `22G05` and
+  live's messages (`Unit too small for truncation: <Unit>`, `Cannot
+  truncate <value> to date time with a time based unit.`), a
+  date-granularity unit other than `day` on `time`/`localtime.truncate`
+  with `22000` (`Unit is too large to be used for truncation`) — each
+  still the `TypeError` class — instead of the engine's own one-message
+  `truncation unit is not supported for this temporal kind` rejection.
+- A temporal string with an unsigned year of fewer than four digits is
+  now rejected, matching the reference engine: `date('999-01-01')`
+  fails with `Text cannot be parsed to a Date` (was `0999-01-01`), and
+  the `localdatetime`/`datetime` strings fail with their own kind's
+  text. Years 0000-9999 are four digits; a year outside that range
+  keeps its sign (`+10000-01-01`), and the signed short spelling
+  (`+999-01-01`) still parses.
+- A `+`-prefixed month or day field in a date string is now rejected
+  (`date('2024-+1-01')` was read as 2024-01-01), matching the reference
+  engine; unsigned month and day fields of any digit count are
+  unchanged.
+- `duration.between` and its per-unit forms over two `datetime` values
+  now decompose the pair on the start's local timeline instead of its
+  UTC instants, matching the reference engine on DST-crossing and
+  offset-shifted pairs:
+  `duration.between(datetime('2026-09-25T12:00:00+02:00[Europe/Stockholm]'), datetime('2026-11-25T12:00:00+01:00[Europe/Stockholm]'))`
+  is `P2M`, not `P2MT1H`, and `duration.inDays` across a spring-forward
+  day counts the wall day (`P1D`, not `PT0S`). A pair in one of the
+  tz-database's single-word zones (`[CET]`, `[EET]`, …) now decomposes
+  at that calendar too, where it kept the start's stored offset:
+  `duration.between(datetime('2026-09-25T12:00:00[CET]'), datetime('2026-11-25T12:00:00[CET]'))`
+  is `P2M`, not `P2MT1H`.
+- A `SET`/`REMOVE` label on a target that is statically known not to be a
+  node — `WITH 1 AS x SET x:Foo`, `UNWIND [42] AS x SET x:Foo`, a list or
+  map literal, a relationship or path binding — now rejects at compile
+  time (`SET labels() requires a node` / `REMOVE labels requires a node`),
+  matching the reference engine, instead of being silently accepted when
+  no row reaches the write. A target whose type only a row decides (a
+  mixed or map-element `UNWIND`, a dynamic source, a parameter) now fails
+  with the reference's runtime type error naming the found value —
+  `type error: Expected to find a node but found Long(1) instead` —
+  instead of a syntax-class message. A null target still skips the item.
+- The builtins whose statically-known wrong-typed argument the reference
+  engine refuses during semantic analysis are now refused before running,
+  with the reference's own sentence — `Type mismatch: expected <Expected>
+  but was <Actual>`, a syntax error: the trim family, `split`,
+  `left`/`right`/`substring`, `replace`'s string positions, `normalize`'s
+  input, `size`, `abs`/`sign`/`sqrt`/`ceil`/`floor`/`round`, `head`/`tail`,
+  `labels`/`startNode`/`endNode`/`nodes`/`relationships`,
+  `toInteger`/`toBoolean` (everything but a list) and `isEmpty` — and the
+  argument shapes beyond the literal: a pattern-bound entity (`toUpper(r)`,
+  `labels(n)`), a variable carrying a statically-known kind (`WITH 1 AS x
+  RETURN toUpper(x)`, an `UNWIND` element), another call's declared return
+  (`toUpper(date())`), and a bound parameter (`toUpper($p)` with p = 1,
+  the sentence naming the parameter). Previously every one of those
+  failed per row — or, over an empty match, silently returned no rows.
+  Arguments whose type only a row decides (a property read, a
+  runtime-typed variable, a parameter-driven `UNWIND`) keep the runtime
+  type error, as does `reverse(1)` and `toUpper(timestamp())`, which the
+  reference engine also answers only at runtime.
+- Shortest-path patterns whose relationships carry a predicate answer in search time instead of falling back to per-trail enumeration: `-[r:R WHERE ...]->{m,n}` and a relationship property map ride the search's per-relationship admission, and a `none(...)`/`all(...)` fold over `relationships(p)` beside `shortestPath()`/`allShortestPaths()` lowers into the same admission (ADR-0776). On a 300-node braided chain with a 200-hop bound, a predicate that skips nothing took 43.5 s and now answers in under a millisecond, and a cut that leaves no route is proven by search exhaustion (12.2 s → sub-millisecond). Answers are unchanged.
+- The temporal string constructors accept the lowercase date-time
+  separator and zone designator, matching the reference engine:
+  `localdatetime('2024-02-29t10:15')` and `datetime('2024-02-29T10:15z')`
+  now parse (the values render in the uppercase spellings), as do the
+  compact bodies and the numeric offsets beside a lowercase separator.
+  A trailing tail after the zone designator (`time('10:15Zjunk')`) is
+  now rejected instead of silently accepted.
+- A temporal string in the week or week-date form whose unsigned year
+  is not four digits is now rejected, matching the reference engine:
+  `date('10000-W01')` and `date('10000W011')` fail with `Text cannot
+  be parsed to a Date` (was `+10000-01-03`), `date('999-W01')` fails
+  too (was `0998-12-31`), and the `localdatetime`/`datetime` week
+  bodies fail with their own kind's text. Four-digit week years parse
+  as before, and a year outside 0000-9999 keeps its sign
+  (`+10000-W01`).
+- Negative week years now parse as the reference engine parses them:
+  `date('-0001-W01')` answers `-0001-01-04` and `date('-999-W01')`
+  answers `-1000-12-29` (both were `Text cannot be parsed to a Date`
+  — the week reader's split dropped the leading sign before the year
+  parse could see it).
+- The week tail's shape is validated as the reference engine validates
+  it: a week of one or two digits plus an optional one-digit
+  day-of-week. A three-digit dashed week (`2026-W011`, was silently
+  read as week 11), a two-digit day (`2026-W01-01`), a four-digit
+  compact tail (`2026W0101`), a dangling separator (`2026-W01-`) and
+  a third field (`2026-W01-1-2`) are now rejections — each was either
+  silently accepted (the malformed day became Monday, later fields
+  were dropped) or misread. The one-digit week (`2026W1`) keeps
+  parsing, as the reference engine accepts it.
+- A day-of-week outside 1-7 in a week-date string (`2026-W1-8`,
+  `2026W010`) is now rejected instead of silently wrapped through the
+  weekday map (day 8 read as Monday, day 0 as Sunday); the reference
+  engine rejects the same shapes with its invalid-argument error. A
+  signed week field (`2026W+1`, which the integer parse alone would
+  have admitted as week 1) is rejected too, matching the reference.
+- A temporal string with a signed year of more than nine digits is now
+  rejected, matching the reference engine: `date('+1000000000-01-01')`
+  fails with `Text cannot be parsed to a Date` (was
+  `+1000000000-01-01`), and `localdatetime`/`datetime` strings with a
+  far signed year fail with their own kind's text. A signed year is
+  the expanded spelling — the sign plus one to nine digits, a width
+  rule, not a value rule: the zero-padded `+0999999999-01-01` (ten
+  digits, value in range) rejects too. The nine-digit years
+  (`date('+999999999-01-01')`, the far-year range the engine supports),
+  the expanded forms (`date('+10000-01-01')`) and the signed short
+  spellings (`date('+999-01-01')`) are unchanged.
+- The week-date spellings read their year through the same rule,
+  matching the reference engine: `date('+0000002024-W01-1')` (ten
+  signed digits, was `2024-01-01`) and `date('999-W01')` (an unsigned
+  short year, was a year-999 week date) now fail with the same text,
+  while the signed short `date('+999-W01-1')` keeps parsing — week one
+  of an ISO year can begin the previous December
+  (`0998-12-31`).
+- `duration.between` and its per-unit forms over a `date` or
+  `localdatetime` paired with a zoned `datetime` now step the zoned
+  side's local timeline, in either argument order, matching the
+  reference engine:
+  `duration.between(localdatetime('2026-03-28T01:00'), datetime('2026-03-30T04:00[Europe/Stockholm]'))`
+  is `P2DT3H`, not `P2DT2H`, and
+  `duration.between(date('2026-03-28'), datetime('2026-03-29T04:00[CET]'))`
+  is `P1DT3H`, not `P1DT4H`. A naive side inside a DST gap now answers
+  a duration instead of an error, and a two-`datetime` pair whose month
+  step lands in a DST gap counts its days from the shifted clock
+  (`P2MT23H30M`, not `P2M1DT30M`).
+- A `WHERE` predicate or boolean operand whose type is known before
+  execution but can never be a boolean is now a compile-time error,
+  matching the reference engine, even when no row reaches it:
+  `WHERE size(n.name)` and `WHERE toInteger(x)` fail with
+  `Type mismatch: expected Boolean but was Integer`, and arithmetic
+  over a null or a property read names the operator's possible types
+  (`WHERE null * 2`: `… but was Float, Integer or Duration`). A zero-row
+  `MATCH` used to hide these and answer no rows. Comparisons
+  (`WHERE size(n.name) > 0`) and operands whose type only a row decides
+  (`WHERE n.name`, `WHERE n.x + 1`) are unchanged.
+- An aggregate combined with a property access on a client parameter —
+  `count(*) * $p.x`, `count(*) * date($d).year`, chained parameter
+  properties, and aggregating `ORDER BY`/`WHERE` subclauses — is now
+  accepted and evaluated instead of failing with
+  `non-aggregated expression must be a grouping key`; properties whose
+  target reads a row variable stay rejected.
+- A variable imported through `CALL (x) { ... }` is an outer value inside the
+  body, so a quantified-path predicate may read it instead of failing with
+  `NonLocalGroupVariableReference`.
+- Python: a `date`, `localdatetime` or `datetime` with a year outside
+  `1..=9999` (far years such as `+10000-01-01`, year 0, negative years) no
+  longer raises `ValueError: year … is out of range`; it arrives as the
+  engine's canonical ISO string.
+- `datetime('2024-02-29T10:15[+02:00]')` and the other bracketed
+  numeric-offset spellings (`[-05:00]`, `[+02]`, `[+0200]`, with or
+  without a written offset beside the bracket) are rejected with the
+  reference engine's `SyntaxError` instead of being read as the offset;
+  `time('10:15[+02:00]')` answers the unparseable-text rejection, and a
+  bracket not closed exactly once at the end of the text (`[UTC`,
+  `[UTC]]`) is rejected as unparseable text. `[Z]`,
+  `[UTC]`, IANA regions, written offsets and the map constructor's
+  `timezone: '+02:00'` are unchanged.
+- A week-date string's day of week outside 1..=7 (`date('2026W010')`,
+  `date('2026-W01-8')`, and the `localdatetime`/`datetime` week bodies) now
+  fails with the map constructors' `Invalid value for DayOfWeek (valid values
+  1 - 7): N` rejection, as the reference engine does, instead of the
+  unparseable-text rejection.
+- Negating a float zero through a variable, parameter, property or
+  parenthesized expression (`WITH 0.0 AS z RETURN -z`, `RETURN -(0.0)`)
+  now answers `0.0`, as the reference engine does: unary minus is a
+  subtraction from zero. A minus written on the literal (`-0.0`) still
+  spells negative zero.
+- A NaN duration component (a zero duration scaled by an infinite factor,
+  e.g. `duration('PT0S') * 1.0E308 * 10`) is rejected with the reference
+  text `Invalid value for duration, will cause overflow. Value was NaN`,
+  and an overflowing integer literal pair in a product fails ahead of the
+  other operand's own failure.
+- A temporal string in the compact week-date form (a day-of-week
+  digit present) carrying a signed year is now rejected, matching the
+  reference engine's week grammar, which rejects the sign on that
+  spelling entirely (live-verified against a local Neo4j Enterprise
+  2026.10.2 instance: `date('+2026W011')`, `date('-0001W011')`,
+  `date('+10000W011')` and `date('+2015W011')` all answer its
+  unparseable-text rejection there, and the far week-alone
+  `date('+10000W01')` answers `+10000-01-03`): `date('+2026W011')`
+  and `date('-0001W011')` fail with `Text cannot be parsed to a Date`
+  (was the week's date, e.g. `2025-12-29`), and the
+  `localdatetime`/`datetime` week bodies fail with their own kind's
+  text. The sibling spellings keep the sign as before: the dashed
+  form (`+2024-W01-1`, `-0001-W01`) and the compact week-alone form
+  (`+0999W01`, `-0001W01`, `+10000W01`), and every unsigned week
+  spelling is unchanged.
+- A `datetime` string that names its zone — `Z` designator, numeric
+  offset, or bracketed zone — now names a time part too:
+  `datetime('2024-02-29Z')` and its lowercase twin answer
+  `Text cannot be parsed to a DateTime` (aligning with the reference
+  engine), where they parsed as midnight in the named zone; the same
+  rule rejects a zone beside an empty time part
+  (`datetime('2024-02-29TZ')`), and the zone-less date-only body keeps
+  its UTC-midnight reading
+- A temporal string with whitespace against the date-time designator or the
+  zone tail — `localdatetime('2024-02-29 T10:15')`,
+  `datetime('2024-02-29T 10:15Z')`, `datetime('2024-02-29 Z')`,
+  `datetime('2024-02-29 +01:00')`, `datetime('2024-02-29 [Europe/Stockholm]')`
+  — is now rejected with the reference engine's `Text cannot be parsed to a
+  <Type>` instead of being silently trimmed and parsed, on both datetime
+  kinds, either separator case, before and after the designator and against
+  the zone designator, a numeric offset or a bracketed zone name; canonical
+  spellings, field-interior whitespace (`date('2024- 02-29')`,
+  `localtime('12: 00')`) and the surrounding-whitespace rejection of the
+  earlier fix are unchanged.
+- A distinct `UNION` inside a `COUNT { … }` subquery whose branches all
+  omit `RETURN` is now judged branch-by-branch by the conclusion rule
+  the reference engine applies: a branch ending in a procedure call
+  without `YIELD` is a legal conclusion (contributing its one unit row),
+  while a branch ending in `MATCH`, `WITH`, `UNWIND` or `USE` is
+  rejected with the reference's message naming the clause (`Query
+  cannot conclude with MATCH (must be a RETURN clause, a FINISH clause,
+  an update clause, a unit subquery call, or a procedure call with no
+  YIELD)`). Previously every such `UNION` was rejected wholesale with
+  `a distinct UNION requires an explicit RETURN in every branch`, which
+  also refused the void-call branches the reference accepts:
+  `RETURN COUNT { CALL db.awaitIndexes() UNION CALL db.awaitIndexes() } AS c`
+  now answers `2`. `UNION ALL` bodies and `EXISTS { … }` bodies are
+  unchanged.
+- A product that regroups around a negated number constant now answers
+  the reference engine's value: `WITH 0.1 AS x RETURN x * -(0.2) * 0.3
+  * 2` answers `-0.012` instead of `-0.012000000000000002` — a
+  rewritten product chain is re-folded, so the negation joins the
+  constant product (ADR-0782).
+- `EXISTS { … }` / `COUNT { … }` bodies ending in a FINISH-equivalent query
+  (a final `NEXT` stage or a `WHEN` arm concluding without `RETURN`) and
+  UNIONs mixing a void-call arm with other RETURN-omitting arms are now
+  rejected at compile time, as in the reference engine; `SHOW DATABASES` /
+  `SHOW CURRENT USER` inside any nested body is the 51N28 off-system
+  rejection.
+- A boolean position whose operand only a binding, an argument or an
+  arithmetic pair decides is now a compile-time error, matching the
+  reference engine: `WITH 1 AS x WHERE x`, `WHERE head([1])` and
+  `WHERE coalesce(1, 2)` fail with `Type mismatch: expected Boolean but
+  was Integer`, `WHERE n.x - n.y` names the full union (`Float,
+  Integer, Duration, Date, Time, LocalTime, LocalDateTime or DateTime`),
+  `WHERE 'a' * 2` answers the operand error (`expected Float, Integer
+  or Duration but was String`), `MATCH (n) WHERE n` names `Node`, and a
+  pattern element's `WHERE`, a comprehension's or quantifier's inner
+  `WHERE`, a `CASE WHEN` and a standalone `WHEN` read the same rules. A
+  zero-argument `keys()` answers its arity rejection (`Insufficient
+  parameters for function 'keys'`) instead of the boolean coercion. A
+  zero-row `MATCH` used to hide all of these; aggregate operands beside
+  absorbing constants (`count(*) OR true`) and per-row operands keep
+  their answers.
+- `reduce(s = [], x IN xs | s + [x])` no longer copies the accumulated list
+  on every element: appending to a list accumulator in a `reduce` is now
+  linear in the element count instead of quadratic. String appends are
+  unchanged.
+- A projection item that does not depend on the row — a list or map built from
+  constants and parameters, such as `[x IN range(1, 512) | 'a' + toString(x)]`
+  carried through `WITH` or `RETURN` — is now evaluated once per statement run
+  and shared by every row (ADR-0768), instead of being rebuilt per row. A
+  statement that carried such a list across hundreds of thousands of rows was
+  refused at the per-allocation expression cap or used gigabytes of memory; it
+  now runs in constant memory. Aggregate items, `WHERE` predicates, `UNWIND`
+  sources and `ORDER BY` keys still evaluate per row.
+- A vector index dropped and re-created on the same label and property
+  with another dimension uses its binary companion again instead of
+  silently running the exact scan, and a cancelled or timed-out statement
+  that is building the companion stops at the next chunk boundary.
+- Vector SEARCH on a BINARY-quantized index (the DDL default) now returns the
+  exact top-k up to the RaBitQ estimator's stated error on every distribution:
+  the companion rescored every row whose upper bound reaches the window
+  instead of capping the rerank, so unstructured data degrades toward the
+  exact scan rather than silently dropping neighbours. Returned scores stay
+  exact, and `vector.default_search_expansion_factor` must now be positive
+  and at most 1000 (ADR-0784).
+- A temporal string in the year-month (`±YYYY-MM`), dashed ordinal
+  (`±YYYY-DDD`), quarter (`±YYYYQn`) or year-alone (`±YYYY`) spelling
+  now parses ISO 8601's expanded year at any width — a sign plus one
+  to nine digits, zero-padding read as its value — on `date`,
+  `localdatetime` and `datetime` bodies alike, years past chrono's
+  range included (live-verified against a local Neo4j Enterprise
+  2026.10.2 instance: `date('+10000-01')` answers +10000-01-01,
+  `date('-216-366')` -0216-12-31, `date('-0123-01')` -0123-01-01, the
+  far `date('+999999999-01')` +999999999-01-01 and
+  `localdatetime('+10000-01T00:00')` +10000-01-01T00:00 there, where
+  each answered `Text cannot be parsed to a Date`). The compact
+  spellings now refuse their sign the way the compact week-date form
+  already does: a signed digit run reads as the year-alone spelling's
+  expanded year (`date('+2016366')` answers +2016366-01-01 and
+  `date('+202401')` +202401-01-01 there, where this engine read the
+  ordinal day 2016-12-31 and the compact year-month 2024-01-01), and
+  the unsigned compact forms are unchanged. A negative year past
+  chrono's range also renders at its own width:
+  `toString(date('-300000-01-01'))` is `-300000-01-01`, no longer
+  zero-padded to nine digits behind the sign.
+- An aggregate in a projection item's boolean operand is now typed at
+  compile time, matching the reference engine, instead of answering the
+  absorbing-constant fold: `RETURN count(*) OR true` fails with
+  `Type mismatch: expected Boolean but was Integer`, `sum`/`avg` name
+  the `Float, Integer or Duration` union, `percentileDisc` `Float or
+  Integer`, `stDev`/`percentileCont` `Float`, and `collect(n) OR true`
+  answers the list coercion sentence. The typing carries through a
+  `WITH` binding (`WITH count(*) AS c WHERE c OR true`) and subquery
+  bodies; `min`/`max` keep their answers, and aggregate placements in
+  `WHERE` keep the aggregation error. A statically-known list in a
+  boolean position now answers one sentence however it arrived —
+  `Coercion of list to boolean is not allowed. Please use
+  `NOT isEmpty(...)` instead.` — where a builtin call (`WHERE tail([1])`,
+  `WHERE keys(n)`) previously answered `invalid coercion. Cannot coerce
+  LIST to BOOLEAN.`. The `tail`, `size`, `char_length` and `nullIf`
+  arity rejections answer the reference's direction-split sentences —
+  `Insufficient parameters for function 'tail'` / `Too many parameters
+  for function 'nullIf'`, the canonical spelling however the name was
+  written — where they previously answered `function requires one
+  argument` / `nullif() requires two arguments`.
+- Arithmetic operands are typed at compile time wherever they are
+  written: `WITH 'a' AS s RETURN s * 2` (and `-`, `/`, `%`, `^`, in a
+  projection, `SET` value, comprehension or `CASE` branch) is a
+  `Type mismatch` syntax error even when no row reaches it, ahead of
+  any run-time failure such as an overflowing literal pair.
+- `duration / n` divides each duration component (as the reference
+  engine does) instead of multiplying by the reciprocal:
+  `duration('PT0.000000049S') / 49` is `PT0.000000001S`, not `PT0S`. A
+  float zero divisor is no longer a division by zero of its own.
+- A scaled duration component out of range reports `Can not multiply
+  duration P1M with Double(Infinity) without causing overflow.` (or
+  `divide`, naming the factor) instead of `temporal value out of range`.
+- A temporal string with whitespace between its fields — after a `-` or
+  `:` separator, after a time kind's leading `T`, inside an offset or a
+  fraction — is now rejected as `Text cannot be parsed to a <Type>` on
+  `date`, `time`, `localtime`, `localdatetime` and `datetime`, as the
+  reference engine does (`time('T 12:00')`, `time('12: 00')`,
+  `date('2024- 02-29')` and `datetime('2024-02-29T12:00+02: 00')` used
+  to parse or answer an offset error). Whitespace-free spellings are
+  unchanged.
+- Duration overflows report the reference engine's text and class (an
+  `ArgumentError`, not a type error): a duration that cannot be stored
+  names its lanes (`Invalid value for duration, will cause overflow.
+  Value was months=…, days=…, seconds=…, nanos=…`, or the field pair the
+  map and ISO spellings read); a float or divisor lane that is NaN or past
+  the `long` range names the double (`Value was Infinity`,
+  `Value was 1.0E20`) instead of `Can not multiply|divide duration … with
+  Double(…)`; `duration + duration` and `duration - duration` past a lane
+  report `Can not add|subtract duration … without causing overflow.`
+- `duration * integer` multiplies each duration component exactly instead
+  of through a `double`: `duration('PT0.000000001S') * 9007199254740993`
+  keeps its last nanosecond (`PT2501H59M59.254740993S`). A float map folds
+  its seconds as the reference does (`duration({seconds: 2.3})` is
+  `PT2.299999999S`).
+- A list element and a projection item's aggregate are typed at compile
+  time as operands: `WITH ['a'] AS l RETURN l[0] * 2`,
+  `RETURN ['a'][5] * 2` and `RETURN collect(1) * 2` are `Type mismatch`
+  syntax errors (naming `String` or `List<Integer>`) instead of a
+  run-time type error or `null`, and `RETURN [1][0] OR true` is the
+  boolean-position mismatch.
+- `ALL` after `RETURN` or `WITH` is a variable when no return item can
+  follow it, as in Neo4j: `WITH 1 AS all RETURN all`,
+  `SHOW CONSTRAINTS YIELD name AS all … RETURN all, unique` and
+  `RETURN all, 2 AS b` parse and run instead of failing with a syntax
+  error. `RETURN ALL 1`, `all(x IN … WHERE …)` and `count(ALL x)` are
+  unchanged (ADR-0792).
+- A UNION arm of the form `CALL (*) { … } RETURN *` inside a `WHEN` branch
+  or an `EXISTS`/`COUNT`/`COLLECT` body no longer fails with `UNION
+  requires same columns`; the star expands only the names the arm itself
+  introduces.
+- CREATE/MERGE visibility across the 1,024-row batching boundary: a clause
+  that reads the graph after a writing clause in the same statement now
+  sees every write of that clause, not only the batches streamed so far —
+  `UNWIND range(0,1024) AS x CREATE (e:P {x:x,y:0}) MERGE (:P {x:e.x+1,y:0})`
+  creates one node per distinct x (1,026) instead of duplicating the
+  boundary key (1,027, or a NODE KEY constraint violation). Readers over
+  streams without pending writes (an `UNWIND` feed into `MERGE`) keep the
+  same streaming behavior.
+- A `WITH` that only maps rows (a pass-through, constant or computed items,
+  `WITH *`, a `WHERE`) after `UNWIND range(…)` or another generator now
+  streams its rows to the next clause instead of holding its whole output,
+  so `UNWIND range(1, 6000000) AS a WITH a, 1 AS b RETURN count(*)` answers
+  instead of failing at the 256 MB single-value limit.
+- Arithmetic over a `LOAD CSV` field is a compile-time type error, as in
+  Neo4j: `LOAD CSV WITH HEADERS FROM $url AS row RETURN 1 / row.field` and
+  `LOAD CSV FROM $url AS row RETURN 1 / row[0]` fail with `Type mismatch:
+  expected Float or Integer but was String` before any row is read, instead
+  of a run-time type error on the first row. `toInteger(row.field) / 2` and
+  `row.field + 1` (string concatenation) are unchanged.
+- `OPTIONAL CALL` of a void local procedure raises the redundant-procedure notification (`03N61`, naming the procedure) instead of the unit-subquery one (`03N62`): the call's origin is carried as a typed fact from the local-callables rewrite to the notification pass. An `OPTIONAL CALL { … }` over a real unit subquery still raises `03N62`.
+- An explicit transaction checks property-existence constraints
+  (`REQUIRE x.prop IS NOT NULL`) when it commits, as Neo4j does, instead of
+  at each statement: a write that leaves the property missing succeeds
+  inside the open transaction, later statements see it and can repair it,
+  and the commit fails — rolling the transaction back — only if a violation
+  remains. Auto-commit statements, uniqueness, key, type and label
+  constraints still check at the statement (ADR-0797).
+- `db.ontology.apply()` now applies ontologies whose relationships reference
+  property-less nodes (or nodes whose properties are all unrepresentable,
+  with no implied labels) instead of failing with `SyntaxError: implies
+  in-situ reference must name a declared node type`. The dropped nodes remain
+  reported in `skipped`, and relationships targeting them emit plain
+  label-only endpoints that still enforce source and target label
+  constraints.
+
+### Notes
+
+- ADR vault status reconciliation: 86 supersession targets flipped to
+  superseded with status notes, 26 governing proposals accepted, 20
+  ghost reference nodes repaired, 3 frontmatter parse failures fixed —
+  vault queries by status now match the decision graph
+- The adr-numbers CI check now enforces the accepted-before-merge
+  gate: an implementation change may co-land or title-cite an ADR only
+  when it is already accepted or superseded; prose-only changes keep
+  landing proposed ADRs ahead of their implementation
+- WGS-84 `point.distance` parity is pinned as a band, not bits: the
+  engines' haversines are operation-for-operation identical (same
+  conversion order, same grouping, same `2·atan2(√α, √(1−α))` ending,
+  same 6,378,140 m radius — verified by a bit-level trace against live
+  Neo4j 2026.09), and the last digits of near-antipodal answers follow
+  the trig library, not the formula (the reference JVM's `Math.sin` is
+  1 ULP below the correctly-rounded value at near-π/2 arguments; every
+  libm Relate targets returns the correctly-rounded one). The
+  well-conditioned pair is bit-exact against the reference and asserted
+  so; the near-antipodal band is asserted to tolerance.
+- New `pr-classify` CI lane labels every pull request (drafts included)
+  `complexity:*`, `risk:*`, and `changelog:*` from one Fireworks Rune
+  decision-model pass over its description, ADRs, and diff; policy lives
+  in `scripts/pr_classify.py` and AGENTS.md sends a merging agent to the
+  `changelog:` label before the flip
+- Dependency bump: ontology-graph-spec 0.14.0 → 0.14.1 (upstream: validator
+  dedup, float-parsing spec-test cases; no new released spec version). The
+  regenerated third-party notices also pick up the fancy-regex 0.20.2 MIT
+  entry #1199 added to the shipped closure without regenerating them.
+- The stored-value decode seam (the WAL's tagged-JSON value form, the
+  Query API typed-value codec) keeps replaying every year a write seam
+  accepted: the width cap is the Cypher literal's gate, not the stored
+  model's bound, so a store written by an older engine carrying a
+  wider year still opens — the decode entry's documented contract, now
+  stated for years the way it long was for zone ids.
+- The dispatch-once walks also serve the durable decode's invariant check and
+  the `Value::vector` constructor's, both of which ran per coordinate on the
+  open path.
+- `relate import` spends less per row: property names are borrowed instead of
+  cloned, the per-label and per-type counters allocate once per distinct
+  name, and the id map, group table and key interner use a fast
+  non-cryptographic hash. On a 5.4M-node, 9.4M-relationship Parquet import
+  the parse-and-coerce pass drops about 30% and the whole import about 8%,
+  with the same store bytes and the same peak memory.
+- The `coll-zip` preview row reopened per ADR-0756 (one row edit, no gate
+  rewrite): `RELATE_PREVIEW=coll-zip` (and the `--preview` flag, the
+  store's `relate.yaml` `preview:` list, and the typed open option) resolves
+  again, enabling `coll.zip` — callable and `SHOW FUNCTIONS`-listed only
+  under the opt-in, the ordinary unknown-function rejection while off
+  (ADR-0497).
+
 ## [1.5.0] — 2026-12-01
 
 ### Added
@@ -1754,8 +3137,9 @@ First release of Relate — the embedded, in-memory property graph engine
 with an openCypher query contract, WAL + snapshot durability, and Bolt
 serving. See the README for the full surface list.
 
-[Unreleased]: https://github.com/relatedb/relate/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/relatedb/relate/compare/v1.6.0...HEAD
 
+[1.6.0]: https://github.com/relatedb/relate/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/relatedb/relate/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/relatedb/relate/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/relatedb/relate/compare/v1.2.0...v1.3.0
