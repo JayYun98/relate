@@ -37,14 +37,14 @@ use crate::shortest::reject_static_common_end_nodes;
 use crate::workspace::map_entries_bytes;
 use crate::UsedSet;
 
-use super::counted::{counted_enabled, run_counted_route, CountedOutcome};
+use super::counted::counted_enabled;
 use super::guard::{route_shape, Spelling};
 use super::route::Route;
 use super::RouteCaches;
 
 /// Synthetic variable name bound to the shortest-path depth (`i64`) while
 /// evaluating rewritten `length(p)` expressions.
-const SYNTH_LEN_VAR: &str = "__relate_shortest_len";
+pub(super) const SYNTH_LEN_VAR: &str = "__relate_shortest_len";
 
 /// Estimated retained bytes per emitted non-aggregate projected row for
 /// workspace budgeting (ADR-0463).
@@ -69,7 +69,7 @@ pub(crate) fn try_fold_shortest_return(ctx: &FoldCtx<'_>) -> Result<Option<Folde
         return Ok(None);
     };
     let Some(shortest_idx) = patterns.iter().position(|p| p.selector.is_some()) else {
-        return Ok(None);
+        return super::cross_clause_fan::try_fold_cross_clause_shortest_return(ctx);
     };
     let path = &patterns[shortest_idx];
     if patterns
@@ -135,52 +135,19 @@ pub(crate) fn try_fold_shortest_return(ctx: &FoldCtx<'_>) -> Result<Option<Folde
 
     let (driving_rows, _prefix_charge) =
         expand_single_nodes(exec_ctx, ctx.rows, patterns, shortest_idx, &conjuncts)?;
-    let mut state = plan.init_state(ctx.graph)?;
-    let mut declined = false;
-    let mut stopped = false;
-    let synth = SmallName::from_name(SYNTH_LEN_VAR);
-
-    for row in driving_rows.iter() {
-        if stopped {
-            break;
-        }
-        let scope = match_scope(ctx.graph, row, patterns);
-        let residual = Residual {
-            conjuncts: &conjuncts,
-            scope: &scope,
-        };
-        let outcome = run_counted_route(
-            exec_ctx,
-            path,
-            &gpm_filters,
-            &caches,
-            row,
-            &UsedSet::default(),
-            MatchMode::DifferentRelationships,
-            &residual,
-            &mut |erow, depth, count| match state
-                .offer(exec_ctx, &plan, erow, &synth, depth, count)?
-            {
-                OfferOutcome::Continue => Ok(false),
-                OfferOutcome::Stop => {
-                    stopped = true;
-                    Ok(true)
-                }
-                OfferOutcome::Decline => {
-                    declined = true;
-                    Ok(true)
-                }
-            },
-        )?;
-        if declined || outcome == CountedOutcome::Declined {
-            return Ok(None);
-        }
-    }
-
-    state.finish_return(ctx.graph, &plan)
+    super::cross_clause_fan::drive_counted_fold(
+        exec_ctx,
+        &plan,
+        path,
+        &gpm_filters,
+        &caches,
+        driving_rows.as_ref(),
+        patterns,
+        &conjuncts,
+    )
 }
 
-fn is_plain_single_node_pattern(pat: &PathPattern) -> bool {
+pub(super) fn is_plain_single_node_pattern(pat: &PathPattern) -> bool {
     pat.elements.len() == 1
         && matches!(pat.elements[0], PatternElement::Node(_))
         && pat.rels.is_empty()
@@ -243,7 +210,7 @@ fn expand_single_nodes<'a>(
 }
 
 /// Compiled `RETURN` consumer plan over rewritten expressions.
-struct ReturnPlan<'a> {
+pub(super) struct ReturnPlan<'a> {
     output: FoldOutput<'a>,
     kind: PlanKind,
 }
@@ -269,7 +236,7 @@ enum ShortAggSpec {
 }
 
 impl<'a> ReturnPlan<'a> {
-    fn compile(
+    pub(super) fn compile(
         tail: &'a [Clause],
         params: &'a std::collections::BTreeMap<String, Value>,
         path: &PathPattern,
@@ -320,7 +287,7 @@ impl<'a> ReturnPlan<'a> {
         })
     }
 
-    fn init_state(&self, graph: &crate::overlay::ExecGraph<'_>) -> Result<FoldState> {
+    pub(super) fn init_state(&self, graph: &crate::overlay::ExecGraph<'_>) -> Result<FoldState> {
         Ok(match &self.kind {
             PlanKind::Aggregate { keys, aggs, .. } => {
                 if keys.is_empty() {
@@ -586,13 +553,13 @@ fn rewrite_length_expr(
     }
 }
 
-enum OfferOutcome {
+pub(super) enum OfferOutcome {
     Continue,
     Stop,
     Decline,
 }
 
-enum FoldState {
+pub(super) enum FoldState {
     Ungrouped {
         accs: Vec<ShortAcc>,
     },
@@ -610,7 +577,7 @@ enum FoldState {
 }
 
 impl FoldState {
-    fn offer(
+    pub(super) fn offer(
         &mut self,
         ctx: ExecCtx<'_>,
         plan: &ReturnPlan<'_>,
@@ -709,7 +676,7 @@ impl FoldState {
         }
     }
 
-    fn finish_return(
+    pub(super) fn finish_return(
         self,
         graph: &crate::overlay::ExecGraph<'_>,
         plan: &ReturnPlan<'_>,
@@ -814,7 +781,7 @@ fn offer_accs(
     Ok(true)
 }
 
-enum ShortAcc {
+pub(super) enum ShortAcc {
     Count(u128),
     CountDistinct(DistinctSet),
     Extreme(Extreme, Option<Value>),
