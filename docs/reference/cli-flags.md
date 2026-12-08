@@ -369,11 +369,11 @@ the binary — never the license text:
 
 ```bash
 $ relate -version
-Relate v1.6.0
+Relate v1.6.1
 License: Apache 2.0 (binary)
 
 $ relate --version --json
-{"arch":"aarch64","license":"Apache 2.0 (binary)","name":"relate","os":"macos","version":"1.6.0"}
+{"arch":"aarch64","license":"Apache 2.0 (binary)","name":"relate","os":"macos","version":"1.6.1"}
 ```
 
 ### Output safety
