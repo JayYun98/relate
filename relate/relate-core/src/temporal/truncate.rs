@@ -13,7 +13,9 @@ use super::construct::{
     time_from_map_with_base, time_of, SubsecondGroups,
 };
 use super::field_rules::DAY_OF_WEEK_KEYS;
-use super::zone::{offset_from_map, sub_offset, IanaAt, ResolvedZone};
+use super::zone::{
+    calendar_zone, offset_from_map, resolve_frame, sub_offset, IanaAt, OverlapPolicy, ResolvedZone,
+};
 use super::{
     nanos_to_time, now_utc_dt, range_err, time_to_nanos, ClockKind, Temporal, NANOS_PER_DAY,
     NANOS_PER_HOUR, NANOS_PER_MICRO, NANOS_PER_MILLI, NANOS_PER_MINUTE, NANOS_PER_SECOND,
@@ -33,6 +35,39 @@ fn inherit_offset(value: &Temporal) -> ResolvedZone {
         },
         _ => ResolvedZone::utc(),
     }
+}
+
+/// The input's own zone, re-read at the truncated wall clock: a tz-database
+/// zone names the offset it has there, not the one the input had before
+/// truncation moved the clock across a DST change, and an offset-only zone
+/// keeps its constant offset. The reference engine builds the truncated
+/// value with `ZonedDateTime.of(date, time, zone)` (an overlap at its
+/// earliest occurrence, a gap shifted forward, ADR-0178), then applies an
+/// extras map as `datetime({datetime: truncated, ...})`, which prefers the
+/// truncated value's offset: `base` is the truncated wall clock before the
+/// extras, `local` the one after them.
+fn inherit_zone_at(
+    value: &Temporal,
+    base: NaiveDateTime,
+    local: NaiveDateTime,
+) -> Result<(NaiveDateTime, ResolvedZone)> {
+    let inherited = inherit_offset(value);
+    let calendar = calendar_zone(inherited.zone.as_deref());
+    let (_, base_offset) =
+        resolve_frame(base, calendar, inherited.offset, OverlapPolicy::Earliest)?;
+    let (local, offset) = resolve_frame(
+        local,
+        calendar,
+        base_offset,
+        OverlapPolicy::Prefer(base_offset),
+    )?;
+    Ok((
+        local,
+        ResolvedZone {
+            offset,
+            zone: inherited.zone,
+        },
+    ))
 }
 
 /// Apply the extras map's date fields to a truncated date.
@@ -249,8 +284,11 @@ pub fn truncate(
             value, unit, extra,
         )?)),
         ClockKind::DateTime => {
-            let out = truncate_to_local(value, unit, extra)?;
-            let resolved = resolve_offset(extra, value, IanaAt::Local(out))?;
+            let (base, out) = truncate_wall_clocks(value, unit, extra)?;
+            let (out, resolved) = match extra.filter(|m| m.contains_key("timezone")) {
+                Some(m) => (out, offset_from_map(m, IanaAt::Local(out))?),
+                None => inherit_zone_at(value, base, out)?,
+            };
             let utc = sub_offset(out, resolved.offset)?;
             Ok(Temporal::DateTime {
                 utc,
@@ -355,15 +393,27 @@ fn truncate_to_local(
     unit: TruncUnit,
     extra: Option<&crate::value::ValueMap>,
 ) -> Result<NaiveDateTime> {
+    Ok(truncate_wall_clocks(value, unit, extra)?.1)
+}
+
+/// The truncated wall clock before the extras map and after it, from the one
+/// truncation pass: `(base, with extras)`. A zoned result re-reads its zone
+/// at both ([`inherit_zone_at`]).
+fn truncate_wall_clocks(
+    value: &Temporal,
+    unit: TruncUnit,
+    extra: Option<&crate::value::ValueMap>,
+) -> Result<(NaiveDateTime, NaiveDateTime)> {
     let dt = local_dt_of(value)?;
-    let mut out = truncate_date(dt.date(), unit)?.and_time(truncate_time(dt.time(), unit));
-    if let Some(m) = extra {
-        // The date extras read only the map's date fields, which the
-        // subsecond pre-merge never touches, so both halves read the one
-        // incoming map.
-        out = apply_date_extras(out.date(), m)?.and_time(apply_time_extras(out.time(), unit, m)?);
-    }
-    Ok(out)
+    let base = truncate_date(dt.date(), unit)?.and_time(truncate_time(dt.time(), unit));
+    let Some(m) = extra else {
+        return Ok((base, base));
+    };
+    // The date extras read only the map's date fields, which the
+    // subsecond pre-merge never touches, so both halves read the one
+    // incoming map.
+    let out = apply_date_extras(base.date(), m)?.and_time(apply_time_extras(base.time(), unit, m)?);
+    Ok((base, out))
 }
 
 /// The extras map's time fields over a truncated time: the below-unit
@@ -473,7 +523,7 @@ fn truncate_time(t: NaiveTime, unit: TruncUnit) -> NaiveTime {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{ref_date, ref_time};
+    use super::super::test_support::{component_map, ref_date, ref_time};
     use super::*;
     use chrono::{NaiveDate, NaiveTime};
 
@@ -550,6 +600,117 @@ mod tests {
             }
             assert!(truncate(kind, "day", &date, None).is_ok());
         }
+    }
+
+    /// A named-zone datetime truncated across a DST change takes the
+    /// offset its zone has at the truncated wall clock, not the input's:
+    /// the reference engine's `ZonedDateTime.of(date, time, zone)`. An
+    /// offset-only zone keeps its constant offset.
+    #[test]
+    fn truncation_rereads_a_named_zone_at_the_truncated_wall_clock() {
+        let cases = [
+            (
+                "day",
+                "2024-03-10T12:00:00[America/New_York]",
+                "2024-03-10T00:00:00",
+                -5 * 3600,
+            ),
+            (
+                "day",
+                "2024-11-03T12:00:00[America/New_York]",
+                "2024-11-03T00:00:00",
+                -4 * 3600,
+            ),
+            (
+                "month",
+                "2024-03-20T12:00:00[America/New_York]",
+                "2024-03-01T00:00:00",
+                -5 * 3600,
+            ),
+            (
+                "hour",
+                "2024-11-03T01:30:00-05:00[America/New_York]",
+                "2024-11-03T01:00:00",
+                -4 * 3600,
+            ),
+            (
+                "day",
+                "2024-03-31T12:00:00[Europe/Stockholm]",
+                "2024-03-31T00:00:00",
+                3600,
+            ),
+            (
+                "day",
+                "2024-03-10T12:00:00-04:00",
+                "2024-03-10T00:00:00",
+                -4 * 3600,
+            ),
+        ];
+        for (unit, input, wall, want) in cases {
+            let value = super::super::parse::parse_iso("datetime", input).unwrap();
+            let Temporal::DateTime { utc, offset, zone } =
+                truncate(ClockKind::DateTime, unit, &value, None).unwrap()
+            else {
+                panic!("{unit} of {input} is a datetime");
+            };
+            let Temporal::DateTime {
+                zone: input_zone, ..
+            } = &value
+            else {
+                panic!("{input} parses as a datetime");
+            };
+            assert_eq!(offset, want, "{unit} of {input}");
+            assert_eq!(&zone, input_zone, "{unit} of {input} keeps its zone");
+            assert_eq!(
+                sub_offset(wall.parse().unwrap(), offset).unwrap(),
+                utc,
+                "{unit} of {input} is {wall} at its offset"
+            );
+        }
+    }
+
+    /// An extras map that moves the truncated clock into a DST overlap keeps
+    /// the truncated value's offset, as `datetime({datetime: x, hour: 1})`
+    /// keeps `x`'s.
+    #[test]
+    fn truncation_extras_prefer_the_truncated_offset_in_an_overlap() {
+        let value =
+            super::super::parse::parse_iso("datetime", "2024-11-03T02:30:00[America/New_York]")
+                .unwrap();
+        let Temporal::DateTime { offset, .. } = truncate(
+            ClockKind::DateTime,
+            "hour",
+            &value,
+            Some(&component_map(&[("hour", Value::Int(1))])),
+        )
+        .unwrap() else {
+            panic!(
+                "hour-truncating 2024-11-03T02:30:00[America/New_York] with hour=1 is a datetime"
+            );
+        };
+        assert_eq!(offset, -5 * 3600);
+    }
+
+    /// The extras map's own `timezone` still wins over the input's zone.
+    #[test]
+    fn truncation_extras_timezone_wins_over_the_input_zone() {
+        let value =
+            super::super::parse::parse_iso("datetime", "2024-03-10T12:00:00[America/New_York]")
+                .unwrap();
+        let Temporal::DateTime { offset, zone, .. } = truncate(
+            ClockKind::DateTime,
+            "day",
+            &value,
+            Some(&component_map(&[(
+                "timezone",
+                Value::String("Europe/Stockholm".into()),
+            )])),
+        )
+        .unwrap() else {
+            panic!("day-truncating 2024-03-10T12:00:00[America/New_York] with a timezone is a datetime");
+        };
+        assert_eq!(offset, 3600);
+        assert_eq!(zone.as_deref(), Some("Europe/Stockholm"));
     }
 
     /// The unit vocabulary is the reference engine's, spelled exactly: the
