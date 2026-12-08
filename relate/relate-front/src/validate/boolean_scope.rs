@@ -267,6 +267,12 @@ mod tests {
         rejection(query).to_string()
     }
 
+    /// The operand-mismatch sentence the typed-operand tables expect,
+    /// spelled once.
+    fn mismatch(expected: &str, was: &str) -> String {
+        format!("InvalidArgumentType: Type mismatch: expected {expected} but was {was}")
+    }
+
     /// The binding-decided shapes the live probes verified (2026.10.2):
     /// a projection's, an UNWIND element's, a pattern binding's, a
     /// subquery export's, each with the reference's own sentence.
@@ -519,11 +525,7 @@ mod tests {
                 "String",
             ),
         ] {
-            assert_eq!(
-                sentence(query),
-                format!("InvalidArgumentType: Type mismatch: expected {expected} but was {was}"),
-                "`{query}`"
-            );
+            assert_eq!(sentence(query), mismatch(expected, was), "`{query}`");
         }
     }
 
@@ -573,11 +575,7 @@ mod tests {
                 "List<Integer>",
             ),
         ] {
-            assert_eq!(
-                sentence(query),
-                format!("InvalidArgumentType: Type mismatch: expected {expected} but was {was}"),
-                "`{query}`"
-            );
+            assert_eq!(sentence(query), mismatch(expected, was), "`{query}`");
         }
     }
 
@@ -601,11 +599,7 @@ mod tests {
             ("RETURN ['a'][0] AND true AS r", "String"),
             ("RETURN collect(1)[0] OR true AS r", "Integer"),
         ] {
-            assert_eq!(
-                sentence(query),
-                format!("InvalidArgumentType: Type mismatch: expected Boolean but was {was}"),
-                "`{query}`"
-            );
+            assert_eq!(sentence(query), mismatch("Boolean", was), "`{query}`");
         }
     }
 
