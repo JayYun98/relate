@@ -612,6 +612,69 @@ fn morsel_agg_mixed_node_and_node_prop_keys() {
 }
 
 #[test]
+fn rel8_1531_two_hop_fixed_endpoint_csr_intersect_pokec_q07_parity_and_self_loop() {
+    let b = Builder::new();
+    let u1 = b.prop_node("u1", &["User"], &[("ID", Value::Int(5867))]);
+    let u2 = b.prop_node("u2", &["User"], &[("ID", Value::Int(1891))]);
+    let mut mids = Vec::new();
+    for i in 0..40 {
+        let m = b.prop_node(&format!("m{i}"), &["User"], &[("ID", Value::Int(i))]);
+        mids.push(m);
+    }
+    // u1 knows 0..30; u2 knows 20..40 -> 10 common friends (20..30), plus parallel edge on m25.
+    for &m in &mids[0..30] {
+        b.rel(u1, m, "KNOWS", &[]);
+    }
+    for &m in &mids[20..40] {
+        b.rel(u2, m, "KNOWS", &[]);
+    }
+    b.rel(u2, mids[25], "KNOWS", &[]);
+    // Also attach noise edges from mids to other nodes to verify O(deg(u1)+deg(u2)) avoids expanding them.
+    for i in 0..30 {
+        b.rel(mids[i], mids[(i + 1) % 40], "KNOWS", &[]);
+    }
+    let g = b.done();
+    super::test_support::exec_autocommit(&g, "CREATE INDEX user_id FOR (u:User) ON (u.ID)")
+        .expect("index");
+
+    // Pokec q07: directed common friends count (with parallel edge multiplicity = 11)
+    let _ = super::morsel_two_hop_intersect::take_two_hop_intersect_engagements();
+    let q07 = "MATCH (:User {ID: 5867})-[:KNOWS]->(f:User)<-[:KNOWS]-(:User {ID: 1891}) \
+               RETURN count(f) AS common";
+    let q07_oracle = "MATCH (a:User {ID: 5867})-[:KNOWS]->(f:User)<-[:KNOWS]-(b:User {ID: 1891}) \
+                      WITH a, f, b RETURN count(f) AS common";
+    assert_eq!(exec_cypher(&g, q07).rows, exec_cypher(&g, q07_oracle).rows);
+    assert_eq!(exec_cypher(&g, q07).rows, vec![vec![Value::Int(11)]]);
+    assert!(
+        super::morsel_two_hop_intersect::take_two_hop_intersect_engagements() >= 1,
+        "Pokec q07 shape must engage bidirectional 2-hop CSR intersection"
+    );
+
+    // Same-endpoint (DifferentRelationships must exclude rid0 == rid1)
+    let q_same = "MATCH (:User {ID: 5867})-[:KNOWS]->(f:User)<-[:KNOWS]-(:User {ID: 5867}) \
+                  RETURN count(f) AS c";
+    let q_same_oracle =
+        "MATCH (a:User {ID: 5867})-[:KNOWS]->(f:User)<-[:KNOWS]-(b:User {ID: 5867}) \
+         WITH a, f, b RETURN count(f) AS c";
+    assert_eq!(
+        exec_cypher(&g, q_same).rows,
+        exec_cypher(&g, q_same_oracle).rows
+    );
+    assert_eq!(exec_cypher(&g, q_same).rows, vec![vec![Value::Int(0)]]);
+
+    // Undirected common neighbors with DISTINCT
+    let q_undir = "MATCH (:User {ID: 5867})-[:KNOWS]-(f:User)-[:KNOWS]-(:User {ID: 1891}) \
+                   RETURN count(DISTINCT f) AS mutual";
+    let q_undir_oracle =
+        "MATCH (a:User {ID: 5867})-[:KNOWS]-(f:User)-[:KNOWS]-(b:User {ID: 1891}) \
+         WITH a, f, b RETURN count(DISTINCT f) AS mutual";
+    assert_eq!(
+        exec_cypher(&g, q_undir).rows,
+        exec_cypher(&g, q_undir_oracle).rows
+    );
+}
+
+#[test]
 fn morsel_agg_with_snw_q02_degree_fold_and_db_hits_o_of_v() {
     let b = Builder::new();
     let city = b.prop_node(

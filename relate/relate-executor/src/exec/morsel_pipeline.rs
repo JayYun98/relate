@@ -409,19 +409,20 @@ impl MorselSink for SinkMode {
 }
 
 /// One hop stage prepared for morsel traversal.
-struct PreparedHop<'a> {
-    types: RelTypes,
-    traverse: Direction,
-    expand_into: Option<usize>,
+pub(super) struct PreparedHop<'a> {
+    pub(super) types: RelTypes,
+    pub(super) traverse: Direction,
+    pub(super) expand_into: Option<usize>,
     both_seen: crate::UsedSet,
-    filter: PreparedNodeFilter<'a>,
+    pub(super) filter: PreparedNodeFilter<'a>,
+    pub(super) pattern: &'a relate_ir::NodePattern,
 }
 
 /// Pipeline core state without chunks.
-struct PipelineCore<'a> {
+pub(super) struct PipelineCore<'a> {
     k: usize,
-    hops: Vec<PreparedHop<'a>>,
-    cross_filters: StageCrossFilters<'a>,
+    pub(super) hops: Vec<PreparedHop<'a>>,
+    pub(super) cross_filters: StageCrossFilters<'a>,
     tallies: WalkTallies,
 }
 
@@ -699,9 +700,9 @@ impl<'a> PipelineCore<'a> {
 
 /// Internal pipeline runner state holding pre-allocated stage buffers.
 pub(crate) struct PipelineRunner<'a> {
-    ctx: ExecCtx<'a>,
-    core: PipelineCore<'a>,
-    stage_chunks: Vec<MorselChunk>,
+    pub(super) ctx: ExecCtx<'a>,
+    pub(super) core: PipelineCore<'a>,
+    pub(super) stage_chunks: Vec<MorselChunk>,
     _charge: WorkspaceCharge,
 }
 
@@ -781,6 +782,7 @@ impl<'a> PipelineRunner<'a> {
                 expand_into,
                 both_seen: crate::UsedSet::default(),
                 filter: PreparedNodeFilter::prepare_hop(ctx, &hop.target)?,
+                pattern: hop.target.pattern,
             });
         }
         let cross_filters = StageCrossFilters::prepare(ctx, &chain.cross_filters, k, start_hop)?;
@@ -833,6 +835,9 @@ impl<'a> PipelineRunner<'a> {
             return Ok(());
         }
         let mut start_filter = PreparedNodeFilter::prepare(self.ctx, start_target)?;
+        if self.try_two_hop_intersect(starts, &mut start_filter, sink)? {
+            return Ok(());
+        }
         for batch in starts.chunks(BATCH_ROWS) {
             self.ctx.graph.cancel_tick()?;
             if sink.halted() {
@@ -897,6 +902,11 @@ impl<'a> PipelineRunner<'a> {
             return Ok(());
         }
         let mut start_filter = PreparedNodeFilter::prepare(self.ctx, start_target)?;
+        if let (None, CandidateStream::Ids(ids)) = (start_weight, starts) {
+            if self.try_two_hop_intersect(ids, &mut start_filter, sink)? {
+                return Ok(());
+            }
+        }
         starts.for_each_batch(self.ctx.graph, BATCH_ROWS, |batch| {
             self.ctx.graph.cancel_tick()?;
             if sink.halted() {
