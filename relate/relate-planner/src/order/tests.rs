@@ -16,6 +16,7 @@ mod deferred_group;
 mod range;
 mod seek;
 mod selectivity;
+mod walk_cost;
 
 /// One parse and leading-MATCH destructure — the front half every
 /// endpoint consumer rides (the closure keeps the query alive for the

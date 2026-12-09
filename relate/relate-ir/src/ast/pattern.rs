@@ -133,8 +133,20 @@ impl PathPattern {
     /// predicates — allowing `WHERE` folding and orientation reversal while
     /// keeping `nodes`/`rels` and `elements` in sync.
     pub fn has_compact_alternating_elements(&self) -> bool {
-        let f = self.classify_features();
-        !f.path_level_gpm && f.compact_alternating
+        if self.nodes.is_empty() || self.has_path_level_gpm() {
+            return false;
+        }
+        self.elements.is_empty()
+            || (self.elements.len() == self.nodes.len() + self.rels.len()
+                && self
+                    .elements
+                    .iter()
+                    .enumerate()
+                    .all(|(i, element)| match element {
+                        PatternElement::Node(_) => i % 2 == 0,
+                        PatternElement::Relationship(rel) => i % 2 == 1 && !rel.quantified,
+                        PatternElement::Quantified(_) => false,
+                    }))
     }
 
     /// Rebuild `self.elements` from `self.nodes` and `self.rels` when the
@@ -160,37 +172,22 @@ impl PathPattern {
     /// element sequence), or GPM-only features are present (path mode, path
     /// selector, path-level or element-level predicates).
     pub fn needs_gpm(&self) -> bool {
-        let f = self.classify_features();
-        f.path_level_gpm || !f.compact_alternating || f.inline_where
+        !self.has_compact_alternating_elements() || self.has_inline_element_where()
     }
 
-    fn classify_features(&self) -> PatternFeatures {
-        let path_level_gpm = self.nodes.is_empty()
-            || self.mode.is_some()
-            || self.selector.is_some()
-            || self.where_clause.is_some();
-        let compact_alternating = self.elements.is_empty()
-            || (self.elements.len() == self.nodes.len() + self.rels.len()
-                && self
-                    .elements
-                    .iter()
-                    .enumerate()
-                    .all(|(i, element)| match element {
-                        PatternElement::Node(_) => i % 2 == 0,
-                        PatternElement::Relationship(rel) => i % 2 == 1 && !rel.quantified,
-                        PatternElement::Quantified(_) => false,
-                    }));
-        let inline_where = self.elements.iter().any(|element| match element {
+    /// Whether this path carries path-level GPM features (a path mode, a
+    /// path selector, or a path-level `WHERE` clause).
+    pub fn has_path_level_gpm(&self) -> bool {
+        self.mode.is_some() || self.selector.is_some() || self.where_clause.is_some()
+    }
+
+    fn has_inline_element_where(&self) -> bool {
+        self.elements.iter().any(|element| match element {
             PatternElement::Node(node) => node.where_clause.is_some(),
             PatternElement::Relationship(rel) => rel.where_clause.is_some(),
             PatternElement::Quantified(_) => false,
         }) || self.nodes.iter().any(|n| n.where_clause.is_some())
-            || self.rels.iter().any(|r| r.where_clause.is_some());
-        PatternFeatures {
-            path_level_gpm,
-            compact_alternating,
-            inline_where,
-        }
+            || self.rels.iter().any(|r| r.where_clause.is_some())
     }
 }
 
@@ -259,13 +256,6 @@ impl Clause {
             hinted: !using_index.is_empty() || !using_join.is_empty(),
         })
     }
-}
-
-#[derive(Clone, Copy)]
-struct PatternFeatures {
-    path_level_gpm: bool,
-    compact_alternating: bool,
-    inline_where: bool,
 }
 
 /// Collect the relationship variables of a pattern element list, recursing
