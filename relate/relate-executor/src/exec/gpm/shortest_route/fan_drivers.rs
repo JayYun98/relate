@@ -14,7 +14,7 @@ use std::cell::Cell;
 use relate_core::{NodeId, Result};
 
 use crate::row::Row;
-use crate::shortest::layered::Layer;
+use crate::shortest::dag::Layer;
 use crate::shortest::multi_source::LANES;
 
 use super::anchor::{Side, Way};
@@ -150,29 +150,7 @@ impl FanConsumer for TrailFan<'_, '_, '_> {
         srow: &Row,
         source: FanSource<'_>,
     ) -> Result<()> {
-        match source {
-            FanSource::SelfPair => route.partition(
-                s,
-                e,
-                srow,
-                self.0,
-                None::<fn(NodeId, NodeId) -> Result<Vec<Vec<relate_core::RelId>>>>,
-            ),
-            FanSource::Layered { layer, far, way } => route.partition(
-                s,
-                e,
-                srow,
-                self.0,
-                Some(|_, _| Ok(way.orient(layer.trails(route.ctx.graph, far)?))),
-            ),
-            FanSource::Swept { .. } => route.partition(
-                s,
-                e,
-                srow,
-                self.0,
-                Some(|s: NodeId, e: NodeId| route.search.pair_trails(s, e)),
-            ),
-        }
+        route.fan_partition(s, e, srow, self.0, source)
     }
 }
 

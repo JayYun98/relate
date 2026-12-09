@@ -7,7 +7,7 @@
 #[cfg(test)]
 use std::cell::Cell;
 
-use relate_core::{Error, NodeId, RelId, Result};
+use relate_core::{Error, NodeId, Result};
 use relate_ir::NodePattern;
 
 use crate::ctx::ExecCtx;
@@ -16,6 +16,7 @@ use crate::pattern_walk::{
     admitted, binding, bound_node, node_candidates, node_candidates_capped,
     point_candidates_capped, Admitted, Capped, NodeBinding,
 };
+use crate::shortest::dag::TrailOrder;
 use crate::shortest::Search;
 
 use super::end_filter::SideCell;
@@ -286,12 +287,12 @@ impl Way {
         }
     }
 
-    /// Trails read from the origin, turned to run start → end.
-    pub(super) fn orient(self, mut trails: Vec<Vec<RelId>>) -> Vec<Vec<RelId>> {
-        if matches!(self, Way::Backward) {
-            trails.iter_mut().for_each(|t| t.reverse());
+    /// Predecessor-DAG trail emission order for a fan rooted on this side.
+    pub(super) fn trail_order(self) -> TrailOrder {
+        match self {
+            Way::Forward => TrailOrder::OriginFirst,
+            Way::Backward => TrailOrder::TargetFirst,
         }
-        trails
     }
 }
 
