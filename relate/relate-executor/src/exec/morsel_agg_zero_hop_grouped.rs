@@ -10,35 +10,29 @@
 //! strict `RetainedTotal` + `WorkspaceCharge` accounting, and merging on the
 //! coordinator via [`AggAccum::merge_from`].
 
-use std::collections::{BTreeMap, HashSet};
-use std::ops::ControlFlow;
+use std::collections::BTreeMap;
 
 use indexmap::map::Entry;
 use indexmap::IndexMap;
 
 use relate_core::tokens::{WorkspaceCharge, CHARGE_QUANTUM_BYTES};
 use relate_core::{NodeId, Result, Value};
-use relate_ir::{
-    classify_aggregate, var_prop_named, AggregateKind, Expr, NodePattern, PathPattern,
-};
+use relate_ir::{classify_aggregate, var_prop_named, AggregateKind, Expr, PathPattern};
 use relate_names::{NamedToken, SmallName};
 
 use crate::ctx::ExecCtx;
-use crate::eval::bytecode::{SelectionMask, BATCH_ROWS};
-use crate::eval::{eval, expr_vars, is_agg_expr, predicate_holds, Aggregate, Extreme, SumAcc};
+use crate::eval::bytecode::BATCH_ROWS;
+use crate::eval::{eval, is_agg_expr, Aggregate, Extreme, SumAcc};
 use crate::group_key::GroupKey;
 use crate::overlay::{ExecGraph, RetainedTotal, SeatShape};
-use crate::pattern_walk::{bind_node_stub, binding, node_candidate_stream, Binding};
+use crate::pattern_walk::bind_node_stub;
 use crate::row::Row;
 
-use super::agg_fold::{finish_folded_rows, project_ranked_row, FoldOutput, FoldedReturn, Rank};
-use super::candidates::node_ok;
-use super::kernels::program::{compile_node_in_scope, NodeTarget};
+use super::agg_fold::{finish_folded_rows, FoldOutput, FoldedReturn, Rank};
 use super::morsel_agg::sync_group_charge;
-use super::morsel_agg_types::AggAccum;
-use super::morsel_pipeline::PreparedNodeFilter;
-use super::parallel;
-use super::parallel_budget;
+use super::morsel_agg_types::{push_finished_group_rows, AggAccum};
+use super::morsel_zero_hop_kit::{ParallelZeroHop, ZeroHopFilter, ZeroHopMatch};
+use super::parallel::{self, BatchSource};
 
 /// One 0-hop operand shared by grouping keys and aggregate arguments.
 enum ZeroHopOperand<'a> {
@@ -154,6 +148,38 @@ fn classify_zero_hop_agg<'a>(expr: &'a Expr, var: Option<&SmallName>) -> Option<
 enum TableStorage {
     Ungrouped(Vec<AggAccum>),
     Grouped(IndexMap<Vec<GroupKey>, (Vec<Value>, Vec<AggAccum>)>),
+}
+
+enum TableGroups {
+    Ungrouped(std::option::IntoIter<(Vec<Value>, Vec<AggAccum>)>),
+    Grouped(indexmap::map::IntoValues<Vec<GroupKey>, (Vec<Value>, Vec<AggAccum>)>),
+}
+
+impl Iterator for TableGroups {
+    type Item = (Vec<Value>, Vec<AggAccum>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Ungrouped(it) => it.next(),
+            Self::Grouped(it) => it.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Ungrouped(it) => it.size_hint(),
+            Self::Grouped(it) => it.size_hint(),
+        }
+    }
+}
+
+impl TableStorage {
+    fn into_group_rows(self) -> TableGroups {
+        match self {
+            Self::Ungrouped(accs) => TableGroups::Ungrouped(Some((Vec::new(), accs)).into_iter()),
+            Self::Grouped(groups) => TableGroups::Grouped(groups.into_values()),
+        }
+    }
 }
 
 struct PartialTable {
@@ -275,82 +301,6 @@ impl WorkerScratch {
     }
 }
 
-fn try_compile_zero_hop_target<'a>(
-    np: &'a NodePattern,
-    conjuncts: &'a [Expr],
-    var: Option<&SmallName>,
-    entering: &Row,
-) -> Option<NodeTarget<'a>> {
-    if !entering.is_empty() {
-        return None;
-    }
-    let mut grouped: BTreeMap<SmallName, Vec<&Expr>> = BTreeMap::new();
-    let mut vars = HashSet::new();
-    for conj in conjuncts {
-        vars.clear();
-        expr_vars(conj, &mut vars);
-        let v = var?;
-        if vars.len() != 1 || !v.with_str(|vs| vars.iter().all(|name| name == vs)) {
-            return None;
-        }
-        grouped.entry(v.clone()).or_default().push(conj);
-    }
-    compile_node_in_scope(np, &grouped, crate::eval::ValueScope::none())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn select_surviving(
-    ctx: ExecCtx<'_>,
-    batch: &[NodeId],
-    np: &NodePattern,
-    var_name: Option<&str>,
-    entering: &Row,
-    conjuncts: &[Expr],
-    compiled_filter: &mut Option<PreparedNodeFilter<'_>>,
-    scratch: &mut WorkerScratch,
-) -> Result<usize> {
-    let graph = ctx.graph;
-    let params = ctx.params;
-    scratch.surviving.clear();
-
-    if let Some(filter) = compiled_filter.as_mut() {
-        graph.cancel_tick()?;
-        let mut mask = SelectionMask::all_set(batch.len());
-        filter.filter_batch(ctx, batch, &mut mask)?;
-        for idx in mask.iter_set(batch.len()) {
-            scratch.surviving.push(batch[idx]);
-        }
-    } else {
-        for &id in batch {
-            graph.cancel_tick()?;
-            if !node_ok(graph, id, np, entering, params)? {
-                continue;
-            }
-            if let Some(name) = var_name {
-                scratch
-                    .row
-                    .insert(name.to_owned(), bind_node_stub(graph, id));
-            }
-            if let Some(inline_where) = &np.where_clause {
-                if !predicate_holds(graph, &scratch.row, inline_where, params)? {
-                    continue;
-                }
-            }
-            let mut holds = true;
-            for conj in conjuncts {
-                if !predicate_holds(graph, &scratch.row, conj, params)? {
-                    holds = false;
-                    break;
-                }
-            }
-            if holds {
-                scratch.surviving.push(id);
-            }
-        }
-    }
-    Ok(scratch.surviving.len())
-}
-
 #[allow(clippy::too_many_arguments)]
 fn slot_for_row<'t>(
     graph: &ExecGraph<'_>,
@@ -407,28 +357,16 @@ fn slot_for_row<'t>(
 fn eval_grouped_batch(
     ctx: ExecCtx<'_>,
     batch: &[NodeId],
-    np: &NodePattern,
     var_name: Option<&str>,
-    entering: &Row,
-    conjuncts: &[Expr],
-    compiled_filter: &mut Option<PreparedNodeFilter<'_>>,
+    filter: &mut ZeroHopFilter<'_>,
     keys: &[ZeroHopOperand<'_>],
     aggs: &[ZeroHopAgg<'_>],
     scratch: &mut WorkerScratch,
     table: &mut PartialTable,
-) -> Result<ControlFlow<()>> {
-    let n = select_surviving(
-        ctx,
-        batch,
-        np,
-        var_name,
-        entering,
-        conjuncts,
-        compiled_filter,
-        scratch,
-    )?;
+) -> Result<()> {
+    let n = filter.select_into(ctx, batch, &mut scratch.surviving)?;
     if n == 0 {
-        return Ok(ControlFlow::Continue(()));
+        return Ok(());
     }
 
     let graph = ctx.graph;
@@ -488,7 +426,53 @@ fn eval_grouped_batch(
     }
 
     sync_group_charge(&table.retained, &mut table.charge)?;
-    Ok(ControlFlow::Continue(()))
+    Ok(())
+}
+
+/// Finalize a [`PartialTable`] into a [`FoldedReturn`] and record kernel
+/// engagement in test builds.
+fn finish_grouped_table(
+    graph: &ExecGraph<'_>,
+    output: &FoldOutput<'_>,
+    table: PartialTable,
+    ranks: &[Rank],
+) -> Result<FoldedReturn> {
+    let mut out = Vec::new();
+    push_finished_group_rows(
+        output.items,
+        ranks,
+        table.storage.into_group_rows(),
+        &mut out,
+    )?;
+    #[cfg(test)]
+    super::kernels::kernel_engaged();
+    finish_folded_rows(graph, output, out)
+}
+
+/// Classify `output.items` into grouping keys, aggregate accumulators, and
+/// their output positions. Returns `None` when any aggregate is unsupported or
+/// the projection contains no aggregates.
+fn classify_grouped_output<'a>(
+    output: &'a FoldOutput<'a>,
+    var_opt: Option<&SmallName>,
+) -> Option<(Vec<ZeroHopOperand<'a>>, Vec<ZeroHopAgg<'a>>, Vec<Rank>)> {
+    let mut keys = Vec::new();
+    let mut aggs = Vec::new();
+    let mut ranks = Vec::with_capacity(output.items.len());
+    for item in output.items {
+        if is_agg_expr(&item.expr) {
+            let agg = classify_zero_hop_agg(&item.expr, var_opt)?;
+            ranks.push(Rank::Agg(aggs.len()));
+            aggs.push(agg);
+        } else {
+            ranks.push(Rank::Key(keys.len()));
+            keys.push(classify_operand(&item.expr, var_opt));
+        }
+    }
+    if aggs.is_empty() {
+        return None;
+    }
+    Some((keys, aggs, ranks))
 }
 
 /// Parallelize 0-hop grouped (and non-count ungrouped) `MorselAgg` over a
@@ -501,174 +485,67 @@ pub(super) fn try_fold_zero_hop_parallel_grouped(
     output: &FoldOutput<'_>,
     params: &BTreeMap<String, Value>,
 ) -> Result<Option<FoldedReturn>> {
-    if !parallel::can_run_parallel(graph) {
-        return Ok(None);
-    }
-    let [entering] = rows else {
+    let Some(matched) = ZeroHopMatch::admit(rows, path) else {
         return Ok(None);
     };
-    if path.selector.is_some() || path.where_clause.is_some() {
-        return Ok(None);
-    }
-    let ([np], true) = (&path.nodes[..], path.rels.is_empty()) else {
+    let entering = matched.entering;
+    let Some((keys, aggs, ranks)) = classify_grouped_output(output, matched.shape.var_opt) else {
         return Ok(None);
     };
-    let (var_opt, var_name): (Option<&SmallName>, Option<String>) = match binding(np, entering) {
-        Binding::Unbound(var) => (Some(var), Some(var.to_string())),
-        Binding::Anonymous => (None, None),
-        Binding::Bound(_) | Binding::Mismatch => return Ok(None),
-    };
-
-    let mut keys = Vec::new();
-    let mut aggs = Vec::new();
-    let mut ranks = Vec::with_capacity(output.items.len());
-    for item in output.items {
-        if is_agg_expr(&item.expr) {
-            let Some(agg) = classify_zero_hop_agg(&item.expr, var_opt) else {
-                return Ok(None);
-            };
-            ranks.push(Rank::Agg(aggs.len()));
-            aggs.push(agg);
-        } else {
-            ranks.push(Rank::Key(keys.len()));
-            keys.push(classify_operand(&item.expr, var_opt));
-        }
-    }
-    if aggs.is_empty() {
-        return Ok(None);
-    }
 
     let exec_ctx = ExecCtx::new(graph, params);
-    if super::frontier::ms_bfs::has_batch_exists_conjunct(exec_ctx, conjuncts, var_opt) {
+    let Some(ParallelZeroHop {
+        stream,
+        scan,
+        budget,
+    }) = matched.prepare_parallel(exec_ctx, conjuncts, output)?
+    else {
         return Ok(None);
-    }
-
-    let has_subquery = conjuncts.iter().any(|e| e.any(&mut Expr::reads_graph))
-        || np
-            .where_clause
-            .as_ref()
-            .is_some_and(|e| e.any(&mut Expr::reads_graph))
-        || output
-            .items
-            .iter()
-            .any(|item| item.expr.any(&mut Expr::reads_graph));
-    let configured = relate_core::resolve_query_threads();
-    let est_nodes =
-        usize::try_from(parallel_budget::seed_node_count(graph.base(), np)).unwrap_or(usize::MAX);
-    if parallel_budget::zero_hop_filter_budget(est_nodes, has_subquery)
-        .decide(est_nodes, configured)
-        .is_none()
-    {
-        return Ok(None);
-    }
-
-    let stream = node_candidate_stream(graph, np, entering, params, conjuncts)?;
+    };
     let has_keys = !keys.is_empty();
 
-    if stream.is_empty() {
-        let out = if has_keys {
-            Vec::new()
-        } else {
-            let accs: Vec<AggAccum> = aggs.iter().map(ZeroHopAgg::new_accum).collect();
-            let vals: Vec<Value> = accs
-                .into_iter()
-                .map(AggAccum::finish)
-                .collect::<Result<_>>()?;
-            vec![project_ranked_row(output.items, &ranks, &[], |a| {
-                vals[a].clone()
-            })]
-        };
-        return Ok(Some(finish_folded_rows(graph, output, out)?));
-    }
-
-    let compiled_target = try_compile_zero_hop_target(np, conjuncts, var_opt, entering);
-    let n_starts = parallel_budget::stream_estimated_len(&stream, graph);
-    let budget = parallel_budget::zero_hop_filter_budget(n_starts, has_subquery);
-    let per_worker = WorkerScratch::byte_size(&keys, &aggs).max(CHARGE_QUANTUM_BYTES);
-
-    let coordinator = PartialTable::new(graph, has_keys, &aggs)?;
-    let final_table = if let Some(merged) = parallel::run_stream_parallel(
-        exec_ctx,
-        &stream,
-        budget,
-        per_worker,
-        coordinator,
-        |worker_ctx, source| {
-            let mut local = PartialTable::new(worker_ctx.graph, has_keys, &aggs)?;
+    let final_table = if stream.is_empty() {
+        PartialTable::new(graph, has_keys, &aggs)?
+    } else {
+        let per_worker = WorkerScratch::byte_size(&keys, &aggs).max(CHARGE_QUANTUM_BYTES);
+        let fold_lane = |lane_ctx: ExecCtx<'_>, source: BatchSource<'_>| -> Result<PartialTable> {
+            let mut table = PartialTable::new(lane_ctx.graph, has_keys, &aggs)?;
             let mut scratch = WorkerScratch::new(&keys, &aggs, entering)?;
-            let mut filter = match &compiled_target {
-                Some(target) => Some(PreparedNodeFilter::prepare(worker_ctx, target)?),
-                None => None,
-            };
-            source.for_each_batch(worker_ctx.graph, |batch| {
+            let mut filter = scan.prepare(lane_ctx)?;
+            source.for_each_batch(lane_ctx.graph, |batch| {
                 eval_grouped_batch(
-                    worker_ctx,
+                    lane_ctx,
                     batch,
-                    np,
-                    var_name.as_deref(),
-                    entering,
-                    conjuncts,
+                    scan.var_name(),
                     &mut filter,
                     &keys,
                     &aggs,
                     &mut scratch,
-                    &mut local,
+                    &mut table,
                 )
             })?;
-            Ok(local)
-        },
-        |acc, part| acc.merge_from(graph, aggs.len(), part),
-    )? {
-        merged
-    } else {
-        let mut serial = PartialTable::new(graph, has_keys, &aggs)?;
-        let mut scratch = WorkerScratch::new(&keys, &aggs, entering)?;
-        let mut filter = match &compiled_target {
-            Some(target) => Some(PreparedNodeFilter::prepare(exec_ctx, target)?),
-            None => None,
+            Ok(table)
         };
-        stream.for_each_batch(graph, BATCH_ROWS, |batch| {
-            eval_grouped_batch(
-                exec_ctx,
-                batch,
-                np,
-                var_name.as_deref(),
-                entering,
-                conjuncts,
-                &mut filter,
-                &keys,
-                &aggs,
-                &mut scratch,
-                &mut serial,
-            )
-        })?;
-        serial
-    };
-
-    let out: Vec<Row> = match final_table.storage {
-        TableStorage::Ungrouped(accs) => {
-            let vals: Vec<Value> = accs
-                .into_iter()
-                .map(AggAccum::finish)
-                .collect::<Result<_>>()?;
-            vec![project_ranked_row(output.items, &ranks, &[], |a| {
-                vals[a].clone()
-            })]
-        }
-        TableStorage::Grouped(groups) => {
-            let mut out_rows = Vec::with_capacity(groups.len());
-            for (key_vals, accs) in groups.into_values() {
-                let vals: Vec<Value> = accs
-                    .into_iter()
-                    .map(AggAccum::finish)
-                    .collect::<Result<_>>()?;
-                out_rows.push(project_ranked_row(output.items, &ranks, &key_vals, |a| {
-                    vals[a].clone()
-                }));
-            }
-            out_rows
+        let coordinator = PartialTable::new(graph, has_keys, &aggs)?;
+        if let Some(merged) = parallel::run_stream_parallel(
+            exec_ctx,
+            &stream,
+            budget,
+            per_worker,
+            coordinator,
+            |worker_ctx, source| fold_lane(worker_ctx, BatchSource::Parallel(source)),
+            |acc, part| acc.merge_from(graph, aggs.len(), part),
+        )? {
+            merged
+        } else {
+            fold_lane(exec_ctx, BatchSource::Serial(&stream))?
         }
     };
 
-    Ok(Some(finish_folded_rows(graph, output, out)?))
+    Ok(Some(finish_grouped_table(
+        graph,
+        output,
+        final_table,
+        &ranks,
+    )?))
 }

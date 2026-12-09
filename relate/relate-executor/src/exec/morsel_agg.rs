@@ -23,8 +23,8 @@ use crate::pattern_walk::{bind_node_stub, bind_rel_stub, rel_variable_row_bound}
 use crate::row::Row;
 
 use super::agg_fold::{
-    finish_folded_rows, fold_agg_projection, note_path_binding, note_path_bindings,
-    project_ranked_row, FoldedReturn, Rank,
+    finish_folded_rows, fold_agg_projection, note_path_binding, note_path_bindings, FoldedReturn,
+    Rank,
 };
 use super::degree_count::{AggGroupMode, DegreeAggTarget, MorselAggDegreePlan};
 use super::kernels::matcher::{self, Chain};
@@ -33,7 +33,10 @@ use super::match_folds::FoldCtx;
 use super::morsel_agg_single_node::{
     boxed_distinct_seat_bytes, finish_single_node, land_single_node,
 };
-use super::morsel_agg_types::{classify_agg, classify_key, AggAccum, AggSpec, KeySpec};
+use super::morsel_agg_types::{
+    classify_agg, classify_key, finish_accum_row, push_finished_group_rows, AggAccum, AggSpec,
+    KeySpec,
+};
 use super::morsel_pipeline::{MorselChunk, MorselSink, PipelineRunner};
 use super::pushdown::{flatten_and_owned, match_scope, Residual};
 
@@ -616,6 +619,22 @@ pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRetu
         );
     }
 
+    if patterns.len() == 2
+        && patterns
+            .iter()
+            .all(|p| p.rels.is_empty() && p.nodes.len() == 1)
+    {
+        let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
+        return super::morsel_agg_zero_hop_cartesian::try_fold_zero_hop_cartesian_count(
+            graph,
+            rows,
+            (&patterns[0], &patterns[1]),
+            &conjuncts,
+            &output,
+            params,
+        );
+    }
+
     let (hop_count, is_comma) = match patterns.len() {
         1 => (patterns[0].rels.len(), false),
         2 => (2, true),
@@ -707,11 +726,7 @@ pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRetu
     if rows.is_empty() {
         let out = match sink.storage {
             SinkStorage::Ungrouped { accs, .. } => {
-                let finished: Result<Vec<Value>> = accs.into_iter().map(|a| a.finish()).collect();
-                let vals = finished?;
-                vec![project_ranked_row(output.items, &ranks, &[], |a| {
-                    vals[a].clone()
-                })]
+                vec![finish_accum_row(output.items, &ranks, &[], accs)?]
             }
             SinkStorage::SingleNode { .. } | SinkStorage::General { .. } => Vec::new(),
         };
@@ -812,11 +827,7 @@ pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRetu
 
     let out: Vec<Row> = match storage {
         SinkStorage::Ungrouped { accs } => {
-            let finished: Result<Vec<Value>> = accs.into_iter().map(|a| a.finish()).collect();
-            let vals = finished?;
-            vec![project_ranked_row(output.items, &ranks, &[], |a| {
-                vals[a].clone()
-            })]
+            vec![finish_accum_row(output.items, &ranks, &[], accs)?]
         }
         SinkStorage::SingleNode {
             needs_post_merge,
@@ -841,14 +852,8 @@ pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRetu
             rows
         }
         SinkStorage::General { groups } => {
-            let mut rows = Vec::with_capacity(groups.len());
-            for (key_vals, accs) in groups.into_values() {
-                let finished: Result<Vec<Value>> = accs.into_iter().map(|a| a.finish()).collect();
-                let vals = finished?;
-                rows.push(project_ranked_row(output.items, &ranks, &key_vals, |a| {
-                    vals[a].clone()
-                }));
-            }
+            let mut rows = Vec::new();
+            push_finished_group_rows(output.items, &ranks, groups.into_values(), &mut rows)?;
             rows
         }
     };

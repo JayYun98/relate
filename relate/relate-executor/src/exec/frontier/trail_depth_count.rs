@@ -34,11 +34,10 @@ use relate_ir::{Clause, Direction, Expr, MatchMode, PathPattern};
 use relate_names::SmallName;
 
 use crate::ctx::ExecCtx;
-use crate::eval::bytecode::SelectionMask;
 use crate::exec::agg_fold::{finish_folded_rows, fold_return, FoldOutput, FoldedReturn};
 use crate::exec::kernels::program::{compile_node_in_scope, labels_servable};
 use crate::exec::match_folds::FoldCtx;
-use crate::exec::morsel_pipeline::PreparedNodeFilter;
+use crate::exec::morsel_node_filter::PreparedNodeFilter;
 use crate::exec::pushdown::flatten_and_owned;
 use crate::exec::scope::seed_is_scope_only;
 use crate::hash_seed::IdMap;
@@ -178,7 +177,7 @@ pub(crate) fn try_fold_directed_trail_depth_count(
 
     for seed in raw_seeds {
         graph.cancel_tick()?;
-        if !admits_single(exec_ctx, &mut start_filter, seed)? {
+        if !start_filter.admits(exec_ctx, seed)? {
             continue;
         }
         let Some(seed_counts) = count_seed_directed_trails(
@@ -209,20 +208,6 @@ pub(crate) fn try_fold_directed_trail_depth_count(
     finish_counts(graph, &plan, min, max, totals).map(Some)
 }
 
-#[inline]
-fn admits_single(
-    ctx: ExecCtx<'_>,
-    filter: &mut PreparedNodeFilter<'_>,
-    node: NodeId,
-) -> Result<bool> {
-    if filter.bytecode.is_none() {
-        return Ok(filter.labels.admits(ctx.graph, node));
-    }
-    let mut mask = SelectionMask::all_set(1);
-    filter.filter_batch(ctx, &[node], &mut mask)?;
-    Ok(mask.is_set(0))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn count_seed_directed_trails(
     ctx: ExecCtx<'_>,
@@ -239,7 +224,7 @@ fn count_seed_directed_trails(
     let graph = ctx.graph;
     let mut counts = [0u128; 4];
 
-    if min == 0 && admits_single(ctx, end_filter, seed)? {
+    if min == 0 && end_filter.admits(ctx, seed)? {
         counts[0] = 1;
     }
     if max == 0 {
@@ -259,7 +244,7 @@ fn count_seed_directed_trails(
 
     if min <= 1 {
         for (&v1, &c1) in w1.iter() {
-            if admits_single(ctx, end_filter, v1)? {
+            if end_filter.admits(ctx, v1)? {
                 let Some(next) = counts[1].checked_add(c1) else {
                     return Ok(None);
                 };
@@ -300,7 +285,7 @@ fn count_seed_directed_trails(
         if overflow {
             return Ok(None);
         }
-        if max >= 3 && admits_single(ctx, end_filter, v1)? {
+        if max >= 3 && end_filter.admits(ctx, v1)? {
             let (corr_e2, corr_e1) = if v1 == seed {
                 let pairs = self_u.checked_mul(self_u.saturating_sub(1));
                 (pairs, pairs)
@@ -324,7 +309,7 @@ fn count_seed_directed_trails(
 
     if min <= 2 {
         for (&v2, &c2) in w2.iter() {
-            if admits_single(ctx, end_filter, v2)? {
+            if end_filter.admits(ctx, v2)? {
                 let Some(next) = counts[2].checked_add(c2) else {
                     return Ok(None);
                 };
@@ -336,13 +321,13 @@ fn count_seed_directed_trails(
         return Ok(Some(counts));
     }
 
-    let unfiltered_target = end_filter.labels.is_empty() && end_filter.bytecode.is_none();
+    let unfiltered_target = end_filter.is_unfiltered();
     let mut raw_hop3: u128 = 0;
     for (&v2, &c2) in w2.iter() {
         graph.cancel_tick()?;
         let mut deg_target: u128 = 0;
         graph.try_for_each_hop_resolved::<Error>(v2, dir, types, |_, v3| {
-            if unfiltered_target || admits_single(ctx, end_filter, v3)? {
+            if unfiltered_target || end_filter.admits(ctx, v3)? {
                 deg_target += 1;
             }
             Ok(())

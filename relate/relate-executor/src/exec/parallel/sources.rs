@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use relate_core::{NodeId, Result};
 
-#[cfg(not(target_arch = "wasm32"))]
 use crate::eval::bytecode::BATCH_ROWS;
 use crate::overlay::ExecGraph;
 
@@ -267,6 +266,33 @@ impl<T> ChunkSource<'_, T> {
                 on_chunk(idx, start, &self.items[start..end])?;
             }
             Ok(())
+        }
+    }
+}
+
+/// Concrete exhaustive batch source adapting either a parallel worker's
+/// [`MorselSource`] or a serial [`crate::pattern_walk::CandidateStream`] to
+/// a total `on_batch` callback (no early-break channel).
+pub(crate) enum BatchSource<'a> {
+    Parallel(&'a MorselSource<'a>),
+    Serial(&'a crate::pattern_walk::CandidateStream),
+}
+
+impl BatchSource<'_> {
+    pub(crate) fn for_each_batch(
+        &self,
+        graph: &ExecGraph<'_>,
+        mut on_batch: impl FnMut(&[NodeId]) -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            Self::Parallel(source) => source.for_each_batch(graph, |b| {
+                on_batch(b)?;
+                Ok(ControlFlow::Continue(()))
+            }),
+            Self::Serial(stream) => stream.for_each_batch(graph, BATCH_ROWS, |b| {
+                on_batch(b)?;
+                Ok(ControlFlow::Continue(()))
+            }),
         }
     }
 }

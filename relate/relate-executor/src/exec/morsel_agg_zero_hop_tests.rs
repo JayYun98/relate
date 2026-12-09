@@ -6,7 +6,7 @@ use relate_core::{CancelToken, Value};
 
 use crate::exec::kernels::{take_kernel_engagements, with_kernels_disabled};
 use crate::exec::test_support::{
-    error_of, exec_autocommit, exec_cypher_on, exec_write, try_exec_cypher_on,
+    error_of, exec_autocommit, exec_cypher_on, exec_write, profiled, try_exec_cypher_on,
     try_exec_cypher_params, write_scratch,
 };
 use crate::graph::test_support::seed_id_nodes;
@@ -246,4 +246,192 @@ fn parallel_zero_hop_grouped_pokec_q03_q10_and_multi_agg_parity() {
         err.contains("query cancelled"),
         "expected cancellation error, got {err}"
     );
+}
+
+#[test]
+fn zero_hop_cartesian_count_matches_walker_across_labels_filters_and_with_elision() {
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    // 60 nodes covering single-label, multi-label (:Prompt:Hot), disjunction
+    // (:File|:Run), unlabeled, and numeric/string properties.
+    for i in 0..60i64 {
+        let labels: &[&str] = match i % 6 {
+            0 => &["Prompt", "Hot"],
+            1 => &["Prompt"],
+            2 => &["File", "Hot"],
+            3 => &["File"],
+            4 => &["Run"],
+            _ => &[],
+        };
+        g.create_node(
+            labels.iter().map(|s| (*s).to_string()).collect(),
+            BTreeMap::from([
+                ("id".to_string(), Value::Int(i)),
+                ("score".to_string(), Value::Int(i % 10)),
+            ]),
+        )
+        .unwrap();
+    }
+    g.commit_write();
+
+    let queries = [
+        // Exact pairx-count and pairx-with shapes (unfiltered :Prompt x all-nodes).
+        "MATCH (p:Prompt), (n) WHERE n <> p RETURN count(*) AS pairs",
+        "MATCH (p:Prompt), (n) WHERE n <> p WITH p, n RETURN count(*) AS pairs",
+        "MATCH (p:Prompt), (n) WHERE p <> n RETURN count(p) AS pairs",
+        "MATCH (p:Prompt), (n) WHERE n <> p RETURN count(n) AS pairs",
+        "MATCH (n), (p:Prompt) WHERE n <> p RETURN count(*) AS pairs",
+        // Pure Cartesian (no cross predicate) and equality.
+        "MATCH (p:Prompt), (n) RETURN count(*) AS pairs",
+        "MATCH (p:Prompt), (n) WHERE p = n RETURN count(*) AS pairs",
+        "MATCH (p:Prompt), (n) WHERE p = n AND p <> n RETURN count(*) AS pairs",
+        // Multi-label (:Prompt:Hot), label disjunction (:Prompt|File), negation (:!Run).
+        "MATCH (a:Prompt:Hot), (b:Hot) WHERE a <> b RETURN count(*) AS pairs",
+        "MATCH (a:Prompt:Hot), (b:File:Hot) WHERE a <> b RETURN count(*) AS pairs",
+        "MATCH (a:Prompt:Hot), (b) WHERE a <> b RETURN count(*) AS pairs",
+        "MATCH (a:Prompt|File), (b:Hot|Run) WHERE a <> b RETURN count(*) AS pairs",
+        "MATCH (a:Prompt|File), (b:Hot|Run) WHERE a = b RETURN count(*) AS pairs",
+        "MATCH (a:!Run), (b:Hot) WHERE a <> b RETURN count(*) AS pairs",
+        // Filtered on both sides (NodeBytecode + intersection).
+        "MATCH (a:Prompt), (b:Hot) WHERE a.score >= 3 AND b.score <= 6 AND a <> b RETURN count(*) AS pairs",
+        "MATCH (a:Prompt), (b:Hot) WHERE a.score >= 3 AND b.score <= 6 AND a = b RETURN count(*) AS pairs",
+        "MATCH (a:Prompt {score: 0}), (b:Hot) WHERE a <> b WITH a, b RETURN count(*) AS pairs",
+        // Empty side and outer-only predicate.
+        "MATCH (a:Missing), (b) WHERE a <> b RETURN count(*) AS pairs",
+        "MATCH (a:Prompt), (b:Hot) WHERE 1 = 2 AND a <> b RETURN count(*) AS pairs",
+        "MATCH (a:Prompt), (b:Hot) WHERE 1 = 1 AND a <> b RETURN count(*) AS pairs",
+    ];
+
+    let empty = BTreeMap::new();
+    for query in queries {
+        let baseline = with_kernels_disabled(|| run_query(&g, query, &empty));
+        let _ = take_kernel_engagements();
+        let fast = run_query(&g, query, &empty);
+        let engaged = take_kernel_engagements();
+        assert_eq!(
+            fast.rows, baseline.rows,
+            "zero-hop Cartesian count mismatch for: {query}"
+        );
+        assert!(
+            engaged > 0,
+            "expected zero-hop Cartesian count fast path to engage for: {query}"
+        );
+    }
+
+    // Verify MVCC write overlay (created + deleted nodes) stays exact.
+    let scratch = write_scratch(&g);
+    let overlay = ExecGraph::write(&g, &scratch);
+    let added = overlay
+        .create_node(
+            vec!["Prompt".to_string(), "Hot".to_string()],
+            BTreeMap::from([
+                ("id".to_string(), Value::Int(999)),
+                ("score".to_string(), Value::Int(5)),
+            ]),
+        )
+        .unwrap();
+    overlay.delete_node(0, true);
+    assert!(added > 0);
+    for query in [
+        "MATCH (p:Prompt), (n) WHERE n <> p RETURN count(*) AS pairs",
+        "MATCH (p:Prompt), (n) WHERE n <> p WITH p, n RETURN count(*) AS pairs",
+        "MATCH (a:Prompt:Hot), (b:Hot) WHERE a <> b RETURN count(*) AS pairs",
+    ] {
+        let baseline = with_kernels_disabled(|| exec_cypher_on(&overlay, query));
+        let _ = take_kernel_engagements();
+        let fast = exec_cypher_on(&overlay, query);
+        let engaged = take_kernel_engagements();
+        assert_eq!(
+            fast.rows, baseline.rows,
+            "MVCC overlay mismatch for: {query}"
+        );
+        assert!(
+            engaged > 0,
+            "expected engagement under overlay for: {query}"
+        );
+    }
+}
+
+#[test]
+fn zero_hop_cartesian_count_5258_scale_and_profile_shape() {
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    // 5,258 nodes (500 :Prompt, half also :Hot, rest :File/:Run) mirroring
+    // sqlite-gate's pairx-count-5258 / pairx-with-5258 graph scale.
+    for i in 0..5258i64 {
+        let labels: Vec<String> = if i < 250 {
+            vec!["Prompt".into(), "Hot".into()]
+        } else if i < 500 {
+            vec!["Prompt".into()]
+        } else if i % 2 == 0 {
+            vec!["File".into(), "Hot".into()]
+        } else {
+            vec!["Run".into()]
+        };
+        g.create_node(
+            labels,
+            BTreeMap::from([("score".to_string(), Value::Int(i % 100))]),
+        )
+        .unwrap();
+    }
+    g.commit_write();
+
+    let mut a_count = 0i64;
+    let mut b_count = 0i64;
+    let mut ab_overlap = 0i64;
+    for i in 0..5258i64 {
+        let score = i % 100;
+        let is_prompt_hot = i < 250;
+        let is_hot = i < 250 || (i >= 500 && i % 2 == 0);
+        let in_a = is_prompt_hot && score < 50;
+        let in_b = is_hot && score >= 25;
+        if in_a {
+            a_count += 1;
+        }
+        if in_b {
+            b_count += 1;
+        }
+        if in_a && in_b {
+            ab_overlap += 1;
+        }
+    }
+    let expected_filtered = a_count * b_count - ab_overlap;
+
+    let empty = BTreeMap::new();
+    for (name, query, expected, max_db_hits) in [
+        (
+            "pairx-count-5258",
+            "MATCH (p:Prompt), (n) WHERE n <> p RETURN count(*) AS pairs",
+            500i64 * 5257,
+            100u64,
+        ),
+        (
+            "pairx-with-5258",
+            "MATCH (p:Prompt), (n) WHERE n <> p WITH p, n RETURN count(*) AS pairs",
+            500i64 * 5257,
+            100u64,
+        ),
+        (
+            "filtered-multilabel-5258",
+            "MATCH (a:Prompt:Hot), (b:Hot) WHERE a.score < 50 AND b.score >= 25 AND a <> b RETURN count(*) AS pairs",
+            expected_filtered,
+            20_000u64,
+        ),
+    ] {
+        let _ = take_kernel_engagements();
+        let res = run_query(&g, query, &empty);
+        let engaged = take_kernel_engagements();
+        assert!(engaged > 0, "{name} must engage Cartesian count fold");
+        assert_eq!(res.rows[0][0], Value::Int(expected), "{name}");
+        // PROFILE must report O(1) / O(|A| + |B|) db_hits, never O(|A| * |B|) (~2.6M).
+        let records = profiled(&g, query);
+        let db_hits: u64 = records
+            .iter()
+            .map(|r| r.reads.hops + r.reads.neighbor_walks + r.reads.node_reads)
+            .sum();
+        assert!(
+            db_hits <= max_db_hits,
+            "{name}: expected db_hits <= {max_db_hits}, got {db_hits}"
+        );
+    }
 }

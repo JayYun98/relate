@@ -12,24 +12,22 @@
 //!    MVCC snapshots with `NodeBytecode` batching and coordinator merge.
 
 use std::collections::BTreeMap;
-use std::ops::ControlFlow;
 
 use relate_core::tokens::CHARGE_QUANTUM_BYTES;
-use relate_core::{Error, NodeId, Result, Value};
-use relate_ir::{Expr, LabelScanShape, NodePattern, PathPattern};
+use relate_core::{Error, Result, Value};
+use relate_ir::{Expr, LabelScanShape, PathPattern};
 
 use crate::ctx::ExecCtx;
-use crate::eval::bytecode::BATCH_ROWS;
-use crate::eval::predicate_holds;
 use crate::overlay::ExecGraph;
-use crate::pattern_walk::{bind_node_stub, binding, leaf_seek, node_candidate_stream, Binding};
+use crate::pattern_walk::{binding, leaf_seek, Binding};
 use crate::row::Row;
 
-use super::agg_fold::{finish_folded_rows, FoldOutput, FoldedReturn};
-use super::candidates::node_ok;
-use super::parallel;
-use super::parallel_budget;
-use super::shortcut_common::{count_value, is_node_count, node_has_no_inline_predicates};
+use super::agg_fold::{FoldOutput, FoldedReturn};
+use super::morsel_zero_hop_kit::{
+    finish_zero_hop_count, ParallelZeroHop, ZeroHopMatch, ZeroHopScan,
+};
+use super::parallel::{self, BatchSource};
+use super::shortcut_common::{is_node_count, is_pattern_count, node_has_no_inline_predicates};
 
 /// Try to fold a 0-hop aggregate `MATCH`: range-indexed count first, then
 /// parallel ungrouped pure-count, then parallel grouped / multi-aggregate.
@@ -54,19 +52,6 @@ pub(super) fn try_fold_zero_hop(
     super::morsel_agg_zero_hop_grouped::try_fold_zero_hop_parallel_grouped(
         graph, rows, path, conjuncts, output, params,
     )
-}
-
-fn finish_zero_hop_count(
-    graph: &ExecGraph<'_>,
-    output: &FoldOutput<'_>,
-    count: u64,
-) -> Result<FoldedReturn> {
-    let val = count_value(count);
-    let mut row = Row::new();
-    for (idx, item) in output.items.iter().enumerate() {
-        row.insert(item.output_name(idx), val.clone());
-    }
-    finish_folded_rows(graph, output, vec![row])
 }
 
 /// Try to fold a 0-hop ungrouped pure-count `MATCH` (`count(*)` / `count(var)`)
@@ -136,54 +121,26 @@ fn try_fold_zero_hop_range_count(
     let Some(matched) = seek.count_range_arms(graph, &arms)? else {
         return Ok(None);
     };
-    #[cfg(test)]
-    super::kernels::kernel_engaged();
     Ok(Some(finish_zero_hop_count(graph, output, matched as u64)?))
 }
 
-/// Evaluate one bounded candidate morsel for a 0-hop filtered node scan,
-/// incrementing `tally` for every node that passes `node_ok`, any inline node
-/// `WHERE` predicate, and every `MATCH`-level `WHERE` conjunct.
-#[allow(clippy::too_many_arguments)]
-fn eval_zero_hop_batch(
+/// Fold every batch from `source` through `scan` into a surviving-node tally.
+fn fold_batches_count(
     ctx: ExecCtx<'_>,
-    batch: &[NodeId],
-    np: &NodePattern,
-    var_name: Option<&str>,
-    entering: &Row,
-    scratch_row: &mut Row,
-    conjuncts: &[Expr],
-    tally: &mut u64,
-) -> Result<ControlFlow<()>> {
-    let graph = ctx.graph;
-    let params = ctx.params;
-    for &id in batch {
-        graph.cancel_tick()?;
-        if !node_ok(graph, id, np, entering, params)? {
-            continue;
-        }
-        if let Some(name) = var_name {
-            scratch_row.insert(name.to_owned(), bind_node_stub(graph, id));
-        }
-        if let Some(inline_where) = &np.where_clause {
-            if !predicate_holds(graph, scratch_row, inline_where, params)? {
-                continue;
-            }
-        }
-        let mut holds = true;
-        for conj in conjuncts {
-            if !predicate_holds(graph, scratch_row, conj, params)? {
-                holds = false;
-                break;
-            }
-        }
-        if holds {
-            *tally = tally
-                .checked_add(1)
-                .ok_or_else(|| Error::execution("count overflow"))?;
-        }
-    }
-    Ok(ControlFlow::Continue(()))
+    scan: &ZeroHopScan<'_>,
+    source: BatchSource<'_>,
+) -> Result<u64> {
+    let mut filter = scan.prepare(ctx)?;
+    let mut tally = 0u64;
+    source.for_each_batch(ctx.graph, |batch| {
+        let mut count = 0u64;
+        filter.for_each_survivor(ctx, batch, |_| count += 1)?;
+        tally = tally
+            .checked_add(count)
+            .ok_or_else(|| Error::execution("count overflow"))?;
+        Ok(())
+    })?;
+    Ok(tally)
 }
 
 /// Parallelize 0-hop filtered node-scan `count(*)` / `count(var)` over a
@@ -201,72 +158,28 @@ fn try_fold_zero_hop_parallel_count(
     output: &FoldOutput<'_>,
     params: &BTreeMap<String, Value>,
 ) -> Result<Option<FoldedReturn>> {
-    if !parallel::can_run_parallel(graph) {
-        return Ok(None);
-    }
-    let [entering] = rows else {
+    let Some(matched) = ZeroHopMatch::admit(rows, path) else {
         return Ok(None);
     };
-    if path.selector.is_some() || path.where_clause.is_some() {
-        return Ok(None);
-    }
-    let ([np], true) = (&path.nodes[..], path.rels.is_empty()) else {
-        return Ok(None);
-    };
-    let (var_opt, var_name): (Option<&relate_names::SmallName>, Option<String>) =
-        match binding(np, entering) {
-            Binding::Unbound(var) => {
-                if !output
-                    .items
-                    .iter()
-                    .all(|item| is_node_count(&item.expr, var))
-                {
-                    return Ok(None);
-                }
-                (Some(var), Some(var.to_string()))
-            }
-            Binding::Anonymous => {
-                if !output
-                    .items
-                    .iter()
-                    .all(|item| matches!(item.expr, Expr::CountStar))
-                {
-                    return Ok(None);
-                }
-                (None, None)
-            }
-            Binding::Bound(_) | Binding::Mismatch => return Ok(None),
-        };
-
-    let exec_ctx = ExecCtx::new(graph, params);
-    // Defer var-length correlated `[NOT] EXISTS { (s)-[:R*]->(:T) }` to 64-lane
-    // MS-BFS batch evaluation, which avoids per-seed traversals.
-    if super::frontier::ms_bfs::has_batch_exists_conjunct(exec_ctx, conjuncts, var_opt) {
-        return Ok(None);
-    }
-
-    let has_subquery = conjuncts.iter().any(|e| e.any(&mut Expr::reads_graph))
-        || np
-            .where_clause
-            .as_ref()
-            .is_some_and(|e| e.any(&mut Expr::reads_graph));
-    let configured = relate_core::resolve_query_threads();
-    let est_nodes =
-        usize::try_from(parallel_budget::seed_node_count(graph.base(), np)).unwrap_or(usize::MAX);
-    if parallel_budget::zero_hop_filter_budget(est_nodes, has_subquery)
-        .decide(est_nodes, configured)
-        .is_none()
+    if !output
+        .items
+        .iter()
+        .all(|item| is_pattern_count(&item.expr, matched.shape.var_opt))
     {
         return Ok(None);
     }
-
-    let stream = node_candidate_stream(graph, np, entering, params, conjuncts)?;
+    let exec_ctx = ExecCtx::new(graph, params);
+    let Some(ParallelZeroHop {
+        stream,
+        scan,
+        budget,
+    }) = matched.prepare_parallel(exec_ctx, conjuncts, output)?
+    else {
+        return Ok(None);
+    };
     if stream.is_empty() {
         return Ok(Some(finish_zero_hop_count(graph, output, 0)?));
     }
-
-    let n_starts = parallel_budget::stream_estimated_len(&stream, graph);
-    let budget = parallel_budget::zero_hop_filter_budget(n_starts, has_subquery);
 
     let total = if let Some(parallel_total) = parallel::run_stream_parallel(
         exec_ctx,
@@ -274,23 +187,7 @@ fn try_fold_zero_hop_parallel_count(
         budget,
         CHARGE_QUANTUM_BYTES,
         0u64,
-        |worker_ctx, source| {
-            let mut scratch_row = entering.clone();
-            let mut local_tally = 0u64;
-            source.for_each_batch(worker_ctx.graph, |batch| {
-                eval_zero_hop_batch(
-                    worker_ctx,
-                    batch,
-                    np,
-                    var_name.as_deref(),
-                    entering,
-                    &mut scratch_row,
-                    conjuncts,
-                    &mut local_tally,
-                )
-            })?;
-            Ok(local_tally)
-        },
+        |worker_ctx, source| fold_batches_count(worker_ctx, &scan, BatchSource::Parallel(source)),
         |acc, part| {
             *acc = acc
                 .checked_add(part)
@@ -300,21 +197,7 @@ fn try_fold_zero_hop_parallel_count(
     )? {
         parallel_total
     } else {
-        let mut scratch_row = entering.clone();
-        let mut serial_tally = 0u64;
-        stream.for_each_batch(graph, BATCH_ROWS, |batch| {
-            eval_zero_hop_batch(
-                exec_ctx,
-                batch,
-                np,
-                var_name.as_deref(),
-                entering,
-                &mut scratch_row,
-                conjuncts,
-                &mut serial_tally,
-            )
-        })?;
-        serial_tally
+        fold_batches_count(exec_ctx, &scan, BatchSource::Serial(&stream))?
     };
 
     Ok(Some(finish_zero_hop_count(graph, output, total)?))
