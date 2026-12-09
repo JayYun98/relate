@@ -13,7 +13,7 @@ use crate::hash_seed::IdMap;
 use crate::overlay::ExecGraph;
 use crate::workspace::map_entries_bytes;
 
-use super::Search;
+use super::{FrontierEdges, Search};
 
 /// Summary of the shortest trails between two nodes without constructing any
 /// trail: their common length (in relationships) and exact multiplicity.
@@ -112,6 +112,7 @@ struct Grown {
     dag: Dag,
     frontier: Vec<NodeId>,
     depth: u32,
+    frontier_edges: FrontierEdges,
 }
 
 impl Grown {
@@ -126,7 +127,15 @@ impl Grown {
             },
             frontier: vec![origin],
             depth: 0,
+            frontier_edges: FrontierEdges::default(),
         }
+    }
+
+    /// Total edge degree of the current frontier layer, cached until the next
+    /// `grow` replaces it.
+    fn layer_edges(&mut self, search: &Search<'_, '_>) -> usize {
+        self.frontier_edges
+            .get(|| search.frontier_edges(self.frontier.iter().copied()))
     }
 }
 
@@ -379,6 +388,7 @@ impl Search<'_, '_> {
         }
         grown.frontier = next;
         grown.depth = next_depth;
+        grown.frontier_edges.clear();
         Ok(stopped)
     }
 
@@ -483,8 +493,6 @@ impl Search<'_, '_> {
         let back = self.reversed();
         let mut from_start = Grown::new(start);
         let mut from_end = Grown::new(end);
-        let mut start_edges = self.node_degree(start);
-        let mut end_edges = back.node_degree(end);
         loop {
             if from_start.frontier.is_empty() || from_end.frontier.is_empty() {
                 return Ok(None);
@@ -494,21 +502,22 @@ impl Search<'_, '_> {
             if next > u64::from(self.max) {
                 return Ok(None);
             }
-            // Cheaper frontier edge-degree sum first, then node count, then depth.
-            let start_first = (start_edges, from_start.frontier.len(), from_start.depth)
-                <= (end_edges, from_end.frontier.len(), from_end.depth);
+            let start_first = super::cheaper_frontier(
+                (
+                    from_start.layer_edges(self),
+                    from_start.frontier.len(),
+                    from_start.depth,
+                ),
+                (
+                    from_end.layer_edges(&back),
+                    from_end.frontier.len(),
+                    from_end.depth,
+                ),
+            );
             let meets = if start_first {
-                let m = self.grow_to_meets(&mut from_start, &from_end)?;
-                start_edges = from_start
-                    .frontier
-                    .iter()
-                    .map(|&n| self.node_degree(n))
-                    .sum();
-                m
+                self.grow_to_meets(&mut from_start, &from_end)?
             } else {
-                let m = back.grow_to_meets(&mut from_end, &from_start)?;
-                end_edges = from_end.frontier.iter().map(|&n| back.node_degree(n)).sum();
-                m
+                back.grow_to_meets(&mut from_end, &from_start)?
             };
             if !meets.is_empty() {
                 return Ok(Some((from_start, from_end, meets)));

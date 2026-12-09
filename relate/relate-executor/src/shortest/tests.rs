@@ -9,7 +9,7 @@ use crate::exec::test_support::{build, Built};
 use crate::overlay::ExecGraph;
 
 use super::class_walk::ClassWalk;
-use super::layered::Dag;
+use super::layered::{CountOutcome, Dag, ShortestCount};
 use super::pair::pair;
 use super::test_support::{counting_expands, keeping, search, sorted};
 use super::{followable, path_from_trail, Search};
@@ -299,4 +299,76 @@ fn an_exhausted_end_ball_stops_the_start_ball() {
     let (end, start) = walk.radii();
     assert!(end < 10, "the end ball runs out at its component");
     assert!(start < 10, "the start ball did not outgrow it: {start}");
+}
+
+/// Lazy frontier edge sums under one `AdjReadGuards` match per-node adjacency
+/// lengths and keep asymmetric hub-vs-chain bidirectional searches expanding
+/// the cheaper side first across `pair_count`, `pair_trails`,
+/// `all_shortest_count`, and `all_shortest_trails`.
+#[test]
+fn lazy_frontier_edges_match_degrees_and_steer_asymmetric_bidir() {
+    // 0 -> 1 -> 2 -> 3 -> 4, plus 120 dead-end edges hanging off node 1 so the
+    // forward frontier at depth 1 is much heavier than the reverse frontier.
+    let mut rels = vec![(0, 1, "R"), (1, 2, "R"), (2, 3, "R"), (3, 4, "R")];
+    for leaf in 5..125 {
+        rels.push((1, leaf, "R"));
+    }
+    let Built {
+        graph: g, nodes: n, ..
+    } = build(&[&[][..]; 125], &rels);
+    let view = ExecGraph::read(&g);
+
+    for dir in [Direction::Outgoing, Direction::Incoming, Direction::Both] {
+        let s = search(&view, dir, 8);
+        let subset = [n[0], n[1], n[2], n[4]];
+        let expected: usize = subset
+            .iter()
+            .map(|&id| view.base().typed_adj_len(id, dir, &s.types))
+            .sum();
+        assert_eq!(s.frontier_edges(subset), expected);
+
+        let (from, to) = if dir == Direction::Incoming {
+            (n[4], n[0])
+        } else {
+            (n[0], n[4])
+        };
+        let (count_ans, count_work) = counting_expands(|| s.pair_count(from, to).unwrap());
+        assert!(matches!(
+            count_ans,
+            CountOutcome::Some(ShortestCount { depth: 4, count: 1 })
+        ));
+        assert!(
+            count_work < 20,
+            "pair_count expanded hub ({count_work} rels) for {dir:?}"
+        );
+
+        let (single, single_work) = counting_expands(|| s.pair_trails(from, to).unwrap());
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].len(), 4);
+        assert!(
+            single_work < 20,
+            "pair_trails expanded hub ({single_work} rels) for {dir:?}"
+        );
+
+        let mut s_all = search(&view, dir, 8);
+        s_all.all = true;
+        let (all_count, all_count_work) =
+            counting_expands(|| s_all.all_shortest_count(from, to).unwrap());
+        assert!(matches!(
+            all_count,
+            CountOutcome::Some(ShortestCount { depth: 4, count: 1 })
+        ));
+        assert!(
+            all_count_work < 20,
+            "all_shortest_count expanded hub ({all_count_work} rels) for {dir:?}"
+        );
+
+        let (all, all_work) = counting_expands(|| s_all.all_shortest_trails(from, to).unwrap());
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].len(), 4);
+        assert!(
+            all_work < 20,
+            "all_shortest_trails expanded hub ({all_work} rels) for {dir:?}"
+        );
+    }
 }
