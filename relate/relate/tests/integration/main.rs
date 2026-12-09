@@ -220,6 +220,7 @@ mod rel8_2594_trailing_call_subquery;
 mod rel8_2598_union_nothing_nullability;
 mod rel8_2624_call_yield_updating_tail;
 mod rel8_2625_insert_label_predicate;
+mod rel8_2700_relink_delete;
 mod rel8_2951_exists_unbounded_profile;
 mod rel8_3167_empty_group_by_next;
 mod return_item_column_names;
