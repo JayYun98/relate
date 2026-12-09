@@ -307,6 +307,25 @@ pub fn call_in_transactions_implicit_only() -> Error {
     ))
 }
 
+/// `CALL db.checkpoint()` anywhere but as the whole statement (ADR-0839):
+/// the rows of a larger query could not wait for the checkpoint. Authored
+/// text, a procedure-call refusal.
+pub fn checkpoint_standalone_only() -> Error {
+    Error::semantic(format!(
+        "{}: db.checkpoint can only be called as a standalone statement",
+        ErrorKind::ProcedureError.as_str()
+    ))
+}
+
+/// `CALL db.checkpoint()` inside an explicit transaction (ADR-0839): a
+/// checkpoint cannot publish an uncommitted overlay. Authored text.
+pub fn checkpoint_in_transaction() -> Error {
+    Error::semantic(format!(
+        "{}: db.checkpoint cannot run in an explicit transaction",
+        ErrorKind::ProcedureError.as_str()
+    ))
+}
+
 /// `TERMINATE TRANSACTIONS` with an id argument that names no transaction at
 /// all — the empty list, literal or parameter — instead of succeeding with
 /// zero rows (GQLSTATUS 22N06, "required input missing"). Live CE 2026.10.1
