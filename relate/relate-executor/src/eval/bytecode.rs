@@ -19,6 +19,8 @@ use relate_ir::{is_pred_op, var_prop_named, BinaryOp, Expr, UnaryOp};
 use relate_names::{NamedToken, SmallName};
 
 use crate::ctx::ExecCtx;
+use crate::eval::case_fold::{cmp_case_folded, CaseFold, CaseFoldCmpOp, FoldedSides};
+use crate::eval::function::unwrap_case_fold_expr;
 use crate::eval::ValueScope;
 use crate::eval::{binary_pure, eval, flip_cmp, left_decides};
 use crate::eval::{predicate_value_holds, unary};
@@ -42,6 +44,17 @@ enum Op {
     Binary(BinaryOp),
     /// Pop `v` and push `unary(op, v)?`.
     Unary(UnaryOp),
+    /// Validate that the top-of-stack value is `Value::String` or `Value::Null`
+    /// without modifying the stack (preserves left-to-right `toLower`/`toUpper`
+    /// type-error precedence before evaluating a right-hand `LoadConst`).
+    CheckString,
+    /// Pop `v` and push `fold.eval_value(ctx.graph, v)?`.
+    CaseFold(CaseFold),
+    /// Pop `(lhs, rhs)` and push `cmp_case_folded(ctx.graph, op, sides, lhs, rhs)?`.
+    CaseFoldCmp {
+        op: CaseFoldCmpOp,
+        sides: FoldedSides,
+    },
     /// `AND`/`OR` short-circuit: when the left operand on top of the stack
     /// decides the result (false for `AND`, true for `OR` — never null),
     /// replace it with that boolean and jump to the instruction at the
@@ -72,25 +85,42 @@ pub(crate) struct PreparedBytecode<'a> {
 }
 
 enum Operand<'e> {
-    Prop(NamedToken),
+    Prop {
+        key: NamedToken,
+        fold: Option<CaseFold>,
+    },
     Bound(&'e Expr),
 }
 
-/// One comparison operand: the node's own property, or a bound the scope
-/// admits ([`ValueScope::admits_bound`] — invariant, and not a VALUE
-/// binding of the node's own variable).
+impl Operand<'_> {
+    fn fold(&self) -> Option<CaseFold> {
+        match self {
+            Self::Prop { fold, .. } => *fold,
+            Self::Bound(_) => None,
+        }
+    }
+}
+
+/// One comparison operand: the node's own property (optionally wrapped in
+/// `toLower`/`toUpper`), or a bound the scope admits ([`ValueScope::admits_bound`]
+/// — invariant, and not a VALUE binding of the node's own variable).
 fn operand<'e>(var: &SmallName, expr: &'e Expr, scope: ValueScope<'_>) -> Option<Operand<'e>> {
     if let Some((v, key)) = var_prop_named(expr) {
-        if v == var {
-            Some(Operand::Prop(key))
-        } else {
-            None
-        }
-    } else if scope.admits_bound(expr, var) {
-        Some(Operand::Bound(expr))
-    } else {
-        None
+        return (v == var).then_some(Operand::Prop { key, fold: None });
     }
+    if let Some((fold, inner)) = unwrap_case_fold_expr(expr) {
+        if let Some((v, key)) = var_prop_named(inner) {
+            if v == var {
+                return Some(Operand::Prop {
+                    key,
+                    fold: Some(fold),
+                });
+            }
+        }
+    }
+    scope
+        .admits_bound(expr, var)
+        .then_some(Operand::Bound(expr))
 }
 
 /// The once-evaluated stage parts [`PreparedBytecode`] is assembled
@@ -293,6 +323,65 @@ impl NodeBytecode {
         self.push_op(Op::Binary(op))
     }
 
+    fn emit_raw_operand(&mut self, opd: Operand<'_>) -> Option<()> {
+        match opd {
+            Operand::Prop { key, .. } => {
+                let k = self.intern_key(key)?;
+                self.push_op(Op::LoadProp(k))
+            }
+            Operand::Bound(expr) => {
+                let c = self.push_const(expr.clone())?;
+                self.push_op(Op::LoadConst(c))
+            }
+        }
+    }
+
+    fn emit_operand(&mut self, opd: Operand<'_>) -> Option<()> {
+        let fold = opd.fold();
+        self.emit_raw_operand(opd)?;
+        if let Some(fold) = fold {
+            self.push_op(Op::CaseFold(fold))?;
+        }
+        Some(())
+    }
+
+    fn emit_folded_cmp(
+        &mut self,
+        op: CaseFoldCmpOp,
+        sides: FoldedSides,
+        lhs: Operand<'_>,
+        rhs: Operand<'_>,
+    ) -> Option<()> {
+        self.emit_raw_operand(lhs)?;
+        if sides.left.is_some() {
+            self.push_op(Op::CheckString)?;
+        }
+        self.emit_raw_operand(rhs)?;
+        self.push_op(Op::CaseFoldCmp { op, sides })
+    }
+
+    fn emit_cmp(&mut self, op: BinaryOp, lhs: Operand<'_>, rhs: Operand<'_>) -> Option<()> {
+        if matches!((&lhs, &rhs), (Operand::Bound(_), Operand::Bound(_))) {
+            return None;
+        }
+        if let Some(cmp_op) = CaseFoldCmpOp::from_binary(op) {
+            if let Some(sides) = FoldedSides::from_folds(lhs.fold(), rhs.fold()) {
+                return self.emit_folded_cmp(cmp_op, sides, lhs, rhs);
+            }
+        }
+        match (lhs, rhs) {
+            (Operand::Bound(b), Operand::Prop { key: k, fold: None }) => {
+                let oriented_op = flip_cmp(op)?;
+                self.emit_prop_cmp(k, oriented_op, b)
+            }
+            (lhs, rhs) => {
+                self.emit_operand(lhs)?;
+                self.emit_operand(rhs)?;
+                self.push_op(Op::Binary(op))
+            }
+        }
+    }
+
     fn emit_bool(
         &mut self,
         var: &SmallName,
@@ -322,31 +411,21 @@ impl NodeBytecode {
             Expr::Unary {
                 op: op @ (UnaryOp::IsNull | UnaryOp::IsNotNull),
                 expr: inner,
-            } => {
-                let (v, key) = var_prop_named(inner)?;
-                if v != var {
-                    return None;
+            } => match operand(var, inner, scope)? {
+                Operand::Prop { key, fold } => {
+                    let k = self.intern_key(key)?;
+                    self.push_op(Op::LoadProp(k))?;
+                    if fold.is_some() {
+                        self.push_op(Op::CheckString)?;
+                    }
+                    self.push_op(Op::Unary(*op))
                 }
-                let k = self.intern_key(key)?;
-                self.push_op(Op::LoadProp(k))?;
-                self.push_op(Op::Unary(*op))
-            }
+                Operand::Bound(_) => None,
+            },
             Expr::Binary { op, left, right } if is_pred_op(*op) => {
-                match (operand(var, left, scope)?, operand(var, right, scope)?) {
-                    (Operand::Prop(lk), Operand::Prop(rk)) => {
-                        let lk_idx = self.intern_key(lk)?;
-                        let rk_idx = self.intern_key(rk)?;
-                        self.push_op(Op::LoadProp(lk_idx))?;
-                        self.push_op(Op::LoadProp(rk_idx))?;
-                        self.push_op(Op::Binary(*op))
-                    }
-                    (Operand::Prop(k), Operand::Bound(b)) => self.emit_prop_cmp(k, *op, b),
-                    (Operand::Bound(b), Operand::Prop(k)) => {
-                        let oriented_op = flip_cmp(*op)?;
-                        self.emit_prop_cmp(k, oriented_op, b)
-                    }
-                    (Operand::Bound(_), Operand::Bound(_)) => None,
-                }
+                let lhs = operand(var, left, scope)?;
+                let rhs = operand(var, right, scope)?;
+                self.emit_cmp(*op, lhs, rhs)
             }
             _ => None,
         }
@@ -381,6 +460,19 @@ impl PreparedBytecode<'_> {
                 Op::Unary(un_op) => {
                     let v = stack.pop().expect("bytecode stack underflow (unary)");
                     stack.push(unary(un_op, v)?);
+                }
+                Op::CheckString => {
+                    let v = stack.last().expect("bytecode stack underflow (check)");
+                    CaseFold::admit_arg(v)?;
+                }
+                Op::CaseFold(fold) => {
+                    let v = stack.pop().expect("bytecode stack underflow (case fold)");
+                    stack.push(fold.eval_value(ctx.graph, v)?);
+                }
+                Op::CaseFoldCmp { op: bin_op, sides } => {
+                    let rhs = stack.pop().expect("bytecode stack underflow (rhs)");
+                    let lhs = stack.pop().expect("bytecode stack underflow (lhs)");
+                    stack.push(cmp_case_folded(ctx.graph, bin_op, sides, lhs, rhs)?);
                 }
                 Op::JumpIfDecided { decisive, target } => {
                     let left = stack.last_mut().expect("bytecode stack underflow (jump)");

@@ -1,7 +1,8 @@
 //! The builtin registry: the name-to-implementation table (the const rows
-//! plus the generated clock-access rows), the per-row argument contract, and
-//! the determinism classification. The parent module's `function()` is the
-//! dispatch that reads this table.
+//! plus the generated clock-access rows), the per-row argument contract,
+//! the determinism classification, and the expression-shape recognition
+//! shared by the compiler and scalar evaluator. The parent module's
+//! `function()` is the dispatch that reads this table.
 
 use relate_core::temporal::{clock_spelling_rows, BetweenUnit, ClockKind};
 use relate_core::{
@@ -14,6 +15,24 @@ use super::implementation::{Applied, Builtin, BuiltinImplementation, Form};
 use super::{
     bar, convert, entity, list, load_csv, math, property, scalar, spatial, string, temporal, vector,
 };
+use crate::eval::case_fold::CaseFold;
+
+/// Whether `name` is registered as one of the case-folding builtins
+/// (`lower`/`toLower` or `upper`/`toUpper`), looked up via [`lookup_builtin`].
+fn case_fold_for(name: &str) -> Option<CaseFold> {
+    match lookup_builtin(name)?.implementation {
+        BuiltinImplementation::Applied(Applied::CaseFold(fold)) => Some(fold),
+        _ => None,
+    }
+}
+
+/// If `expr` is a 1-arg non-distinct `toLower`/`lower`/`toUpper`/`upper`
+/// call (consulted via the one builtin registry), return `(fold, inner_arg)`.
+pub(crate) fn unwrap_case_fold_expr(expr: &Expr) -> Option<(CaseFold, &Expr)> {
+    let (name, arg) = crate::eval::unary_plain_call(expr)?;
+    let fold = name.with_str(case_fold_for)?;
+    Some((fold, arg))
+}
 
 /// Whether a builtin samples the clock or entropy on each call, so two
 /// evaluations in one statement can return different values. This is the
@@ -30,7 +49,7 @@ use super::{
 /// as "no fast path", never as an error.
 pub(crate) fn is_nondeterministic(name: &str) -> bool {
     relate_core::is_statement_volatile(name)
-        || lookup_builtin(&name.to_ascii_lowercase())
+        || lookup_builtin(name)
             .is_some_and(|row| row.nondeterministic || row.implementation.samples_clock())
 }
 
@@ -343,7 +362,7 @@ pub(super) fn arity_rejection(name: &str, requirement: &str, got: usize) -> Stri
 /// The row constructor: every registration states its argument contract
 /// (LABS-667) — no defaulting, so a builtin cannot reach the table without
 /// the arity decision being made where its implementation is registered.
-pub(super) const fn row(
+const fn row(
     name: &'static str,
     implementation: Builtin,
     nondeterministic: bool,
@@ -354,6 +373,17 @@ pub(super) const fn row(
         implementation: BuiltinImplementation::Applied(Applied::Plain(implementation)),
         nondeterministic,
         arity,
+    }
+}
+
+/// Row constructor for a `toLower`/`lower`/`toUpper`/`upper` spelling: the row
+/// carries its [`CaseFold`] direction, mirroring [`between_row`].
+const fn case_fold_row(name: &'static str, fold: CaseFold) -> BuiltinRow {
+    BuiltinRow {
+        name,
+        implementation: BuiltinImplementation::Applied(Applied::CaseFold(fold)),
+        nondeterministic: false,
+        arity: ARITY_AT_LEAST_ONE,
     }
 }
 
@@ -590,7 +620,7 @@ pub(super) const BUILTINS: &[BuiltinRow] = &[
     truncate_row("localtime.truncate", ClockKind::LocalTime),
     row("log", math::bi_ln, false, ARITY_AT_LEAST_ONE),
     row("log10", math::bi_log10, false, ARITY_AT_LEAST_ONE),
-    row("lower", string::bi_lower, false, ARITY_AT_LEAST_ONE),
+    case_fold_row("lower", CaseFold::Lower),
     row("ltrim", string::bi_ltrim, false, ARITY_AT_LEAST_ONE),
     row("nodes", entity::bi_nodes, false, ARITY_AT_LEAST_ONE),
     row("normalize", string::bi_normalize, false, ARITY_AT_LEAST_ONE),
@@ -725,7 +755,7 @@ pub(super) const BUILTINS: &[BuiltinRow] = &[
         false,
         ARITY_AT_LEAST_ONE,
     ),
-    row("tolower", string::bi_lower, false, ARITY_AT_LEAST_ONE),
+    case_fold_row("tolower", CaseFold::Lower),
     row("tostring", convert::bi_tostring, false, ARITY_EXACTLY_ONE),
     row(
         "tostringlist",
@@ -739,7 +769,7 @@ pub(super) const BUILTINS: &[BuiltinRow] = &[
         false,
         ARITY_EXACTLY_ONE,
     ),
-    row("toupper", string::bi_upper, false, ARITY_AT_LEAST_ONE),
+    case_fold_row("toupper", CaseFold::Upper),
     row("trim", string::bi_trim, false, ARITY_AT_LEAST_ONE),
     row(
         "trim_leading",
@@ -755,7 +785,7 @@ pub(super) const BUILTINS: &[BuiltinRow] = &[
         ARITY_AT_LEAST_ONE,
     ),
     row("type", entity::bi_type, false, ARITY_AT_LEAST_ONE),
-    row("upper", string::bi_upper, false, ARITY_AT_LEAST_ONE),
+    case_fold_row("upper", CaseFold::Upper),
     row("uuid", entity::bi_uuid, false, ARITY_AT_MOST_TWO),
     row(
         "uuid.leastsignificantbits",
@@ -831,14 +861,28 @@ pub(super) fn builtins() -> &'static [BuiltinRow] {
             nondeterministic: false,
             arity: ARITY_AT_MOST_ONE,
         }));
-        rows.sort_by_key(|row| row.name);
+        rows.sort_by(|a, b| {
+            relate_names::FunctionName::folded_bytes(a.name)
+                .cmp(relate_names::FunctionName::folded_bytes(b.name))
+        });
+        debug_assert!(
+            rows.iter()
+                .all(|row| row.name.bytes().all(|b| !b.is_ascii_uppercase())),
+            "every builtin registry row name must be lowercase"
+        );
         rows
     })
 }
 
+/// Case-insensitive lookup over the sorted [`builtins`] table without
+/// allocating a lowercased `String`.
 pub(super) fn lookup_builtin(name: &str) -> Option<&'static BuiltinRow> {
-    builtins()
-        .binary_search_by_key(&name, |row| row.name)
+    let table = builtins();
+    table
+        .binary_search_by(|row| {
+            relate_names::FunctionName::folded_bytes(row.name)
+                .cmp(relate_names::FunctionName::folded_bytes(name))
+        })
         .ok()
-        .map(|i| &builtins()[i])
+        .map(|i| &table[i])
 }

@@ -35,45 +35,6 @@ pub(crate) fn char_range(s: &str, r: Range<usize>) -> &str {
     &rest[..byte(rest, r.end.saturating_sub(r.start))]
 }
 
-/// The conservative byte-expansion factor for Unicode normalization
-/// (`NFC`/`NFD`/`NFKC`/`NFKD`) and case mapping (`toLower`/`toUpper`):
-/// compatibility decomposition and SpecialCasing can expand each input byte
-/// into several output bytes (combining marks, ligature and case expansions),
-/// and Unicode's data puts the worst observed expansion at about 12 output
-/// bytes per input byte. Charging `len × 12` before the allocation is the
-/// sound upper bound the ADR-0463 seam needs; the actual allocation is then
-/// checked against the cap rather than the allocator.
-pub(crate) const UNICODE_EXPANSION_BYTES_PER_INPUT_BYTE: u64 = 12;
-
-/// Charge the conservative upper bound of a Unicode normalize/case-map
-/// allocation before it is built.
-pub(crate) fn charge_unicode_expansion(
-    graph: &crate::overlay::ExecGraph<'_>,
-    input: &str,
-) -> Result<()> {
-    graph.charge_expression(
-        (input.len() as u64).saturating_mul(UNICODE_EXPANSION_BYTES_PER_INPUT_BYTE),
-    )
-}
-
-/// [`str_unary`] for the Unicode-expanding transforms: charge the
-/// conservative expansion bound from the arm that extracts the string, then
-/// build once — no second probe of `vals.first()`.
-pub(crate) fn str_unary_charged(
-    graph: &crate::overlay::ExecGraph<'_>,
-    vals: &[Value],
-    f: impl Fn(&str) -> String,
-) -> Result<Value> {
-    Ok(match vals.first() {
-        Some(Value::String(s)) => {
-            charge_unicode_expansion(graph, s)?;
-            Value::String(f(s).into())
-        }
-        Some(Value::Null) | None => Value::Null,
-        _ => return Err(Error::ty("expected string")),
-    })
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum TrimMode {
     Both,

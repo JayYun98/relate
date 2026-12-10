@@ -9,6 +9,7 @@ use relate_core::temporal::{BetweenUnit, ClockKind, ClockMode};
 use relate_core::{Result, Value};
 use relate_ir::Expr;
 
+use crate::eval::case_fold::CaseFold;
 use crate::overlay::ExecGraph;
 use crate::row::Row;
 
@@ -47,8 +48,9 @@ pub(super) enum BuiltinImplementation {
 /// registration: the plain form for every name, and the row shapes that
 /// carry their own data — the clock-access spelling names its kind and
 /// mode, the truncate spelling its kind, the `duration.between`/
-/// `duration.in*` family its [`BetweenUnit`] — so no implementation
-/// re-derives it from the call name.
+/// `duration.in*` family its [`BetweenUnit`], and the case-fold family
+/// (`toLower`/`lower`/`toUpper`/`upper`) its [`CaseFold`] direction — so no
+/// implementation re-derives it from the call name.
 #[derive(Clone, Copy)]
 pub(super) enum Applied {
     Plain(Builtin),
@@ -58,6 +60,10 @@ pub(super) enum Applied {
     /// registration, so the implementation never re-derives it from the
     /// call name.
     Between(BetweenUnit),
+    /// A `toLower`/`lower`/`toUpper`/`upper` row: the [`CaseFold`] direction
+    /// is part of the registration so both dispatch and expression recognizers
+    /// consult one table.
+    CaseFold(CaseFold),
 }
 
 impl Applied {
@@ -66,6 +72,13 @@ impl Applied {
     pub(super) fn call(self, graph: &ExecGraph<'_>, name: &str, vals: Vec<Value>) -> Result<Value> {
         match self {
             Applied::Plain(implementation) => implementation(graph, name, vals),
+            Applied::CaseFold(fold) => {
+                let arg = vals
+                    .into_iter()
+                    .next()
+                    .expect("case-fold arity is enforced by resolve_call");
+                fold.eval_value(graph, arg)
+            }
             // The clock-access spelling's kind and mode come from the row,
             // so the implementation never re-parses the call name; its
             // argument is a timezone (never a value), and the row's

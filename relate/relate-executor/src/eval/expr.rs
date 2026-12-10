@@ -16,7 +16,9 @@ use crate::overlay::ExecGraph;
 use crate::row::Row;
 
 use super::arithmetic::{add, concat, div, mod_op, mul, pow, sub};
+use super::case_fold::{cmp_case_folded, CaseFold, CaseFoldCmpOp, FoldedSides};
 use super::entity_access::reject_deleted_access;
+use super::function::unwrap_case_fold_expr;
 use super::map_source::virtual_own_prop;
 use super::regex_cache::regex_is_match;
 use super::string::char_range;
@@ -62,9 +64,10 @@ pub(crate) fn prop(graph: &ExecGraph<'_>, v: &Value, key: &NamedToken) -> Result
     })
 }
 
-/// Evaluate a binary operator over its operand expressions: the
-/// absorbing-constant fold, then the left operand, the `AND`/`OR`
-/// short-circuit, and only then the right operand.
+/// Evaluate a binary operator over its operand expressions: zero-allocation
+/// ASCII case-fold comparison pre-emption (preserving left-to-right type-error
+/// precedence), then the absorbing-constant fold, the left operand, the
+/// `AND`/`OR` short-circuit, and finally the right operand.
 pub(crate) fn eval_binary(
     graph: &ExecGraph<'_>,
     row: &Row,
@@ -73,6 +76,20 @@ pub(crate) fn eval_binary(
     left: &Expr,
     right: &Expr,
 ) -> Result<Value> {
+    if let Some(cmp_op) = CaseFoldCmpOp::from_binary(op) {
+        let (l_fold, l_expr) =
+            unwrap_case_fold_expr(left).map_or((None, left), |(f, inner)| (Some(f), inner));
+        let (r_fold, r_expr) =
+            unwrap_case_fold_expr(right).map_or((None, right), |(f, inner)| (Some(f), inner));
+        if let Some(sides) = FoldedSides::from_folds(l_fold, r_fold) {
+            let l = eval(graph, row, l_expr, params)?;
+            if sides.left.is_some() {
+                CaseFold::admit_arg(&l)?;
+            }
+            let r = eval(graph, row, r_expr, params)?;
+            return cmp_case_folded(graph, cmp_op, sides, l, r);
+        }
+    }
     with_absorbing_fold(
         op,
         left,
