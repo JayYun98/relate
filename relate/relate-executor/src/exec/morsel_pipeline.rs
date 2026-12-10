@@ -180,7 +180,12 @@ pub(crate) enum Binding {
     Node(usize),
 }
 
-fn binding_value(ctx: ExecCtx<'_>, chunk: &MorselChunk, r: usize, binding: Binding) -> Value {
+pub(crate) fn binding_value(
+    ctx: ExecCtx<'_>,
+    chunk: &MorselChunk,
+    r: usize,
+    binding: Binding,
+) -> Value {
     let graph = ctx.graph;
     match binding {
         Binding::Start => bind_node_stub(graph, chunk.nodes[0][r]),
@@ -190,7 +195,7 @@ fn binding_value(ctx: ExecCtx<'_>, chunk: &MorselChunk, r: usize, binding: Bindi
 }
 
 /// Extract unique named variable bindings in pattern order.
-fn named_bindings(chain: &Chain<'_>) -> Vec<(String, Binding)> {
+pub(crate) fn named_bindings(chain: &Chain<'_>) -> Vec<(String, Binding)> {
     let mut named = Vec::new();
     let mut seen = HashSet::new();
     if let Some(var) = chain.start.pattern.variable.as_ref() {
@@ -847,6 +852,31 @@ impl<'a> PipelineRunner<'a> {
     }
 }
 
+/// When `proj` is an unordered pass-through of variables bound directly in
+/// `chain` (e.g. `WITH p, i` or `WITH p, s`), return `(output_name, Binding)`
+/// pairs so `SinkMode::Rows` materializes only the projected columns without
+/// intermediate row construction or expression evaluation.
+pub(crate) fn direct_projection_bindings(
+    chain: &Chain<'_>,
+    proj: &crate::exec::sink::SinkProjection<'_>,
+) -> Option<Vec<(String, Binding)>> {
+    let fields = proj.fields();
+    if !fields.order.is_empty() {
+        return None;
+    }
+    let chain_bindings = named_bindings(chain);
+    let mut columns = Vec::with_capacity(fields.items.len());
+    for (item, out_name) in proj.item_pairs() {
+        let relate_ir::Expr::Variable(var) = &item.expr else {
+            return None;
+        };
+        let binding =
+            var.with_str(|s| chain_bindings.iter().find(|(n, _)| n == s).map(|(_, b)| *b))?;
+        columns.push((out_name.to_string(), binding));
+    }
+    Some(columns)
+}
+
 /// Execute a chain contract via the morsel pipeline in rows or exists mode (subsuming `chain.rs`).
 pub(crate) fn try_morsel_match(
     ctx: ExecCtx<'_>,
@@ -857,8 +887,8 @@ pub(crate) fn try_morsel_match(
     let mut runner = PipelineRunner::new(ctx, chain)?;
 
     match mode {
-        KernelMode::Rows { want } => {
-            let (names, bindings) = named_bindings(chain).into_iter().unzip();
+        KernelMode::Rows { want, columns } => {
+            let (names, bindings) = columns.into_iter().unzip();
             let mut sink = SinkMode::Rows {
                 halt: want,
                 names,

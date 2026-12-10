@@ -24,6 +24,10 @@ use crate::row::Row;
 use crate::exec::expand::{match_node, PathMatch};
 use crate::exec::far_probe::FarProbe;
 use crate::exec::graph_stats::GraphStats;
+use crate::exec::kernels::matcher;
+use crate::exec::morsel_pipeline::{
+    binding_value, named_bindings, Binding, MorselChunk, MorselSink, PipelineRunner,
+};
 use crate::exec::one_path::PathFilters;
 use crate::exec::pattern_policies::{MatchReduce, MatchTail};
 use crate::exec::predicate_spec;
@@ -32,6 +36,8 @@ use crate::exec::pushdown::{flatten_and_owned, residual_ok, MatchCap, Residual};
 use crate::exec::rel_seek::{first_rel_seek, RelSeek};
 use crate::exec::rider::BindingSink;
 use crate::exec::WalkTallies;
+use crate::pattern_walk::CandidateStream;
+use crate::row::RowNames;
 
 use super::index::JoinKey;
 use super::semi_mask::SemiMask;
@@ -183,34 +189,174 @@ struct CrossBuildSink<'a> {
     charge: crate::overlay::RetainedTotal,
 }
 
+impl CrossBuildSink<'_> {
+    fn land_multiplicity(&mut self, key: JoinKey) -> Result<()> {
+        self.build_rows += 1;
+        let existed = self.counts.contains_key(&key);
+        *self.counts.entry(key).or_default() += 1;
+        if !existed {
+            self.charge
+                .add_bytes(self.graph, crate::workspace::map_entries_bytes(1))?;
+        }
+        Ok(())
+    }
+
+    fn land_row(&mut self, key: JoinKey, row: Row) -> Result<()> {
+        self.build_rows += 1;
+        self.charge.add_row(self.graph, row.values())?;
+        let existed = self.rows.contains_key(&key);
+        self.rows.entry(key).or_default().push(row);
+        if !existed {
+            self.charge
+                .add_bytes(self.graph, crate::workspace::map_entries_bytes(1))?;
+        }
+        Ok(())
+    }
+}
+
 impl BindingSink for CrossBuildSink<'_> {
     fn offer(&mut self, _graph: &ExecGraph<'_>, row: Row, _used: &UsedRels) -> Result<()> {
         let Some(key) = try_row_join_key(&row, self.shared_vars) else {
             return Ok(());
         };
-        self.build_rows += 1;
         if self.multiplicity_only {
-            let existed = self.counts.contains_key(&key);
-            *self.counts.entry(key).or_default() += 1;
-            if !existed {
-                self.charge
-                    .add_bytes(self.graph, crate::workspace::map_entries_bytes(1))?;
-            }
+            self.land_multiplicity(key)
         } else {
-            self.charge.add_row(self.graph, row.values())?;
-            let existed = self.rows.contains_key(&key);
-            self.rows.entry(key).or_default().push(row);
-            if !existed {
-                self.charge
-                    .add_bytes(self.graph, crate::workspace::map_entries_bytes(1))?;
-            }
+            self.land_row(key, row)
         }
-        Ok(())
     }
 
     fn halted(&self) -> bool {
         false
     }
+}
+
+enum MorselBuildMode {
+    Multiplicity,
+    Rows {
+        row_names: RowNames,
+        bindings: Vec<Binding>,
+    },
+}
+
+struct CrossMorselBuildSink<'a, 'b> {
+    build: &'b mut CrossBuildSink<'a>,
+    shared_slots: Vec<usize>,
+    semi_mask: Option<&'b SemiMask>,
+    primary_slot: usize,
+    mode: MorselBuildMode,
+}
+
+impl MorselSink for CrossMorselBuildSink<'_, '_> {
+    fn consume(&mut self, ctx: ExecCtx<'_>, chunk: &MorselChunk) -> Result<()> {
+        let len = chunk.len();
+        for r in 0..len {
+            ctx.graph.cancel_tick()?;
+            if let Some(mask) = self.semi_mask {
+                if !mask.contains(chunk.nodes[self.primary_slot][r]) {
+                    continue;
+                }
+            }
+            let key = if self.shared_slots.len() == 1 {
+                JoinKey::Single(chunk.nodes[self.shared_slots[0]][r])
+            } else {
+                JoinKey::Multi(
+                    self.shared_slots
+                        .iter()
+                        .map(|&s| chunk.nodes[s][r])
+                        .collect(),
+                )
+            };
+            match &self.mode {
+                MorselBuildMode::Multiplicity => self.build.land_multiplicity(key)?,
+                MorselBuildMode::Rows {
+                    row_names,
+                    bindings,
+                } => {
+                    let mut vals = Vec::with_capacity(bindings.len());
+                    for &b in bindings {
+                        vals.push(binding_value(ctx, chunk, r, b));
+                    }
+                    self.build.land_row(key, Row::from_names(row_names, vals))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn build_cross_table<'a>(
+    ctx: ExecCtx<'a>,
+    pm: &PathMatch<'_, '_>,
+    candidates: Vec<relate_core::NodeId>,
+    empty_row: &Row,
+    shared_vars: &'a [&'a SmallName],
+    semi_mask: Option<&SemiMask>,
+    multiplicity_only: bool,
+) -> Result<CrossBuildSink<'a>> {
+    let mut build_sink = CrossBuildSink {
+        graph: ctx.graph,
+        shared_vars,
+        multiplicity_only,
+        counts: IdMap::default(),
+        rows: IdMap::default(),
+        build_rows: 0,
+        charge: ctx.graph.retain_bytes(0)?,
+    };
+
+    let morsel_chain = if pm.rel_seek.is_none() {
+        matcher::compile_chain_in_scope(pm.path, pm.residual.conjuncts, ctx.value_scope())
+    } else {
+        None
+    };
+
+    if let Some(chain) = morsel_chain {
+        let shared_slots: Vec<usize> = shared_vars
+            .iter()
+            .map(|&v| {
+                pm.path
+                    .nodes
+                    .iter()
+                    .position(|n| n.variable.as_ref() == Some(v))
+                    .expect("shared_vars are derived from pat.nodes")
+            })
+            .collect();
+        let primary_slot = shared_slots[0];
+        let mode = if multiplicity_only {
+            MorselBuildMode::Multiplicity
+        } else {
+            let (names, bindings): (Vec<_>, Vec<_>) = named_bindings(&chain).into_iter().unzip();
+            MorselBuildMode::Rows {
+                row_names: RowNames::new(&names),
+                bindings,
+            }
+        };
+        let starts = CandidateStream::Ids(candidates);
+        let mut runner = PipelineRunner::new(ctx, &chain)?;
+        let mut morsel_sink = CrossMorselBuildSink {
+            build: &mut build_sink,
+            shared_slots,
+            semi_mask,
+            primary_slot,
+            mode,
+        };
+        runner.execute_stream(&starts, &chain.start, None, &mut morsel_sink)?;
+    } else {
+        for cand in candidates {
+            ctx.graph.cancel_tick()?;
+            match_node(
+                pm,
+                0,
+                empty_row.clone(),
+                UsedRels::default(),
+                Some(cand),
+                0,
+                &mut build_sink,
+            )?;
+        }
+    }
+
+    Ok(build_sink)
 }
 
 /// Attempt to engage cross-clause HashJoin across `MATCH ... WITH ... MATCH`.
@@ -350,7 +496,8 @@ pub(crate) fn try_cross_clause_hash_join(
         )?,
     };
 
-    if pat.nodes[0].variable.as_ref() == Some(primary_var) {
+    let primary_at_start = pat.nodes[0].variable.as_ref() == Some(primary_var);
+    if primary_at_start {
         candidates.retain(|&id| semi_mask.contains(id));
     }
 
@@ -359,16 +506,6 @@ pub(crate) fn try_cross_clause_hash_join(
 
     let multiplicity_only =
         is_multiplicity_downstream(patterns, &shared_vars, &conjuncts, projection, reduce);
-
-    let mut build_sink = CrossBuildSink {
-        graph: ctx.graph,
-        shared_vars: &shared_vars,
-        multiplicity_only,
-        counts: IdMap::default(),
-        rows: IdMap::default(),
-        build_rows: 0,
-        charge: ctx.graph.retain_bytes(0)?,
-    };
 
     let tallies = WalkTallies::default();
     let pm = PathMatch {
@@ -384,18 +521,15 @@ pub(crate) fn try_cross_clause_hash_join(
         rel_filters: &rel_filters,
     };
 
-    for cand in candidates {
-        ctx.graph.cancel_tick()?;
-        match_node(
-            &pm,
-            0,
-            empty_row.clone(),
-            UsedRels::default(),
-            Some(cand),
-            0,
-            &mut build_sink,
-        )?;
-    }
+    let build_sink = build_cross_table(
+        ctx,
+        &pm,
+        candidates,
+        &empty_row,
+        &shared_vars,
+        (!primary_at_start).then_some(semi_mask.as_ref()),
+        multiplicity_only,
+    )?;
 
     count_hash_join(crate::metrics::HashJoinCounters {
         build_rows: build_sink.build_rows,
