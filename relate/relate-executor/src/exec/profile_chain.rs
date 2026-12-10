@@ -21,6 +21,15 @@ use super::match_clause::{LadderFacts, MatchOperator};
 use super::pattern_policies::RowFold;
 use super::{DeltaSnapshot, StageDelta};
 
+/// Per-site output facts bundled for [`clause_record`]: rows emitted
+/// (`None` when uncounted, ADR-0866), materialized output bytes, and
+/// peak working-set delta (`0` when no working-set charge was retained).
+pub(crate) struct ClauseOutputFacts {
+    pub(crate) rows: Option<u64>,
+    pub(crate) memory_bytes: u64,
+    pub(crate) peak_working_set_bytes: u64,
+}
+
 /// One clause's record — the one spelling every record site shares
 /// (`ProfileTick::record` for a clause arm, `StageStats::report` for a
 /// consumed stage, the parked generator's record in `profile_tick.rs`):
@@ -31,8 +40,7 @@ pub(crate) fn clause_record(
     site: &PlanMetricsSite<'_>,
     clause: usize,
     own: StageDelta,
-    rows: Option<u64>,
-    memory_bytes: u64,
+    output: ClauseOutputFacts,
     start: Option<WalkStart>,
     ladder: Option<LadderFacts>,
 ) -> ClauseMetricsRecord {
@@ -53,12 +61,13 @@ pub(crate) fn clause_record(
         stage: site.stage,
         part: site.part,
         clause,
-        rows,
-        memory_bytes,
+        rows: output.rows,
+        memory_bytes: output.memory_bytes,
         // `own.time_ns` is the record's time: the per-site adjustments
         // (the tick's excluded producer time) applied before it arrives.
         time_ns: own.time_ns,
         expression_built_bytes: own.expression_built.get(),
+        peak_working_set_bytes: output.peak_working_set_bytes,
         reads: own.reads,
         phases: own.phases,
         start,
@@ -98,6 +107,8 @@ pub(crate) struct StageStats {
     /// The stage's first walk start (LABS-369), captured through the
     /// walk-start swap while the stage's own ladder runs.
     start: OnceCell<WalkStart>,
+    /// High-water working-set delta across this stage's windows (ADR-0871).
+    peak_working_set_bytes: Cell<u64>,
 }
 
 impl StageStats {
@@ -107,6 +118,7 @@ impl StageStats {
             totals: Cell::new(StageDelta::default()),
             facts: OnceCell::new(),
             start: OnceCell::new(),
+            peak_working_set_bytes: Cell::new(0),
         }
     }
 
@@ -142,7 +154,12 @@ impl StageStats {
     ) -> Result<T> {
         let _swap = super::WalkStartSwap::take();
         let start = DeltaSnapshot::now(graph);
+        let ws = relate_core::tokens::enter_working_set_scope();
         let out = work();
+        let delta = ws.finish();
+        if delta > self.peak_working_set_bytes.get() {
+            self.peak_working_set_bytes.set(delta);
+        }
         let mut totals = self.totals.get();
         totals.accumulate(DeltaSnapshot::now(graph).since(start));
         self.totals.set(totals);
@@ -169,8 +186,11 @@ impl StageStats {
             site,
             clause,
             own,
-            Some(self.rows_out.get()),
-            memory_bytes,
+            ClauseOutputFacts {
+                rows: Some(self.rows_out.get()),
+                memory_bytes,
+                peak_working_set_bytes: self.peak_working_set_bytes.get(),
+            },
             self.start.get().copied(),
             self.facts.get().copied(),
         ));

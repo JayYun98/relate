@@ -355,7 +355,7 @@ impl Connection {
         if let Err(error) = self.write_batch_policy(logical) {
             return QueryOutcome::not_admitted(Err(error));
         }
-        let mut reservation = match self.reserve_statement(cypher, budget_params) {
+        let reservation = match self.reserve_statement(cypher, budget_params) {
             Ok(reservation) => reservation,
             Err(error) => return QueryOutcome::not_admitted(Err(error)),
         };
@@ -365,13 +365,16 @@ impl Connection {
             Ok(hold) => hold,
             Err(error) => return QueryOutcome::not_admitted(Err(error)),
         };
-        // The admission guard: installs the reserved ledger on this thread
-        // for the statement's execution — a local (and the engaged check
-        // below) because its exclusive-borrow lifetime cannot be co-owned
-        // with the ledger it guards.
-        let guard = reservation
-            .as_mut()
-            .map(|reservation| relate_core::tokens::LedgerGuard::install(&mut reservation.ledger));
+        // Install the statement's workspace ledger: admission-capped when
+        // reserved, tracking-only unbounded for PROFILE without a pool
+        // (ADR-0871), or none.
+        let mut statement_ledger = super::reservation::StatementLedger::open(
+            reservation,
+            preamble == PreambleMode::Profile,
+        );
+        let admitted = statement_ledger.is_admitted();
+        let accounting_active = statement_ledger.is_installed();
+        let guard = statement_ledger.install();
         super::admit_hold();
         let parse_plan_ns = crate::commit_timing::elapsed_nanos(timing_on.then_some(started));
         // PROFILE runs the statement through the normal dispatch, then
@@ -417,7 +420,7 @@ impl Connection {
         // Read and explicit-transaction results are charged here; an
         // auto-commit write charged its result before the WAL boundary in
         // `commit_write` (`retain_result_rows` owns that exemption).
-        if guard.is_some() && !auto_commit_write {
+        if accounting_active && !auto_commit_write {
             if let Err(error) = retain_result_rows(&outcome) {
                 outcome.result = Err(error);
             }
@@ -434,13 +437,11 @@ impl Connection {
         } else {
             outcome
         };
-        if guard.is_some() {
+        if admitted {
             attach_receipt(&mut outcome);
         }
         drop(guard);
-        if let Some(reservation) = reservation {
-            reservation.settle(&self.inner.resolved.budget, &mut outcome);
-        }
+        statement_ledger.settle(&self.inner.resolved.budget, &mut outcome);
         drop(plan_hold);
         if let Ok(executed) = outcome.result.as_mut() {
             // The header both `Executed` variants carry (`Failed`

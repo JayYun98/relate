@@ -138,6 +138,9 @@ pub struct PlanMetricsWire {
     /// Expression allocation bytes charged by the operator's clause
     /// (ADR-0463), beside the row-materialization `memory_bytes`.
     pub expression_built_bytes: i64,
+    /// Peak working-set logical bytes charged above clause entry baseline
+    /// while this operator executed (ADR-0871). `0` on the wire means absent.
+    pub peak_working_set_bytes: i64,
     /// The store-read mix behind `db_hits` (LABS-369).
     pub reads: PlanReadsWire,
     /// The phase times behind the read kinds (LABS-448): the seek's and
@@ -190,6 +193,15 @@ pub struct PlanMetricsWire {
     /// Vector scans by serving path (ADR-0705), `Default` = no vector scan
     /// ran on this operator.
     pub vector_scan: PlanVectorScanWire,
+}
+
+impl PlanMetricsWire {
+    /// Per-operator peak working-set bytes when nonzero (ADR-0871): the one
+    /// presence rule shared by the `relate.plan/v1` document and the CLI plan
+    /// table so neither re-derives `> 0`.
+    pub fn nonzero_peak_working_set_bytes(&self) -> Option<i64> {
+        (self.peak_working_set_bytes > 0).then_some(self.peak_working_set_bytes)
+    }
 }
 
 /// The composable HashJoin and SemiMasker SIP counters a PROFILE node reports:

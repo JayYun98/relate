@@ -143,7 +143,8 @@ pub(crate) fn profile_result(
     // removal), their information strictly exceeded by the tree.
     let tree = plan_node::profiled_tree(plan, Some(&metrics.collected()), stats)
         .with_statement_echo(statement_echo)
-        .with_statement_memos(metrics.statement_memos());
+        .with_statement_memos(metrics.statement_memos())
+        .with_statement_peak(relate_core::tokens::current_statement_peak_working_set_bytes());
     // ADR-0363: the list derives from the same profiled tree, so the
     // PROFILE-only `EstimationMiss` (stamped beside the metrics) rides it;
     // the caller settled the statement-scoped half from the same plan.

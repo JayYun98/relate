@@ -92,6 +92,29 @@ enum ReaccountFailure {
     CapacityExceeded,
 }
 
+/// Zero-overhead unbounded pool used by [`TokenLedger::unbounded`] when
+/// `PROFILE` tracks working-set peaks without an admission limit (ADR-0871).
+struct UnboundedPool;
+
+impl PeakPool for UnboundedPool {
+    fn try_grow(&self, _extra: u64) -> bool {
+        true
+    }
+
+    fn release(&self, _amount: u64) {}
+}
+
+/// One active clause's working-set peak frame (ADR-0871): tracks the high-water
+/// mark of `current_bytes` above `entry_bytes` while the clause executes, so an
+/// upstream breaker's live output is not attributed to a downstream streamed
+/// operator. Keyed by monotonic `id` so scoped parallel workers sharing one
+/// ledger can never close another thread's frame.
+struct ClausePeakScope {
+    id: u64,
+    entry_bytes: u64,
+    peak_delta: u64,
+}
+
 /// Mutable accounting state guarded by [`TokenLedger::state`] so scoped
 /// parallel workers can share the coordinator's ledger safely.
 struct LedgerState {
@@ -109,6 +132,10 @@ struct LedgerState {
     /// The processing-memory calibration hook pauses at most once per
     /// statement. It is inert unless RELATE_PEAK_HOLD_MS is set.
     peak_hold_done: bool,
+    /// Monotonic id allocator for [`ClausePeakScope`] frames.
+    next_scope_id: u64,
+    /// Active profiled-clause scopes (empty when PROFILE is off).
+    clause_scopes: Vec<ClausePeakScope>,
 }
 
 /// Installed on the query worker for one admitted statement.
@@ -150,8 +177,22 @@ impl TokenLedger {
                 held: reserved,
                 sticky: None,
                 peak_hold_done: false,
+                next_scope_id: 0,
+                clause_scopes: Vec::new(),
             }),
         }
+    }
+
+    /// Tracking-only unbounded ledger installed for `PROFILE` statements when
+    /// no admission pool is active (ADR-0871). Never refuses growth.
+    pub fn unbounded() -> Self {
+        Self::new(u64::MAX, 0, Arc::new(UnboundedPool))
+    }
+
+    /// Exact unrounded high-water mark of `current_bytes` across the statement
+    /// (ADR-0871).
+    fn peak_working_set_bytes(&self) -> u64 {
+        self.lock_state().peak_bytes
     }
 
     fn lock_state(&self) -> MutexGuard<'_, LedgerState> {
@@ -269,6 +310,12 @@ impl TokenLedger {
         state.peak_bytes = peak;
         state.peak_reserved = state.peak_reserved.max(peak_reserved);
         state.held = needed;
+        for scope in &mut state.clause_scopes {
+            let delta = current.saturating_sub(scope.entry_bytes);
+            if delta > scope.peak_delta {
+                scope.peak_delta = delta;
+            }
+        }
         Ok(())
     }
 
@@ -428,6 +475,93 @@ fn reaccount(from: u64, to: u64) -> Result<()> {
 /// a reservation it will not keep.
 pub fn workspace_accounting() -> bool {
     ACTIVE.with(|slot| !slot.get().is_null())
+}
+
+/// Whether the active ledger enforces a finite workspace capacity cap (an
+/// admission-capped ledger, not PROFILE's tracking-only unbounded ledger).
+pub fn workspace_budget_enforced() -> bool {
+    with_ledger(|ledger| ledger.capacity < u64::MAX).unwrap_or(false)
+}
+
+/// Owning handle for one clause-scoped working-set peak window on the active
+/// ledger (ADR-0871). Thread-affine (`!Send`, `!Sync`): must be closed on the
+/// thread whose active ledger opened it. Call [`Self::finish`] to close the
+/// window and read its high-water mark above entry baseline in logical bytes;
+/// dropping without calling `finish` (for example on error or unwind) closes
+/// the window cleanly. No-op when no ledger is installed.
+#[must_use = "hold the handle or call finish; dropping it discards the window's peak"]
+pub struct WorkingSetScope {
+    id: Option<u64>,
+    _thread_affine: std::marker::PhantomData<*const ()>,
+}
+
+impl WorkingSetScope {
+    /// Close `id` on the active ledger. Returns `None` when no ledger is
+    /// installed, `Some(Some(delta))` when the frame was found and popped, and
+    /// `Some(None)` when a ledger is installed but the frame is missing.
+    fn close_id(id: u64) -> Option<Option<u64>> {
+        with_ledger(|ledger| {
+            let mut state = ledger.lock_state();
+            state
+                .clause_scopes
+                .iter()
+                .rposition(|s| s.id == id)
+                .map(|idx| state.clause_scopes.remove(idx).peak_delta)
+        })
+    }
+
+    /// Close this window and return its peak working-set delta above entry
+    /// baseline in logical bytes.
+    pub fn finish(mut self) -> u64 {
+        let Some(id) = self.id.take() else {
+            return 0;
+        };
+        match Self::close_id(id) {
+            None => 0,
+            Some(Some(delta)) => delta,
+            Some(None) => panic!("unbalanced WorkingSetScope::finish for id {id}"),
+        }
+    }
+}
+
+impl Drop for WorkingSetScope {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            let closed = Self::close_id(id);
+            debug_assert!(
+                closed != Some(None) || std::thread::panicking(),
+                "unbalanced WorkingSetScope drop for id {id}"
+            );
+        }
+    }
+}
+
+/// Begin a clause-scoped working-set peak window on the active ledger
+/// (ADR-0871). Returns an owning [`WorkingSetScope`] handle; no-op when no
+/// ledger is installed.
+pub fn enter_working_set_scope() -> WorkingSetScope {
+    let id = with_ledger(|ledger| {
+        let mut state = ledger.lock_state();
+        state.next_scope_id = state.next_scope_id.wrapping_add(1);
+        let id = state.next_scope_id;
+        let entry_bytes = state.current_bytes;
+        state.clause_scopes.push(ClausePeakScope {
+            id,
+            entry_bytes,
+            peak_delta: 0,
+        });
+        id
+    });
+    WorkingSetScope {
+        id,
+        _thread_affine: std::marker::PhantomData,
+    }
+}
+
+/// Read the active ledger's exact unrounded statement-wide peak working-set
+/// bytes (ADR-0871). Returns `0` when no ledger is installed.
+pub fn current_statement_peak_working_set_bytes() -> u64 {
+    with_ledger(TokenLedger::peak_working_set_bytes).unwrap_or(0)
 }
 
 /// Reservation for one owned workspace structure. Drop releases it.
