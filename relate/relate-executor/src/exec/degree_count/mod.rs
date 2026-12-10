@@ -4,11 +4,13 @@
 //! Invoked directly inside `morsel_agg`, `morsel_pipeline`, and
 //! `kernels/chain_tally` — no separate top-level executor rung.
 
+mod head_hop;
 #[cfg(test)]
 mod label_or_tests;
 mod star;
 #[cfg(test)]
 mod star_tests;
+pub(super) use head_hop::{BothEndDegreePlan, HeadHopDegreePlan};
 pub(crate) use star::try_fold_star_degree_count;
 
 use relate_core::{Error, NodeId, Result};
@@ -494,59 +496,6 @@ impl TerminalHopCount {
     #[inline]
     pub(crate) fn is_still_valid(&self, graph: &ExecGraph<'_>) -> bool {
         self.proven.is_still_valid(graph)
-    }
-}
-
-/// Both-end degree-count plan for `k >= 3` chains: folds `hops[0]` into an
-/// `O(1)` per-node head weight on slot 1 and `hops[k - 1]` into an `O(1)`
-/// [`TerminalHopCount`] on slot `k - 1`, traversing only the `k - 2` middle
-/// hops in `MorselPipeline`.
-pub(crate) struct BothEndDegreePlan {
-    pub(crate) head: ProvenHop,
-    pub(crate) terminal: TerminalHopCount,
-}
-
-impl BothEndDegreePlan {
-    /// Prove that both `hops[0]` and `hops[k - 1]` can be folded into `O(1)`
-    /// degrees while `hops[1..(k - 1)]` run in `MorselPipeline`.
-    pub(crate) fn prove(ctx: ExecCtx<'_>, chain: &Chain<'_>) -> Option<Self> {
-        let k = chain.hops.len();
-        if k < 3 {
-            return None;
-        }
-        if chain.hops[0].expand_into.is_some()
-            || chain.hops[1..].iter().any(|h| h.expand_into == Some(0))
-            || chain.cross_filters.iter().any(|f| f.slots().contains(&0))
-        {
-            return None;
-        }
-        let terminal = TerminalHopCount::prove(ctx, chain)?;
-        let head = ProvenHop::prove(
-            ctx,
-            chain.hops[0].rel,
-            chain.hops[0].traverse.flip(),
-            &chain.start,
-        )?;
-        if head.write_epoch != terminal.write_epoch() {
-            return None;
-        }
-        // Hop 0's relationship types must be completely disjoint from all
-        // remaining hops so no head-hop edge can collide under
-        // `DifferentRelationships`.
-        for hop in &chain.hops[1..] {
-            let other = ctx.graph.rel_types_of(hop.rel);
-            let ids = other.ids()?;
-            if ids.into_iter().any(|id| head.type_ids.contains(&id)) {
-                return None;
-            }
-        }
-        Some(Self { head, terminal })
-    }
-
-    #[inline]
-    pub(crate) fn is_still_valid(&self, graph: &ExecGraph<'_>) -> bool {
-        debug_assert_eq!(self.head.write_epoch, self.terminal.write_epoch());
-        self.terminal.is_still_valid(graph)
     }
 }
 

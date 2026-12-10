@@ -11,7 +11,7 @@ use indexmap::IndexMap;
 
 use relate_core::tokens::WorkspaceCharge;
 use relate_core::{NodeId, Result, Value};
-use relate_ir::{classify_aggregate, AggregateKind, Expr, PathPattern};
+use relate_ir::PathPattern;
 
 use crate::ctx::ExecCtx;
 use crate::eval::bytecode::BATCH_ROWS;
@@ -25,7 +25,7 @@ use crate::row::Row;
 use super::agg_fold::{
     finish_folded_rows, fold_agg_projection, note_path_bindings, FoldedReturn, Rank,
 };
-use super::degree_count::{AggGroupMode, DegreeAggTarget};
+use super::degree_count::{AggGroupMode, DegreeAggTarget, MorselAggDegreePlan};
 use super::kernels::matcher::{self, Chain};
 use super::match_folds::FoldCtx;
 use super::morsel_agg_single_node::{
@@ -111,6 +111,55 @@ pub(super) fn sync_group_charge(
     let total = retained.total();
     if total != charge.bytes() {
         charge.resize_with(|| total)?;
+    }
+    Ok(())
+}
+
+/// Amortizes [`sync_group_charge`] across `BATCH_ROWS` group updates during
+/// bulk group-map construction, with a mandatory [`Self::flush`] at the end.
+#[derive(Default)]
+pub(super) struct GroupChargeCadence {
+    since_sync: usize,
+}
+
+impl GroupChargeCadence {
+    #[inline]
+    pub(super) fn tick(
+        &mut self,
+        retained: &RetainedTotal,
+        charge: &mut WorkspaceCharge,
+    ) -> Result<()> {
+        self.since_sync += 1;
+        if self.since_sync >= BATCH_ROWS {
+            self.since_sync = 0;
+            sync_group_charge(retained, charge)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn flush(
+        &mut self,
+        retained: &RetainedTotal,
+        charge: &mut WorkspaceCharge,
+    ) -> Result<()> {
+        self.since_sync = 0;
+        sync_group_charge(retained, charge)
+    }
+}
+
+#[inline]
+fn checked_count(count: u128) -> Result<(u64, i64)> {
+    let overflow = || relate_core::Error::semantic("count overflow");
+    let tally = u64::try_from(count).map_err(|_| overflow())?;
+    let delta = i64::try_from(tally).map_err(|_| overflow())?;
+    Ok((tally, delta))
+}
+
+#[inline]
+fn add_count_to_accs(accs: &mut [AggAccum], delta: i64) -> Result<()> {
+    for acc in accs {
+        acc.add_count(delta)?;
     }
     Ok(())
 }
@@ -243,10 +292,63 @@ impl<'a> AggregateSink<'a> {
         self.bound_nodes = bound;
     }
 
+    /// Return the property tokens when this sink is `SingleNode` grouped solely
+    /// by [`KeySpec::NodeProp`] keys on its grouping slot (`new()` guarantees
+    /// `SingleNode` sinks always have non-empty `key_specs`), or `None`
+    /// otherwise.
+    pub(super) fn node_prop_keys(&self) -> Option<Vec<&relate_names::NamedToken>> {
+        let SinkStorage::SingleNode { slot, .. } = self.storage else {
+            return None;
+        };
+        self.key_specs
+            .iter()
+            .map(|k| match k {
+                KeySpec::NodeProp(s, prop) if *s == slot => Some(prop),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Populate a `SingleNode` sink from pre-aggregated `(NodeId, count)` pairs,
+    /// record the total matched `bindings` once via [`note_bindings`], and mark
+    /// the surviving representative nodes as already grouped so
+    /// `finish_single_node` emits them directly without post-merge.
+    pub(super) fn finish_precounted_single_node(
+        &mut self,
+        counts: impl IntoIterator<Item = (NodeId, u64)>,
+        bindings: u64,
+    ) -> Result<()> {
+        match &mut self.storage {
+            SinkStorage::SingleNode {
+                needs_post_merge,
+                groups,
+                node_order,
+                ..
+            } => {
+                for (node, count) in counts {
+                    let (_, delta) = checked_count(u128::from(count))?;
+                    let accs = land_single_node(
+                        self.graph,
+                        &self.agg_specs,
+                        groups,
+                        node_order,
+                        &mut self.group_retained,
+                        node,
+                    )?;
+                    add_count_to_accs(accs, delta)?;
+                }
+                *needs_post_merge = false;
+            }
+            SinkStorage::Ungrouped { .. } | SinkStorage::General { .. } => {
+                unreachable!("finish_precounted_single_node only called on SingleNode sinks")
+            }
+        }
+        note_bindings(&mut self.bindings, bindings);
+        self.sync_group_charge()
+    }
+
     fn record_node_count(&mut self, node: NodeId, count: u128) -> Result<()> {
-        let overflow = || relate_core::Error::semantic("count overflow");
-        let bindings = u64::try_from(count).map_err(|_| overflow())?;
-        let delta = i64::try_from(bindings).map_err(|_| overflow())?;
+        let (bindings, delta) = checked_count(count)?;
         note_bindings(&mut self.bindings, bindings);
         let accs = match &mut self.storage {
             SinkStorage::Ungrouped { accs } => accs.as_mut_slice(),
@@ -264,16 +366,13 @@ impl<'a> AggregateSink<'a> {
                 unreachable!("record_node_count only called on Ungrouped or SingleNode storage")
             }
         };
-        for acc in accs {
-            acc.add_count(delta)?;
-        }
+        add_count_to_accs(accs, delta)?;
         self.sync_group_charge()
     }
 
     fn record_chunk_count(&mut self, chunk: &MorselChunk, r: usize, count: u64) -> Result<()> {
-        let delta =
-            i64::try_from(count).map_err(|_| relate_core::Error::semantic("count overflow"))?;
-        note_bindings(&mut self.bindings, count);
+        let (bindings, delta) = checked_count(u128::from(count))?;
+        note_bindings(&mut self.bindings, bindings);
         let accs = match &mut self.storage {
             SinkStorage::Ungrouped { accs } => accs.as_mut_slice(),
             SinkStorage::SingleNode {
@@ -300,9 +399,7 @@ impl<'a> AggregateSink<'a> {
                 r,
             )?,
         };
-        for acc in accs {
-            acc.add_count(delta)?;
-        }
+        add_count_to_accs(accs, delta)?;
         self.sync_group_charge()
     }
 
@@ -654,26 +751,6 @@ pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRetu
         2 => (2, true),
         _ => return Ok(None),
     };
-    if hop_count > 2 {
-        return Ok(None);
-    }
-    if hop_count == 2 || is_comma {
-        // 2-hop / comma patterns only take Count aggregates; others fall through to matcher
-        if output.items.iter().any(|item| {
-            if !crate::eval::is_agg_expr(&item.expr) {
-                return false;
-            }
-            match &item.expr {
-                Expr::CountStar => false,
-                Expr::Function { name, .. } => {
-                    name.with_str(classify_aggregate) != Some(AggregateKind::Count)
-                }
-                _ => true,
-            }
-        }) {
-            return Ok(None);
-        }
-    }
 
     let single_pattern: Option<PathPattern> = match patterns.len() {
         1 => {
@@ -713,6 +790,12 @@ pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRetu
         }
         (None, None) => return Ok(None),
     };
+    // Cyclic `k >= 3` chains (e.g. triangles `(a)-[:R]->(b)-[:R]->(c)-[:R]->(a)`)
+    // belong to WCOJ Leapfrog Triejoin (`WcojIntersect`), not `morsel_agg`.
+    if hop_count >= 3 && chain.hops.iter().any(|h| h.expand_into.is_some()) {
+        return Ok(None);
+    }
+
     // If an entering row from a prior clause already binds a HopExists target
     // variable, that target is correlated rather than fresh — decline cleanly.
     if let Some(row) = rows.first() {
@@ -751,8 +834,41 @@ pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRetu
         }
     }
 
+    // Merged comma patterns only take Count aggregates; non-count aggregates
+    // stay on the hub-join / pivot matcher.
+    if is_comma && !agg_specs.iter().all(AggSpec::is_count) {
+        return Ok(None);
+    }
+
+    // Ungrouped `k >= 3` pure-count chains — and standalone ungrouped 2-hop
+    // pure-count chains eligible for `HeadHopDegreePlan` — belong to
+    // `morsel_pipeline_count`, which layers `chain_dp` + `BothEndDegreePlan` +
+    // `HeadHopDegreePlan` (including 2-hop tail-to-head flip) + `TerminalHopCount`.
+    let exec_ctx = ExecCtx::new(graph, params).with_value_scope(ctx.value_scope);
+    if !super::kernels::kernels_stood_down(graph.base())
+        && key_specs.is_empty()
+        && agg_specs.len() == 1
+        && agg_specs[0].is_pure_count()
+    {
+        let defer_to_count_fold = if hop_count > 2 {
+            true
+        } else if hop_count == 2 && rows.len() == 1 && rows[0].is_empty() && !output.has_order() {
+            let compiled_slice = std::slice::from_ref(&path);
+            let residual = super::pushdown::Residual {
+                conjuncts: &conjuncts,
+                scope: &super::pushdown::match_scope(graph, &rows[0], compiled_slice),
+            };
+            super::morsel_pipeline_count::two_hop_head_degree_eligible(exec_ctx, &chain, &residual)?
+        } else {
+            false
+        };
+        if defer_to_count_fold {
+            return Ok(None);
+        }
+    }
+
     let nslots = chain.hops.len() + 1;
-    let sink = AggregateSink::new(graph, &chain, params, key_specs, agg_specs, nslots)?;
+    let mut sink = AggregateSink::new(graph, &chain, params, key_specs, agg_specs, nslots)?;
 
     if rows.is_empty() {
         let out = match sink.storage {
@@ -764,18 +880,71 @@ pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRetu
         return Ok(Some(finish_folded_rows(graph, &output, out)?.matched(0)));
     }
 
-    let exec_ctx = ExecCtx::new(graph, params).with_value_scope(ctx.value_scope);
-    let Some(sink) = super::morsel_agg_driving::run_driving_rows(
-        exec_ctx,
-        &chain,
-        &path,
-        &conjuncts,
-        driving_split.as_ref(),
-        rows,
-        sink,
-    )?
-    else {
-        return Ok(None);
+    let top_k_done = if driving_split.is_none()
+        && rows.len() == 1
+        && rows[0].is_empty()
+        && matches!(sink.storage, SinkStorage::SingleNode { .. })
+        && sink.agg_specs.iter().all(AggSpec::is_pure_count)
+    {
+        if let Some(top_k) = output.single_order_item_top_k(graph)? {
+            if matches!(ranks.get(top_k.item), Some(Rank::Agg(idx)) if sink.agg_specs[*idx].is_pure_count())
+            {
+                let bound_slots = vec![false; nslots];
+                if let Some(MorselAggDegreePlan::OneHop {
+                    anchor_slot,
+                    anchor_target,
+                    proven,
+                }) = MorselAggDegreePlan::prove(exec_ctx, &chain, &sink, &bound_slots)
+                {
+                    let compiled_slice = std::slice::from_ref(&path);
+                    let residual = super::pushdown::Residual {
+                        conjuncts: &conjuncts,
+                        scope: &super::pushdown::match_scope(graph, &rows[0], compiled_slice),
+                    };
+                    let uniqueness = super::morsel_agg_single_node::single_node_key_uniqueness(
+                        graph,
+                        anchor_slot,
+                        &anchor_target.pattern.labels,
+                        &sink.key_specs,
+                    );
+                    super::morsel_agg_top_k::try_run_one_hop_degree_top_k(
+                        exec_ctx,
+                        anchor_target,
+                        &proven,
+                        &residual,
+                        &uniqueness,
+                        top_k,
+                        &mut sink,
+                    )?
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let sink = if top_k_done {
+        sink
+    } else {
+        let Some(sink) = super::morsel_agg_driving::run_driving_rows(
+            exec_ctx,
+            &chain,
+            &path,
+            &conjuncts,
+            driving_split.as_ref(),
+            rows,
+            sink,
+        )?
+        else {
+            return Ok(None);
+        };
+        sink
     };
 
     let AggregateSink {

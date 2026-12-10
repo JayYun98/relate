@@ -180,6 +180,17 @@ struct FoldOrderKey<'a> {
     source: String,
 }
 
+/// Upper bound on `SKIP + LIMIT` for bounded top-k degree-scan shortcuts.
+const MAX_TOP_K_WINDOW: usize = 4096;
+
+/// Single-column top-k window request (`ORDER BY <item> ASC|DESC [SKIP s] LIMIT l`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SingleOrderTopK {
+    pub(crate) item: usize,
+    pub(crate) order: super::top_k::TopKOrder,
+    pub(crate) window: std::num::NonZeroUsize,
+}
+
 impl FoldOutput<'_> {
     pub(crate) fn has_order(&self) -> bool {
         !self.order.is_empty()
@@ -187,6 +198,45 @@ impl FoldOutput<'_> {
 
     pub(crate) fn page_bounds(&self, graph: &ExecGraph<'_>) -> Result<super::order::PageBounds> {
         resolve_page_bounds(graph, self.params, self.skip, self.limit)
+    }
+
+    /// Single-column top-k window (`ORDER BY <item> ASC|DESC [SKIP s] LIMIT l`)
+    /// with no trailing `WITH WHERE` filter and window `<= MAX_TOP_K_WINDOW`.
+    pub(crate) fn single_order_item_top_k(
+        &self,
+        graph: &ExecGraph<'_>,
+    ) -> Result<Option<SingleOrderTopK>> {
+        if self.order.len() != 1
+            || !matches!(
+                self.kind,
+                FoldKind::Return | FoldKind::With { where_clause: None }
+            )
+        {
+            return Ok(None);
+        }
+        let bounds = self.page_bounds(graph)?;
+        let Some(window) = bounds.window().filter(|w| w.get() <= MAX_TOP_K_WINDOW) else {
+            return Ok(None);
+        };
+        let order_key = &self.order[0];
+        let Some(item) = self
+            .items
+            .iter()
+            .enumerate()
+            .position(|(i, item)| item.output_name(i) == order_key.source)
+        else {
+            return Ok(None);
+        };
+        let order = if order_key.key.ascending {
+            super::top_k::TopKOrder::Asc
+        } else {
+            super::top_k::TopKOrder::Desc
+        };
+        Ok(Some(SingleOrderTopK {
+            item,
+            order,
+            window,
+        }))
     }
 }
 

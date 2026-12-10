@@ -1,5 +1,5 @@
-//! `SinkStorage::SingleNode` group landing and finish helpers for
-//! [`super::morsel_agg`].
+//! `SinkStorage::SingleNode` group landing, charged property-key grouping, and
+//! finish helpers for [`super::morsel_agg`].
 
 use std::collections::hash_map::Entry as HashEntry;
 
@@ -9,6 +9,8 @@ use indexmap::IndexMap;
 use relate_core::tokens::WorkspaceCharge;
 use relate_core::{NodeId, Result, Value};
 use relate_ir::Projection;
+use relate_model::ConstraintType;
+use relate_names::NamedToken;
 
 use crate::eval::bytecode::BATCH_ROWS;
 use crate::group_key::GroupKey;
@@ -18,10 +20,89 @@ use crate::pattern_walk::bind_node_stub;
 use crate::row::Row;
 
 use super::agg_fold::Rank;
-use super::morsel_agg::sync_group_charge;
+use super::morsel_agg::GroupChargeCadence;
 use super::morsel_agg_types::{
     finish_accum_row, push_finished_group_rows, AggAccum, AggSpec, KeySpec,
 };
+
+/// Whether a `SingleNode(slot)` group key set is guaranteed unique across
+/// distinct `NodeId`s on `slot`.
+pub(super) enum KeyUniqueness {
+    /// Distinct `NodeId`s can never collide (node variable in keys, or `NODE KEY`
+    /// / `UNIQUE + EXISTS` constraint on a proven label).
+    Always,
+    /// Distinct `NodeId`s cannot collide as long as this `UNIQUE`-constrained
+    /// property is non-null on every surviving anchor node.
+    IfNonNull(NamedToken),
+    /// Keys may collide across distinct `NodeId`s; post-merge is required.
+    None,
+}
+
+/// Prove whether `key_specs` on a `SingleNode(slot)` anchor with required
+/// `slot_labels` can never collide across distinct `NodeId`s.
+pub(super) fn single_node_key_uniqueness(
+    graph: &ExecGraph<'_>,
+    slot: usize,
+    slot_labels: &[NamedToken],
+    key_specs: &[KeySpec],
+) -> KeyUniqueness {
+    if key_specs
+        .iter()
+        .any(|k| matches!(k, KeySpec::Node(s) if *s == slot))
+    {
+        return KeyUniqueness::Always;
+    }
+    if slot_labels.is_empty() || graph.has_write_overlay() {
+        return KeyUniqueness::None;
+    }
+    let constraints = graph.named_constraints();
+    let prop_token = |name: &str| -> Option<NamedToken> {
+        key_specs.iter().find_map(|k| match k {
+            KeySpec::NodeProp(s, tok) if *s == slot && tok.0.with_str(|t| t == name) => {
+                Some(tok.clone())
+            }
+            _ => None,
+        })
+    };
+    let mut single_unique: Option<NamedToken> = None;
+    let mut exists_props: Vec<String> = Vec::new();
+    for c in &constraints {
+        if c.relationship
+            || c.properties.is_empty()
+            || !slot_labels
+                .iter()
+                .any(|(l, _)| l.with_str(|s| s == c.label))
+        {
+            continue;
+        }
+        let Ok(ct) = c.kind.parse::<ConstraintType>() else {
+            continue;
+        };
+        if ct.enforces_property_presence() && c.properties.len() == 1 {
+            exists_props.push(c.properties[0].clone());
+        }
+        if !ct.enforces_uniqueness() || !c.properties.iter().all(|p| prop_token(p).is_some()) {
+            continue;
+        }
+        if ct.enforces_property_presence() {
+            return KeyUniqueness::Always;
+        }
+        if c.properties.len() == 1 && single_unique.is_none() {
+            single_unique = prop_token(&c.properties[0]);
+        }
+    }
+    let Some(tok) = single_unique else {
+        return KeyUniqueness::None;
+    };
+    if exists_props
+        .iter()
+        .any(|p| tok.0.with_str(|t| t == p.as_str()))
+    {
+        KeyUniqueness::Always
+    } else {
+        KeyUniqueness::IfNonNull(tok)
+    }
+}
 
 /// Total boxed `DistinctAcc` heap bytes allocated per new group across all
 /// aggregate specs.
@@ -123,18 +204,10 @@ pub(super) fn finish_single_node(
     } else {
         let mut merged: IndexMap<Vec<GroupKey>, (Vec<Value>, Vec<AggAccum>)> =
             IndexMap::with_capacity(node_order.len());
+        let mut cadence = GroupChargeCadence::default();
         for_each_single_node_group(graph, key_specs, &node_order, groups, |key_vals, accs| {
             let group_keys: Vec<GroupKey> = key_vals.iter().map(GroupKey::new).collect();
-            if !merged.contains_key(&group_keys) {
-                let map_slots = merged.len();
-                retained.add_group_landing(
-                    graph,
-                    map_slots,
-                    &group_keys,
-                    key_vals.len(),
-                    SeatShape::of::<AggAccum>(agg_specs_len),
-                )?;
-            }
+            let map_slots = merged.len();
             match merged.entry(group_keys) {
                 Entry::Occupied(mut entry) => {
                     let (_, existing_accs) = entry.get_mut();
@@ -143,13 +216,75 @@ pub(super) fn finish_single_node(
                     }
                 }
                 Entry::Vacant(entry) => {
+                    retained.add_group_landing(
+                        graph,
+                        map_slots,
+                        entry.key(),
+                        key_vals.len(),
+                        SeatShape::of::<AggAccum>(agg_specs_len),
+                    )?;
                     entry.insert((key_vals, accs));
                 }
             }
-            sync_group_charge(retained, group_charge)?;
-            Ok(())
+            cadence.tick(retained, group_charge)
         })?;
+        cadence.flush(retained, group_charge)?;
         push_finished_group_rows(output_items, ranks, merged.into_values(), rows)?;
+    }
+    Ok(())
+}
+
+/// Group `(NodeId, deg)` pairs by batched node-property keys into a charged
+/// ordered [`IndexMap`] storing `(rep_node, total_deg)` (avoiding `Vec<Value>`
+/// / `Vec<AggAccum>` / `Row` allocations for non-winning groups) and invoke
+/// `on_group(rep_node, total_deg)` for each distinct group before releasing the
+/// temporary map charge.
+pub(super) fn for_each_grouped_node_degree(
+    graph: &ExecGraph<'_>,
+    props: &[&NamedToken],
+    all_pairs: &[(NodeId, u64)],
+    mut on_group: impl FnMut(NodeId, u64),
+) -> Result<()> {
+    let k_len = props.len();
+    let mut prop_bufs: Vec<Vec<Option<Value>>> =
+        (0..k_len).map(|_| vec![None; BATCH_ROWS]).collect();
+    let mut id_buf = Vec::with_capacity(BATCH_ROWS);
+    let mut groups: IndexMap<Vec<GroupKey>, (NodeId, u64)> = IndexMap::new();
+    let mut retained = graph.retain_bytes(0)?;
+    let mut group_charge = WorkspaceCharge::retain_with(|| retained.total())?;
+    let seat = SeatShape::of::<(NodeId, u64)>(1);
+    let mut cadence = GroupChargeCadence::default();
+
+    for chunk in all_pairs.chunks(BATCH_ROWS) {
+        graph.cancel_tick()?;
+        id_buf.clear();
+        id_buf.extend(chunk.iter().map(|&(id, _)| id));
+        for (prop, buf) in props.iter().zip(&mut prop_bufs) {
+            graph.node_prop_batch(&id_buf, prop, &mut buf[..chunk.len()]);
+        }
+        for (i, &(node_id, deg)) in chunk.iter().enumerate() {
+            let mut key = Vec::with_capacity(k_len);
+            for buf in &mut prop_bufs {
+                let v = buf[i].take().unwrap_or(Value::Null);
+                key.push(GroupKey::new(&v));
+            }
+            let map_slots = groups.len();
+            match groups.entry(key) {
+                Entry::Occupied(mut entry) => {
+                    entry.get_mut().1 = entry.get().1.saturating_add(deg);
+                }
+                Entry::Vacant(entry) => {
+                    retained.add_group_landing(graph, map_slots, entry.key(), 0, seat)?;
+                    entry.insert((node_id, deg));
+                }
+            }
+            cadence.tick(&retained, &mut group_charge)?;
+        }
+    }
+    cadence.flush(&retained, &mut group_charge)?;
+
+    for (_, (rep_node, total_deg)) in groups {
+        on_group(rep_node, total_deg);
     }
     Ok(())
 }

@@ -249,3 +249,97 @@ fn entry_bytes(row: &Row, key_columns: usize) -> u64 {
         + crate::workspace::value_buffer_bytes(key_columns)
         + std::mem::size_of::<TopKEntry<'_, '_>>() as u64
 }
+
+/// Sort polarity for a single-column top-k window (`ASC` vs `DESC`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TopKOrder {
+    Asc,
+    Desc,
+}
+
+impl TopKOrder {
+    /// Map a `u64` score into a total ascending rank key where better-ranking
+    /// scores compare smaller (matching [`TopKWindow`]'s min-rank convention).
+    /// This mapping is its own inverse: `rank_key(rank_key(score)) == score`.
+    #[inline]
+    fn rank_key(self, score: u64) -> u64 {
+        match self {
+            Self::Asc => score,
+            Self::Desc => u64::MAX - score,
+        }
+    }
+}
+
+/// Entry in a [`ScoredTopK`] heap: derived `Ord` is a deterministic total order
+/// over `(rank_key, payload)` with better entries sorting smaller so the
+/// `BinaryHeap` root is the worst retained entry (the same min-rank convention
+/// as [`TopKEntry`]) and parallel `merge_from` is independent of worker
+/// partitioning.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ScoredEntry<T> {
+    rank_key: u64,
+    payload: T,
+}
+
+/// Bounded `O(N log k)` top-k heap over `(u64, T)` pairs — the lightweight
+/// sibling of [`TopKWindow`] for per-worker degree scans that select winning
+/// `NodeId`s before materializing `Row`s.
+pub(crate) struct ScoredTopK<T: Ord> {
+    keep: std::num::NonZeroUsize,
+    order: TopKOrder,
+    heap: BinaryHeap<ScoredEntry<T>>,
+}
+
+impl<T: Ord> ScoredTopK<T> {
+    pub(crate) fn new(keep: std::num::NonZeroUsize, order: TopKOrder) -> Self {
+        Self {
+            keep,
+            order,
+            heap: BinaryHeap::with_capacity(keep.get()),
+        }
+    }
+
+    /// Memory budget for one worker's heap retaining up to `keep` entries.
+    pub(crate) fn window_bytes(keep: std::num::NonZeroUsize) -> u64 {
+        crate::workspace::buffer_bytes_saturating(
+            keep.get(),
+            std::mem::size_of::<ScoredEntry<T>>() as u64,
+        )
+    }
+
+    #[inline]
+    fn admit(&mut self, cand: ScoredEntry<T>) {
+        if self.heap.len() < self.keep.get() {
+            self.heap.push(cand);
+        } else {
+            let mut worst = self.heap.peek_mut().expect("a full window");
+            if cand < *worst {
+                *worst = cand;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn offer(&mut self, score: u64, payload: T) {
+        self.admit(ScoredEntry {
+            rank_key: self.order.rank_key(score),
+            payload,
+        });
+    }
+
+    pub(crate) fn merge_from(&mut self, other: Self) {
+        debug_assert_eq!(self.order, other.order);
+        for entry in other.heap {
+            self.admit(entry);
+        }
+    }
+
+    pub(crate) fn into_sorted_entries(self) -> Vec<(u64, T)> {
+        let order = self.order;
+        self.heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|e| (order.rank_key(e.rank_key), e.payload))
+            .collect()
+    }
+}

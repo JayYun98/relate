@@ -9,7 +9,7 @@ use relate_ir::MatchMode;
 use crate::ctx::ExecCtx;
 use crate::exec::agg_fold::FoldedReturn;
 use crate::exec::chain_dp;
-use crate::exec::degree_count::{BothEndDegreePlan, TerminalHopCount};
+use crate::exec::degree_count::{BothEndDegreePlan, HeadHopDegreePlan, TerminalHopCount};
 use crate::exec::kernels::count_entry::CountEntry;
 use crate::exec::kernels::count_fold_tail;
 use crate::exec::kernels::matcher::{Chain, Hop};
@@ -137,6 +137,120 @@ fn morsel_both_end_count(
     Ok(plan.is_still_valid(ctx.graph).then_some(sink.tally))
 }
 
+/// Sink tallying weighted surviving rows from a head-hop-folded pipeline,
+/// subtracting 1 on any 2-hop same-directed self-loop (`b == c`) whose rel type
+/// overlaps the folded head hop (`DifferentRelationships`).
+struct WeightedCountSink<'a> {
+    /// Non-empty sorted type IDs overlapping the folded head hop, when a 2-hop
+    /// same-directed self-loop can reuse the head hop's edge.
+    self_loop_overlap: Option<&'a [u32]>,
+    tally: u128,
+}
+
+impl<'a> WeightedCountSink<'a> {
+    fn new(self_loop_overlap: Option<&'a [u32]>) -> Self {
+        debug_assert!(
+            self_loop_overlap.is_none_or(|ov| !ov.is_empty()),
+            "HeadHopDegreePlan guarantees self_loop_overlap is non-empty when Some"
+        );
+        Self {
+            self_loop_overlap,
+            tally: 0,
+        }
+    }
+}
+
+impl MorselSink for WeightedCountSink<'_> {
+    fn consume(&mut self, ctx: ExecCtx<'_>, chunk: &MorselChunk) -> Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let mut batch_sum: u128 = 0;
+        if let Some(overlap) = self.self_loop_overlap {
+            let src = &chunk.nodes[0];
+            let dst = &chunk.nodes[1];
+            let rels = &chunk.rels[0];
+            let ts = ctx.graph.snapshot_ts();
+            for r in 0..chunk.len() {
+                let mut w = chunk.weights[r];
+                if src[r] == dst[r]
+                    && ctx
+                        .graph
+                        .base()
+                        .rel_identity_at(rels[r], ts)
+                        .is_some_and(|(_, _, tid)| overlap.contains(&tid))
+                {
+                    w = w.saturating_sub(1);
+                }
+                batch_sum += u128::from(w);
+            }
+        } else {
+            for &w in &chunk.weights[..chunk.len()] {
+                batch_sum += u128::from(w);
+            }
+        }
+        checked_add_tally(&mut self.tally, batch_sum)
+    }
+}
+
+/// Execute a `k >= 2` chain count fold with head-hop degree weighting on slot 1,
+/// traversing `hops[1..]` in batched, parallel `MorselPipeline`.
+fn morsel_head_hop_count(
+    ctx: ExecCtx<'_>,
+    chain: &Chain<'_>,
+    plan: &HeadHopDegreePlan,
+    slot1_starts: &CandidateStream,
+) -> Result<Option<u128>> {
+    if slot1_starts.is_empty() {
+        return Ok(plan.is_still_valid(ctx.graph).then_some(0));
+    }
+    let tail_len = chain.hops.len() - 1;
+    let per_worker = PipelineRunner::total_stage_bytes(tail_len, true) as u64;
+    let n_starts = parallel_budget::stream_estimated_len(slot1_starts, ctx.graph);
+    let budget = parallel_budget::pipeline_budget(
+        ctx.graph,
+        n_starts,
+        &chain.hops[1..],
+        PipelineEnds::Plain,
+    );
+    let head_weight =
+        |guards: &AdjReadGuards<'_>, node: relate_core::NodeId, tallies: &WalkTallies| {
+            plan.head.degree_with_guards(guards, node, tallies)
+        };
+    let overlap = plan.self_loop_overlap.as_deref();
+    if let Some(total) = parallel::run_stream_parallel(
+        ctx,
+        slot1_starts,
+        budget,
+        per_worker,
+        0u128,
+        |worker_ctx, source| {
+            let mut runner = PipelineRunner::new_window(worker_ctx, chain, 1, tail_len, true)?;
+            let mut start_filter = PreparedNodeFilter::prepare(worker_ctx, &chain.hops[0].target)?;
+            let mut sink = WeightedCountSink::new(overlap);
+            source.for_each_batch(worker_ctx.graph, |batch| {
+                worker_ctx.graph.cancel_tick()?;
+                runner.execute_batch(batch, &mut start_filter, Some(&head_weight), &mut sink)?;
+                Ok(ControlFlow::Continue(()))
+            })?;
+            Ok(sink.tally)
+        },
+        checked_add_tally,
+    )? {
+        return Ok(plan.is_still_valid(ctx.graph).then_some(total));
+    }
+
+    let mut runner = PipelineRunner::new_window(ctx, chain, 1, tail_len, true)?;
+    let mut sink = WeightedCountSink::new(overlap);
+    runner.execute_stream(
+        slot1_starts,
+        &chain.hops[0].target,
+        Some(&head_weight),
+        &mut sink,
+    )?;
+    Ok(plan.is_still_valid(ctx.graph).then_some(sink.tally))
+}
+
 /// Execute a chain count fold via the morsel pipeline without materializing rows.
 pub(crate) fn morsel_count(
     ctx: ExecCtx<'_>,
@@ -236,6 +350,91 @@ pub(crate) fn morsel_count(
     }
 }
 
+/// Flip an acyclic `k >= 2` chain (`(n0)-[h0]-(n1)-...-(nk)` -> `(nk)-[h_{k-1}.flip()]-...-(n0)`)
+/// in place without cloning `NodeTarget`s, so a tail-unfiltered chain can
+/// execute via `HeadHopDegreePlan` when the interior node adjacent to the tail
+/// is at least as selective as `start`.
+fn flip_acyclic_chain(chain: Chain<'_>) -> Chain<'_> {
+    let k = chain.hops.len();
+    debug_assert!(k >= 2);
+    let mut nodes: Vec<super::kernels::program::NodeTarget<'_>> = Vec::with_capacity(k + 1);
+    nodes.push(chain.start);
+    let mut rels = Vec::with_capacity(k);
+    for hop in chain.hops {
+        rels.push((hop.rel, hop.traverse));
+        nodes.push(hop.target);
+    }
+    nodes.reverse();
+    rels.reverse();
+    let mut node_iter = nodes.into_iter();
+    let new_start = node_iter.next().expect("chain has start node");
+    let mut prev_pattern = new_start.pattern;
+    let mut new_hops = Vec::with_capacity(k);
+    for ((rel, traverse), target) in rels.into_iter().zip(node_iter) {
+        let next_pattern = target.pattern;
+        new_hops.push(super::kernels::matcher::Hop {
+            rel,
+            traverse: traverse.flip(),
+            target,
+            seed: prev_pattern,
+            seed_on_start: relate_planner::seed_on_rel_start(rel, true),
+            expand_into: None,
+        });
+        prev_pattern = next_pattern;
+    }
+    Chain {
+        start: new_start,
+        hops: new_hops,
+        cross_filters: chain.cross_filters,
+    }
+}
+
+/// Whether a 2-hop acyclic chain should route to `try_fold_morsel_count`'s
+/// parallel `HeadHopDegreePlan` (either directly or after flipping a
+/// tail-unfiltered chain whose adjacent interior node is at least as selective
+/// as `start`). Shared by `chain_tally` and `morsel_agg` so all three rungs
+/// agree on one hand-off policy.
+pub(crate) fn two_hop_head_degree_eligible(
+    exec: ExecCtx<'_>,
+    chain: &Chain<'_>,
+    residual: &crate::exec::pushdown::Residual<'_>,
+) -> Result<bool> {
+    if chain.hops.len() != 2
+        || !chain.cross_filters.is_empty()
+        || chain.hops.iter().any(|h| h.expand_into.is_some())
+    {
+        return Ok(false);
+    }
+    if HeadHopDegreePlan::prove(exec, chain).is_some() {
+        return Ok(true);
+    }
+    if TerminalHopCount::prove(exec, chain).is_some() {
+        let same_directed = chain.hops[0].traverse == chain.hops[1].traverse
+            && !matches!(chain.hops[0].traverse, relate_ir::Direction::Both);
+        let disjoint_types = || {
+            let a = exec.graph.rel_types_of(chain.hops[0].rel);
+            let b = exec.graph.rel_types_of(chain.hops[1].rel);
+            let disjoint = match (a.ids(), b.ids()) {
+                (Some(mut ia), Some(ib)) => {
+                    let b_ids: Vec<u32> = ib.collect();
+                    ia.all(|tid| !b_ids.contains(&tid))
+                }
+                _ => false,
+            };
+            disjoint
+        };
+        if same_directed || disjoint_types() {
+            let start_stream = crate::exec::kernels::scan_stream(exec, &chain.start, residual)?;
+            let interior_stream =
+                crate::exec::kernels::scan_stream(exec, &chain.hops[0].target, residual)?;
+            let est_start = parallel_budget::stream_estimated_len(&start_stream, exec.graph);
+            let est_interior = parallel_budget::stream_estimated_len(&interior_stream, exec.graph);
+            return Ok(est_interior <= est_start);
+        }
+    }
+    Ok(false)
+}
+
 /// The fold entry: `clauses` starts at the `MATCH`, its `RETURN count(...)` follows.
 pub(crate) fn try_fold_morsel_count(ctx: &FoldCtx<'_>) -> Result<Option<FoldedReturn>> {
     if let Some(folded) = crate::exec::degree_count::try_fold_star_degree_count(ctx)? {
@@ -244,7 +443,7 @@ pub(crate) fn try_fold_morsel_count(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRe
     let Some(entry) = CountEntry::open_any_mode(ctx) else {
         return Ok(None);
     };
-    let Some(contract) = entry.chain() else {
+    let Some(mut contract) = entry.chain() else {
         return Ok(None);
     };
     let exec = entry.exec_ctx();
@@ -260,6 +459,41 @@ pub(crate) fn try_fold_morsel_count(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRe
         if let Some(count) = morsel_both_end_count(exec, &contract, &plan, &slot1_starts)? {
             entry.mark_engaged();
             return Ok(count_fold_tail(exec.graph, count, entry.item));
+        }
+    }
+    if let Some(plan) = HeadHopDegreePlan::prove(exec, &contract) {
+        let slot1_starts = entry.scan_target_stream(&contract.hops[0].target)?;
+        if let Some(count) = morsel_head_hop_count(exec, &contract, &plan, &slot1_starts)? {
+            entry.mark_engaged();
+            return Ok(count_fold_tail(exec.graph, count, entry.item));
+        }
+    }
+    // Symmetric tail-foldable case: when the planner oriented an acyclic chain
+    // so the unfiltered hop sits at the tail (`TerminalHopCount`), flip to run
+    // `HeadHopDegreePlan` from the adjacent interior node ONLY when its
+    // candidate stream is at most as large as `start`'s (preserving selective
+    // outer-endpoint index seeks).
+    let k = contract.hops.len();
+    if k >= 2
+        && contract.cross_filters.is_empty()
+        && contract.hops.iter().all(|h| h.expand_into.is_none())
+        && TerminalHopCount::prove(exec, &contract).is_some()
+    {
+        let start_stream = entry.scan_target_stream(&contract.start)?;
+        let interior_stream = entry.scan_target_stream(&contract.hops[k - 2].target)?;
+        let est_start = parallel_budget::stream_estimated_len(&start_stream, exec.graph);
+        let est_interior = parallel_budget::stream_estimated_len(&interior_stream, exec.graph);
+        if est_interior <= est_start {
+            *contract = flip_acyclic_chain(*contract);
+            if let Some(plan) = HeadHopDegreePlan::prove(exec, &contract) {
+                if let Some(count) =
+                    morsel_head_hop_count(exec, &contract, &plan, &interior_stream)?
+                {
+                    entry.mark_engaged();
+                    return Ok(count_fold_tail(exec.graph, count, entry.item));
+                }
+            }
+            *contract = flip_acyclic_chain(*contract);
         }
     }
     let (exec, starts) = entry.scan_stream(&contract)?;
