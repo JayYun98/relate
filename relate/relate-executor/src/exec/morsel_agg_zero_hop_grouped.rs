@@ -31,13 +31,16 @@ use crate::row::Row;
 use super::agg_fold::{finish_folded_rows, FoldOutput, FoldedReturn, Rank};
 use super::morsel_agg::sync_group_charge;
 use super::morsel_agg_types::{push_finished_group_rows, AggAccum};
-use super::morsel_zero_hop_kit::{ParallelZeroHop, ZeroHopFilter, ZeroHopMatch};
+use super::morsel_zero_hop_kit::{ParallelZeroHop, ZeroHopMatch};
 use super::parallel::{self, BatchSource};
 
 /// One 0-hop operand shared by grouping keys and aggregate arguments.
 enum ZeroHopOperand<'a> {
     Star,
     Node,
+    /// Bare `id(var)` call on the scanned node variable: evaluated directly
+    /// from `NodeId` without materializing `Arc<Node>` or a `Row` (REL8-3252).
+    NodeId,
     Prop(NamedToken),
     Expr(&'a Expr),
 }
@@ -95,6 +98,9 @@ fn classify_operand<'a>(expr: &'a Expr, var: Option<&SmallName>) -> ZeroHopOpera
                 return ZeroHopOperand::Node;
             }
         }
+        if super::expr_safety::id_call_variable(expr) == Some(v) {
+            return ZeroHopOperand::NodeId;
+        }
         if let Some((owner, prop)) = var_prop_named(expr) {
             if owner == v {
                 return ZeroHopOperand::Prop(prop);
@@ -139,6 +145,14 @@ fn classify_zero_hop_agg<'a>(expr: &'a Expr, var: Option<&SmallName>) -> Option<
             if kind != AggregateKind::Count && matches!(operand, ZeroHopOperand::Node) {
                 return None;
             }
+            // `id(n)` is never null for any matched node, so `count(id(n))`
+            // counts every surviving row directly without evaluating a Value.
+            let operand =
+                if kind == AggregateKind::Count && matches!(operand, ZeroHopOperand::NodeId) {
+                    ZeroHopOperand::Star
+                } else {
+                    operand
+                };
             Some(ZeroHopAgg { kind, operand })
         }
         _ => None,
@@ -192,9 +206,13 @@ struct PartialTable {
 }
 
 impl PartialTable {
-    fn new(graph: &ExecGraph<'_>, has_keys: bool, aggs: &[ZeroHopAgg<'_>]) -> Result<Self> {
+    fn new(
+        graph: &ExecGraph<'_>,
+        keys: &[ZeroHopOperand<'_>],
+        aggs: &[ZeroHopAgg<'_>],
+    ) -> Result<Self> {
         let mut retained = graph.retain_bytes(0)?;
-        let storage = if has_keys {
+        let storage = if !keys.is_empty() {
             TableStorage::Grouped(IndexMap::new())
         } else {
             retained.add_group_landing(graph, 0, &[], 0, SeatShape::of::<AggAccum>(aggs.len()))?;
@@ -258,7 +276,6 @@ impl PartialTable {
 }
 
 struct WorkerScratch {
-    surviving: Vec<NodeId>,
     key_bufs: Vec<Option<Vec<Option<Value>>>>,
     agg_bufs: Vec<Option<Vec<Option<Value>>>>,
     key_vals: Vec<Value>,
@@ -295,7 +312,6 @@ impl WorkerScratch {
         let needs_row = keys.iter().any(ZeroHopOperand::needs_row)
             || aggs.iter().any(|a| a.operand.needs_row());
         Ok(Self {
-            surviving: Vec::with_capacity(BATCH_ROWS),
             key_bufs,
             agg_bufs,
             key_vals: Vec::with_capacity(keys.len()),
@@ -304,6 +320,18 @@ impl WorkerScratch {
             needs_row,
             _charge,
         })
+    }
+
+    fn key_buf(&mut self, idx: usize) -> &mut [Option<Value>] {
+        self.key_bufs[idx]
+            .as_mut()
+            .expect("ZeroHopOperand::Prop allocates a key buffer in WorkerScratch::new")
+    }
+
+    fn agg_buf(&mut self, idx: usize) -> &mut [Option<Value>] {
+        self.agg_bufs[idx]
+            .as_mut()
+            .expect("ZeroHopOperand::Prop allocates an agg buffer in WorkerScratch::new")
     }
 }
 
@@ -327,8 +355,8 @@ fn slot_for_row<'t>(
             for (k_idx, key) in keys.iter().enumerate() {
                 let val = match key {
                     ZeroHopOperand::Node => bind_node_stub(graph, id),
-                    ZeroHopOperand::Prop(_) => scratch.key_bufs[k_idx].as_mut().expect("prop buf")
-                        [row_idx]
+                    ZeroHopOperand::NodeId => Value::Int(id),
+                    ZeroHopOperand::Prop(_) => scratch.key_buf(k_idx)[row_idx]
                         .take()
                         .unwrap_or(Value::Null),
                     ZeroHopOperand::Expr(expr) => eval(graph, &scratch.row, expr, params)?,
@@ -337,40 +365,36 @@ fn slot_for_row<'t>(
                 scratch.group_keys.push(GroupKey::new(&val));
                 scratch.key_vals.push(val);
             }
+            if let Some(idx) = groups.get_index_of(scratch.group_keys.as_slice()) {
+                return Ok(groups[idx].1.as_mut_slice());
+            }
             let map_slots = groups.len();
             let gk = std::mem::replace(&mut scratch.group_keys, Vec::with_capacity(keys.len()));
-            match groups.entry(gk) {
-                Entry::Occupied(entry) => Ok(entry.into_mut().1.as_mut_slice()),
-                Entry::Vacant(entry) => {
-                    retained.add_group_landing(
-                        graph,
-                        map_slots,
-                        entry.key(),
-                        scratch.key_vals.len(),
-                        SeatShape::of::<AggAccum>(aggs.len()),
-                    )?;
-                    let kv =
-                        std::mem::replace(&mut scratch.key_vals, Vec::with_capacity(keys.len()));
-                    let new_accs: Vec<AggAccum> = aggs.iter().map(ZeroHopAgg::new_accum).collect();
-                    Ok(entry.insert((kv, new_accs)).1.as_mut_slice())
-                }
-            }
+            retained.add_group_landing(
+                graph,
+                map_slots,
+                &gk,
+                scratch.key_vals.len(),
+                SeatShape::of::<AggAccum>(aggs.len()),
+            )?;
+            let kv = std::mem::replace(&mut scratch.key_vals, Vec::with_capacity(keys.len()));
+            let new_accs: Vec<AggAccum> = aggs.iter().map(ZeroHopAgg::new_accum).collect();
+            Ok(groups.entry(gk).or_insert((kv, new_accs)).1.as_mut_slice())
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_grouped_batch(
+fn eval_surviving_batch(
     ctx: ExecCtx<'_>,
-    batch: &[NodeId],
+    surviving: &[NodeId],
     var_name: Option<&str>,
-    filter: &mut ZeroHopFilter<'_>,
     keys: &[ZeroHopOperand<'_>],
     aggs: &[ZeroHopAgg<'_>],
     scratch: &mut WorkerScratch,
     table: &mut PartialTable,
 ) -> Result<()> {
-    let n = filter.select_into(ctx, batch, &mut scratch.surviving)?;
+    let n = surviving.len();
     if n == 0 {
         return Ok(());
     }
@@ -380,19 +404,16 @@ fn eval_grouped_batch(
     let params = ctx.params;
     for (k_idx, key) in keys.iter().enumerate() {
         if let Some(prop) = key.prop_token() {
-            let buf = scratch.key_bufs[k_idx].as_mut().expect("prop buf");
-            graph.node_prop_batch(&scratch.surviving, prop, &mut buf[..n]);
+            graph.node_prop_batch(surviving, prop, &mut scratch.key_buf(k_idx)[..n]);
         }
     }
     for (a_idx, agg) in aggs.iter().enumerate() {
         if let Some(prop) = agg.operand.prop_token() {
-            let buf = scratch.agg_bufs[a_idx].as_mut().expect("prop buf");
-            graph.node_prop_batch(&scratch.surviving, prop, &mut buf[..n]);
+            graph.node_prop_batch(surviving, prop, &mut scratch.agg_buf(a_idx)[..n]);
         }
     }
 
-    for i in 0..n {
-        let id = scratch.surviving[i];
+    for (i, &id) in surviving.iter().enumerate() {
         if scratch.needs_row {
             if let Some(name) = var_name {
                 scratch
@@ -418,10 +439,11 @@ fn eval_grouped_batch(
                 ZeroHopOperand::Node => {
                     accs[a_idx].offer_node(graph, id, &mut table.retained)?;
                 }
+                ZeroHopOperand::NodeId => {
+                    accs[a_idx].offer_val(graph, &Value::Int(id), &mut table.retained)?;
+                }
                 ZeroHopOperand::Prop(_) => {
-                    let val = scratch.agg_bufs[a_idx].as_mut().expect("prop buf")[i]
-                        .take()
-                        .unwrap_or(Value::Null);
+                    let val = scratch.agg_buf(a_idx)[i].take().unwrap_or(Value::Null);
                     accs[a_idx].offer_val(graph, &val, &mut table.retained)?;
                 }
                 ZeroHopOperand::Expr(expr) => {
@@ -436,8 +458,7 @@ fn eval_grouped_batch(
     Ok(())
 }
 
-/// Finalize a [`PartialTable`] into a [`FoldedReturn`] and record kernel
-/// engagement in test builds.
+/// Finalize a [`PartialTable`] into a [`FoldedReturn`].
 fn finish_grouped_table(
     graph: &ExecGraph<'_>,
     output: &FoldOutput<'_>,
@@ -452,8 +473,6 @@ fn finish_grouped_table(
         table.storage.into_group_rows(),
         &mut out,
     )?;
-    #[cfg(test)]
-    super::kernels::kernel_engaged();
     Ok(finish_folded_rows(graph, output, out)?.matched(matched))
 }
 
@@ -510,22 +529,18 @@ pub(super) fn try_fold_zero_hop_parallel_grouped(
     else {
         return Ok(None);
     };
-    let has_keys = !keys.is_empty();
-
     let final_table = if stream.is_empty() {
-        PartialTable::new(graph, has_keys, &aggs)?
+        PartialTable::new(graph, &keys, &aggs)?
     } else {
         let per_worker = WorkerScratch::byte_size(&keys, &aggs).max(CHARGE_QUANTUM_BYTES);
         let fold_lane = |lane_ctx: ExecCtx<'_>, source: BatchSource<'_>| -> Result<PartialTable> {
-            let mut table = PartialTable::new(lane_ctx.graph, has_keys, &aggs)?;
+            let mut table = PartialTable::new(lane_ctx.graph, &keys, &aggs)?;
             let mut scratch = WorkerScratch::new(&keys, &aggs, entering)?;
-            let mut filter = scan.prepare(lane_ctx)?;
-            source.for_each_batch(lane_ctx.graph, |batch| {
-                eval_grouped_batch(
+            scan.for_each_surviving_batch(lane_ctx, source, |surviving| {
+                eval_surviving_batch(
                     lane_ctx,
-                    batch,
+                    surviving,
                     scan.var_name(),
-                    &mut filter,
                     &keys,
                     &aggs,
                     &mut scratch,
@@ -534,7 +549,7 @@ pub(super) fn try_fold_zero_hop_parallel_grouped(
             })?;
             Ok(table)
         };
-        let coordinator = PartialTable::new(graph, has_keys, &aggs)?;
+        let coordinator = PartialTable::new(graph, &keys, &aggs)?;
         if let Some(merged) = parallel::run_stream_parallel(
             exec_ctx,
             &stream,
@@ -550,10 +565,58 @@ pub(super) fn try_fold_zero_hop_parallel_grouped(
         }
     };
 
+    #[cfg(test)]
+    super::kernels::kernel_engaged();
     Ok(Some(finish_grouped_table(
         graph,
         output,
         final_table,
         &ranks,
     )?))
+}
+
+/// Serial / write-overlay 0-hop grouped fold driven by ADR-0468's batch
+/// scan/filter chain (`prepare_zero_hop_batch` + `ZeroHopBatchPlan::run`,
+/// REL8-3252).
+///
+/// Serves WASM `-O2`, native serial (`RELATE_QUERY_THREADS=1`), small graphs
+/// below the parallel budget, and uncommitted write overlays while preserving
+/// `MatchOperator::BatchChain` and `ColumnZone` zone-skipping.
+pub(super) fn try_fold_zero_hop_batch_grouped(
+    graph: &ExecGraph<'_>,
+    rows: &[Row],
+    path: &PathPattern,
+    conjuncts: &[Expr],
+    output: &FoldOutput<'_>,
+    params: &BTreeMap<String, Value>,
+) -> Result<Option<FoldedReturn>> {
+    let Some(matched) = ZeroHopMatch::admit(rows, path) else {
+        return Ok(None);
+    };
+    let exec_ctx = ExecCtx::new(graph, params);
+    let Some(batch_plan) = super::batch::prepare_zero_hop_batch(exec_ctx, rows, path, conjuncts)
+    else {
+        return Ok(None);
+    };
+    let Some((keys, aggs, ranks)) = classify_grouped_output(output, matched.shape.var_opt) else {
+        return Ok(None);
+    };
+    let var_name = matched.shape.var_name();
+    let mut table = PartialTable::new(graph, &keys, &aggs)?;
+    let mut scratch = WorkerScratch::new(&keys, &aggs, matched.entering)?;
+    batch_plan.run(|surviving| {
+        eval_surviving_batch(
+            exec_ctx,
+            surviving,
+            var_name.as_deref(),
+            &keys,
+            &aggs,
+            &mut scratch,
+            &mut table,
+        )
+    })?;
+    Ok(Some(
+        finish_grouped_table(graph, output, table, &ranks)?
+            .operator(super::ladder_facts::MatchOperator::BatchChain),
+    ))
 }
