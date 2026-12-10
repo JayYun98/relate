@@ -304,6 +304,27 @@ fn select_start_plan(
     {
         StartPlan::BoundPivot(k)
     } else {
+        // When opt-in budgeted sampling is enabled (ADR-0889), do not let the
+        // static first-hop estimate un-flip the planner's sampled orientation
+        // to the opposite endpoint.
+        if k + 1 == path.nodes.len() {
+            let budget = relate_core::resolve_plan_sample_budget();
+            if budget > 0 {
+                let refs: Vec<&Expr> = conjuncts.iter().collect();
+                if let (Some(fwd), Some(rev)) = (
+                    relate_planner::PatternStats::sample_walk_work(
+                        stats, path, false, &refs, budget,
+                    ),
+                    relate_planner::PatternStats::sample_walk_work(
+                        stats, path, true, &refs, budget,
+                    ),
+                ) {
+                    if fwd <= rev {
+                        return StartPlan::IndexZero;
+                    }
+                }
+            }
+        }
         StartPlan::Cheapest(k)
     }
 }
