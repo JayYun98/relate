@@ -1,0 +1,461 @@
+{
+  "pass": true,
+  "cases": {
+    "hub": {
+      "p95_ratio_limit": 0.75,
+      "session_passes": 3,
+      "sessions": [
+        {
+          "Row": {
+            "n": 151,
+            "median_ns": 199709,
+            "p95_ns": 255459
+          },
+          "Edge": {
+            "n": 151,
+            "median_ns": 282166,
+            "p95_ns": 414875
+          },
+          "Span": {
+            "n": 151,
+            "median_ns": 85667,
+            "p95_ns": 125958
+          }
+        },
+        {
+          "Row": {
+            "n": 151,
+            "median_ns": 191042,
+            "p95_ns": 203458
+          },
+          "Edge": {
+            "n": 151,
+            "median_ns": 191958,
+            "p95_ns": 291167
+          },
+          "Span": {
+            "n": 151,
+            "median_ns": 57584,
+            "p95_ns": 107792
+          }
+        },
+        {
+          "Row": {
+            "n": 151,
+            "median_ns": 190500,
+            "p95_ns": 201708
+          },
+          "Edge": {
+            "n": 151,
+            "median_ns": 187000,
+            "p95_ns": 246542
+          },
+          "Span": {
+            "n": 151,
+            "median_ns": 55959,
+            "p95_ns": 72916
+          }
+        }
+      ],
+      "pooled": {
+        "Row": {
+          "n": 453,
+          "median_ns": 193709,
+          "p95_ns": 227500
+        },
+        "Edge": {
+          "n": 453,
+          "median_ns": 206083,
+          "p95_ns": 360209
+        },
+        "Span": {
+          "n": 453,
+          "median_ns": 58958,
+          "p95_ns": 115125
+        }
+      },
+      "p95_ratio": 0.506043956043956,
+      "pass": true
+    },
+    "large_hub": {
+      "p95_ratio_limit": 0.75,
+      "session_passes": 3,
+      "sessions": [
+        {
+          "Row": {
+            "n": 151,
+            "median_ns": 1447500,
+            "p95_ns": 2468166
+          },
+          "Edge": {
+            "n": 151,
+            "median_ns": 1303083,
+            "p95_ns": 1894916
+          },
+          "Span": {
+            "n": 151,
+            "median_ns": 429000,
+            "p95_ns": 703083
+          }
+        },
+        {
+          "Row": {
+            "n": 151,
+            "median_ns": 1097667,
+            "p95_ns": 2005583
+          },
+          "Edge": {
+            "n": 151,
+            "median_ns": 1009166,
+            "p95_ns": 1807000
+          },
+          "Span": {
+            "n": 151,
+            "median_ns": 343292,
+            "p95_ns": 708000
+          }
+        },
+        {
+          "Row": {
+            "n": 151,
+            "median_ns": 970959,
+            "p95_ns": 1318333
+          },
+          "Edge": {
+            "n": 151,
+            "median_ns": 789958,
+            "p95_ns": 1152583
+          },
+          "Span": {
+            "n": 151,
+            "median_ns": 280417,
+            "p95_ns": 383916
+          }
+        }
+      ],
+      "pooled": {
+        "Row": {
+          "n": 453,
+          "median_ns": 1124584,
+          "p95_ns": 2128833
+        },
+        "Edge": {
+          "n": 453,
+          "median_ns": 1020875,
+          "p95_ns": 1776708
+        },
+        "Span": {
+          "n": 453,
+          "median_ns": 334417,
+          "p95_ns": 669709
+        }
+      },
+      "p95_ratio": 0.31458973061766704,
+      "pass": true
+    },
+    "balanced": {
+      "p95_ratio_limit": 1.05,
+      "session_passes": 3,
+      "sessions": [
+        {
+          "Row": {
+            "n": 151,
+            "median_ns": 70583,
+            "p95_ns": 110500
+          },
+          "Edge": {
+            "n": 151,
+            "median_ns": 253167,
+            "p95_ns": 331916
+          },
+          "Span": {
+            "n": 151,
+            "median_ns": 76250,
+            "p95_ns": 106209
+          }
+        },
+        {
+          "Row": {
+            "n": 151,
+            "median_ns": 52625,
+            "p95_ns": 75458
+          },
+          "Edge": {
+            "n": 151,
+            "median_ns": 191167,
+            "p95_ns": 262250
+          },
+          "Span": {
+            "n": 151,
+            "median_ns": 52833,
+            "p95_ns": 78709
+          }
+        },
+        {
+          "Row": {
+            "n": 151,
+            "median_ns": 54375,
+            "p95_ns": 117750
+          },
+          "Edge": {
+            "n": 151,
+            "median_ns": 191250,
+            "p95_ns": 408292
+          },
+          "Span": {
+            "n": 151,
+            "median_ns": 54917,
+            "p95_ns": 118208
+          }
+        }
+      ],
+      "pooled": {
+        "Row": {
+          "n": 453,
+          "median_ns": 55958,
+          "p95_ns": 108125
+        },
+        "Edge": {
+          "n": 453,
+          "median_ns": 212333,
+          "p95_ns": 350583
+        },
+        "Span": {
+          "n": 453,
+          "median_ns": 56541,
+          "p95_ns": 107958
+        }
+      },
+      "p95_ratio": 0.9984554913294797,
+      "pass": true
+    },
+    "large_balanced": {
+      "p95_ratio_limit": 1.05,
+      "session_passes": 3,
+      "sessions": [
+        {
+          "Row": {
+            "n": 151,
+            "median_ns": 434709,
+            "p95_ns": 837166
+          },
+          "Edge": {
+            "n": 151,
+            "median_ns": 1336459,
+            "p95_ns": 1940083
+          },
+          "Span": {
+            "n": 151,
+            "median_ns": 433000,
+            "p95_ns": 813292
+          }
+        },
+        {
+          "Row": {
+            "n": 151,
+            "median_ns": 353125,
+            "p95_ns": 993125
+          },
+          "Edge": {
+            "n": 151,
+            "median_ns": 1053375,
+            "p95_ns": 2234584
+          },
+          "Span": {
+            "n": 151,
+            "median_ns": 353125,
+            "p95_ns": 974917
+          }
+        },
+        {
+          "Row": {
+            "n": 151,
+            "median_ns": 303125,
+            "p95_ns": 589042
+          },
+          "Edge": {
+            "n": 151,
+            "median_ns": 846959,
+            "p95_ns": 1448375
+          },
+          "Span": {
+            "n": 151,
+            "median_ns": 307291,
+            "p95_ns": 565875
+          }
+        }
+      ],
+      "pooled": {
+        "Row": {
+          "n": 453,
+          "median_ns": 368458,
+          "p95_ns": 858625
+        },
+        "Edge": {
+          "n": 453,
+          "median_ns": 1053542,
+          "p95_ns": 2006083
+        },
+        "Span": {
+          "n": 453,
+          "median_ns": 370542,
+          "p95_ns": 813292
+        }
+      },
+      "p95_ratio": 0.9472027951666909,
+      "pass": true
+    },
+    "low_hub": {
+      "p95_ratio_limit": 1.05,
+      "session_passes": 3,
+      "sessions": [
+        {
+          "Row": {
+            "n": 151,
+            "median_ns": 22125,
+            "p95_ns": 39584
+          },
+          "Edge": {
+            "n": 151,
+            "median_ns": 22334,
+            "p95_ns": 34459
+          },
+          "Span": {
+            "n": 151,
+            "median_ns": 20291,
+            "p95_ns": 35625
+          }
+        },
+        {
+          "Row": {
+            "n": 151,
+            "median_ns": 17167,
+            "p95_ns": 30792
+          },
+          "Edge": {
+            "n": 151,
+            "median_ns": 19167,
+            "p95_ns": 24083
+          },
+          "Span": {
+            "n": 151,
+            "median_ns": 18167,
+            "p95_ns": 27916
+          }
+        },
+        {
+          "Row": {
+            "n": 151,
+            "median_ns": 18500,
+            "p95_ns": 28250
+          },
+          "Edge": {
+            "n": 151,
+            "median_ns": 19000,
+            "p95_ns": 26458
+          },
+          "Span": {
+            "n": 151,
+            "median_ns": 17833,
+            "p95_ns": 26667
+          }
+        }
+      ],
+      "pooled": {
+        "Row": {
+          "n": 453,
+          "median_ns": 18792,
+          "p95_ns": 34291
+        },
+        "Edge": {
+          "n": 453,
+          "median_ns": 19667,
+          "p95_ns": 30750
+        },
+        "Span": {
+          "n": 453,
+          "median_ns": 18667,
+          "p95_ns": 30708
+        }
+      },
+      "p95_ratio": 0.8955119419089557,
+      "pass": true
+    },
+    "low_balanced": {
+      "p95_ratio_limit": 1.05,
+      "session_passes": 3,
+      "sessions": [
+        {
+          "Row": {
+            "n": 151,
+            "median_ns": 22000,
+            "p95_ns": 44042
+          },
+          "Edge": {
+            "n": 151,
+            "median_ns": 21292,
+            "p95_ns": 40708
+          },
+          "Span": {
+            "n": 151,
+            "median_ns": 22125,
+            "p95_ns": 44875
+          }
+        },
+        {
+          "Row": {
+            "n": 151,
+            "median_ns": 17917,
+            "p95_ns": 24667
+          },
+          "Edge": {
+            "n": 151,
+            "median_ns": 19000,
+            "p95_ns": 24750
+          },
+          "Span": {
+            "n": 151,
+            "median_ns": 17541,
+            "p95_ns": 24084
+          }
+        },
+        {
+          "Row": {
+            "n": 151,
+            "median_ns": 17917,
+            "p95_ns": 26458
+          },
+          "Edge": {
+            "n": 151,
+            "median_ns": 18625,
+            "p95_ns": 22958
+          },
+          "Span": {
+            "n": 151,
+            "median_ns": 17625,
+            "p95_ns": 24458
+          }
+        }
+      ],
+      "pooled": {
+        "Row": {
+          "n": 453,
+          "median_ns": 18959,
+          "p95_ns": 37083
+        },
+        "Edge": {
+          "n": 453,
+          "median_ns": 19417,
+          "p95_ns": 30667
+        },
+        "Span": {
+          "n": 453,
+          "median_ns": 18583,
+          "p95_ns": 32875
+        }
+      },
+      "p95_ratio": 0.8865248226950354,
+      "pass": true
+    }
+  }
+}
