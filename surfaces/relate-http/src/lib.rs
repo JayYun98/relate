@@ -29,6 +29,7 @@ pub mod framing;
 pub mod http;
 mod origin;
 mod query_api;
+mod query_trace;
 mod reply;
 mod server;
 mod stream;

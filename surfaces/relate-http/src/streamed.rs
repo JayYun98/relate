@@ -37,10 +37,12 @@ use crate::v2_envelope::streamed as envelope;
 use crate::v2_json::RowView;
 use crate::v2_json::{refuse_entities_without_element_ids, Form};
 
+pub(crate) const STREAMED_STATUS: u16 = 200;
+
 /// How a pending statement's reply left [`serve`].
 pub(crate) enum Streamed {
     /// The reply is on the wire, from the chunked head to the last chunk.
-    Done,
+    Done { query_failed: bool },
     /// The answer never reached the threshold, or failed before the head:
     /// the ordinary reply, for the caller to frame and write.
     Buffered(Reply),
@@ -241,7 +243,7 @@ impl<'a, W: Write> Gate<'a, W> {
         content_encoding::push_vary(&mut headers);
         let encoding = match write_chunked_head(
             writer,
-            200,
+            STREAMED_STATUS,
             self.head.content_type,
             headers,
             self.head.accept_encoding,
@@ -304,13 +306,14 @@ impl<'a, W: Write> Gate<'a, W> {
             (State::Streaming { mut body, .. }, result) => {
                 let tail =
                     result.and_then(|result| success_tail(&result, include_counters, media_type));
+                let query_failed = tail.is_err();
                 let members = match tail {
                     Ok(members) => members,
                     Err(error) => vec![errors_member(engine_error(&error).1)],
                 };
                 envelope::close(&mut body, &members).map_err(io::Error::from)?;
                 body.finish()?;
-                Ok(Streamed::Done)
+                Ok(Streamed::Done { query_failed })
             }
         }
     }

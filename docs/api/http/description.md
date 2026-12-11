@@ -57,3 +57,8 @@ contract, and [examples/query.md](examples/query.md) for a runnable
 walkthrough.
 
 A seek-started `MATCH` in a `queryPlan`/`profiledQueryPlan` tree nests display-only fused children — the seek step and one `Expand` per hop — marked by `FusedInto` in `arguments` (ADR-0622). They carry no per-step rows, time or memory; the parent's totals stand.
+
+To link a caller's trace to a Relate request, enable [query tracing](spec.md#query-tracing)
+and send a sampled `traceparent` with the auto-commit POST. The local collector
+receives a server span that includes writing the response. The span leaves out
+query text, inputs, and results.

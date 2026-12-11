@@ -18,6 +18,7 @@ use crate::http::{
     OriginAllowlist, ReadLimits, REJECT_DRAIN_TIMEOUT,
 };
 use crate::query_api;
+use crate::query_trace::{Exporter, QueryResponse, QuerySpan, RequestStart};
 use crate::reply::{Answer, Reply};
 use crate::stream::{self, CountedJson};
 use crate::streamed::{self, Streamed};
@@ -143,6 +144,8 @@ impl HttpConfig {
 /// config is validated once here, not per connection). Returns the typed
 /// error for an invalid config; on success it diverges by design — there is
 /// no shutdown condition, the process owns the listener's lifetime.
+/// Set `RELATE_HTTP_OTLP_ENDPOINT` to a loopback HTTP `/v1/traces` endpoint
+/// to export spans for sampled auto-commit queries.
 pub fn serve(db: Arc<Database>, listener: TcpListener, config: HttpConfig) -> io::Result<()> {
     // A directly constructed config can bypass the CLI resolver; this entry
     // returns the typed error instead of parking it in
@@ -154,12 +157,13 @@ pub fn serve(db: Arc<Database>, listener: TcpListener, config: HttpConfig) -> io
         .clone()
         .unwrap_or_else(|| Arc::new(ConnectionCap::new(config.max_connections)));
     let config = Arc::new(config);
+    let exporter = Exporter::from_env();
     serve_capped(
         listener,
         "http",
         DEFAULT_CONNECTION_STACK_BYTES,
         cap,
-        move |stream| serve_handler_validated(&db, stream, &config, &limits),
+        move |stream| serve_handler_validated(&db, stream, &config, &limits, exporter.as_ref()),
     )
 }
 
@@ -260,7 +264,7 @@ fn write_outcome(
     answer: Answer,
     encoding: ReplyEncodingPolicy,
     extension: Option<&dyn HttpExtension>,
-) -> io::Result<()> {
+) -> io::Result<QueryResponse> {
     let reply = match (answer, &encoding) {
         (
             Answer::Pending {
@@ -274,7 +278,12 @@ fn write_outcome(
             extra_headers,
             accept_encoding.as_deref(),
         )? {
-            Streamed::Done => return Ok(()),
+            Streamed::Done { query_failed } => {
+                return Ok(QueryResponse {
+                    status: streamed::STREAMED_STATUS,
+                    query_failed,
+                });
+            }
             Streamed::Buffered(buffered) => buffered,
         },
         (answer, _) => answer.materialize(),
@@ -283,7 +292,12 @@ fn write_outcome(
         Some(extension) => extension.map_reply(reply),
         None => reply,
     };
-    write_reply(writer, reply, encoding)
+    let status = reply.status;
+    write_reply(writer, reply, encoding)?;
+    Ok(QueryResponse {
+        status,
+        query_failed: status >= 400,
+    })
 }
 
 /// Write the CORS preflight answer: the body-less 204 with the allow methods
@@ -324,7 +338,7 @@ fn write_preflight(writer: &mut impl io::Write, reply_origin: Option<String>) ->
 /// visible to reads on the other.
 pub fn serve_handler(db: &Database, stream: TcpStream, config: &HttpConfig) -> io::Result<()> {
     let limits = validate_config(config)?;
-    serve_handler_validated(db, stream, config, &limits)
+    serve_handler_validated(db, stream, config, &limits, None)
 }
 
 /// [`serve_handler`] without the entry check: the product accept loop
@@ -335,6 +349,7 @@ fn serve_handler_validated(
     stream: TcpStream,
     config: &HttpConfig,
     limits: &ReadLimits,
+    exporter: Option<&Exporter>,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(config.read_timeout))?;
     stream.set_write_timeout(Some(config.write_timeout))?;
@@ -344,6 +359,7 @@ fn serve_handler_validated(
         stream,
         config,
         limits,
+        exporter,
         |stream| stream.set_read_timeout(Some(REJECT_DRAIN_TIMEOUT)),
         |remaining| arm.set_read_timeout(Some(remaining)),
     )
@@ -368,7 +384,7 @@ pub fn serve_connection<S: Read + Write + Send>(
     config: &HttpConfig,
 ) -> io::Result<()> {
     let limits = validate_config(config)?;
-    serve_stream(db, stream, config, &limits, |_| Ok(()), |_| Ok(()))
+    serve_stream(db, stream, config, &limits, None, |_| Ok(()), |_| Ok(()))
 }
 
 fn serve_stream<S: Read + Write + Send>(
@@ -376,11 +392,13 @@ fn serve_stream<S: Read + Write + Send>(
     stream: S,
     config: &HttpConfig,
     limits: &ReadLimits,
+    exporter: Option<&Exporter>,
     arm_drain: impl FnOnce(&S) -> io::Result<()>,
     mut arm_read: impl FnMut(Duration) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut reader = io::BufReader::new(stream);
-    let outcome = dispatch(db, &mut reader, config, limits, &mut arm_read)?;
+    let start = exporter.map(|_| RequestStart::now());
+    let outcome = dispatch(db, &mut reader, config, limits, &mut arm_read, start)?;
     match outcome {
         Dispatch::Silent => Ok(()),
         Dispatch::Preflight { origin } => write_preflight(reader.get_mut(), origin),
@@ -388,13 +406,18 @@ fn serve_stream<S: Read + Write + Send>(
             reply,
             encoding,
             drain,
+            trace,
         } => {
-            write_outcome(
+            let written = write_outcome(
                 reader.get_mut(),
                 reply,
                 encoding,
                 config.extension.as_deref(),
-            )?;
+            );
+            if let (Some(exporter), Some(span)) = (exporter, trace) {
+                exporter.finish(span, &written);
+            }
+            written?;
             if !matches!(drain, DrainPlan::None) {
                 arm_drain(reader.get_ref())?;
                 drain_reader(&mut reader, drain, config.max_body_bytes);
@@ -413,6 +436,7 @@ enum Dispatch {
         reply: Answer,
         encoding: ReplyEncodingPolicy,
         drain: DrainPlan,
+        trace: Option<QuerySpan>,
     },
 }
 
@@ -422,6 +446,7 @@ fn dispatch<S: Read>(
     config: &HttpConfig,
     limits: &ReadLimits,
     arm_read: &mut impl FnMut(Duration) -> io::Result<()>,
+    start: Option<RequestStart>,
 ) -> io::Result<Dispatch> {
     let extension_public = |head: &crate::http::RequestHead| {
         crate::query_api::is_discovery_probe(head)
@@ -463,6 +488,7 @@ fn dispatch<S: Read>(
     // pre-body rejection carries its parsed head, so the Origin echo and the
     // encoding negotiation read the real headers and the already-sent body is
     // drained after the answer (no RST clobbering the response).
+    let mut trace = None;
     let (mut reply, drain, encoding): (Answer, DrainPlan, ReplyEncodingPolicy) = match admitted {
         AdmissionOutcome::Closed => return Ok(Dispatch::Silent),
         AdmissionOutcome::Preflight { .. } => {
@@ -485,24 +511,24 @@ fn dispatch<S: Read>(
         }
         AdmissionOutcome::Request { request, public } => {
             let encoding = ReplyEncodingPolicy::for_head(&request.head, public);
-            (
-                query_api::handle_pending(
-                    db,
-                    &request,
-                    &config.auth,
-                    config.bolt_direct.as_deref(),
-                    &config.transactions,
-                    if public {
-                        query_api::CredentialGate::Public
-                    } else {
-                        query_api::CredentialGate::Accepted
-                    },
-                    config.extension.as_deref(),
-                    config.statement_timeout,
-                ),
-                DrainPlan::None,
-                encoding,
-            )
+            let answer = query_api::handle_pending(
+                db,
+                &request,
+                &config.auth,
+                config.bolt_direct.as_deref(),
+                &config.transactions,
+                if public {
+                    query_api::CredentialGate::Public
+                } else {
+                    query_api::CredentialGate::Accepted
+                },
+                config.extension.as_deref(),
+                config.statement_timeout,
+            );
+            if matches!(answer, Answer::Pending { .. }) {
+                trace = start.and_then(|start| start.sampled_query(&request.head));
+            }
+            (answer, DrainPlan::None, encoding)
         }
     };
     // The caller writes this reply before draining. Unread request bytes
@@ -517,6 +543,7 @@ fn dispatch<S: Read>(
         reply,
         encoding,
         drain,
+        trace,
     })
 }
 

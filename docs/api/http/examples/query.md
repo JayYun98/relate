@@ -63,3 +63,26 @@ curl -u neo4j:s3cret -X POST http://127.0.0.1:7474/db/neo4j/query/v2 \
   -d '{"statement": "RETURN uuid() AS u"}'
 # {"data":{"fields":["u"],"values":[[{"$type":"UUID","_value":"018f…"}]],…}
 ```
+
+## Trace a query
+
+Start a local OpenTelemetry Collector with the OTLP HTTP receiver listening on
+`127.0.0.1:4318` and a traces pipeline. Start Relate in another terminal:
+
+```sh
+RELATE_HTTP_OTLP_ENDPOINT=http://127.0.0.1:4318/v1/traces \
+  relate serve --database :memory: --http 7474 --auth neo4j:s3cret
+```
+
+Send an auto-commit query with a sampled parent:
+
+```sh
+curl -u neo4j:s3cret http://127.0.0.1:7474/db/neo4j/query/v2 \
+  -H 'Content-Type: application/json' \
+  -H 'traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' \
+  -d '{"statement":"RETURN 1 AS n"}'
+```
+
+The response contains `[[1]]`. In the collector, look for
+`POST /db/{databaseName}/query/v2` with trace ID
+`4bf92f3577b34da6a3ce929d0e0e4736` and parent span ID `00f067aa0ba902b7`.

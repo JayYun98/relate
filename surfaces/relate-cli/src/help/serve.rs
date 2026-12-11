@@ -40,7 +40,10 @@ const HTTP: ServeSurface = ServeSurface {
   --max-open-transactions N
                    Cap on open HTTP managed transactions. Over cap
                    is a typed 429 naming this flag. Default:
-                   RELATE_MAX_OPEN_TRANSACTIONS, else 128. 0 is unlimited",
+                   RELATE_MAX_OPEN_TRANSACTIONS, else 128. 0 is unlimited
+  RELATE_HTTP_OTLP_ENDPOINT (environment)
+                   Export sampled HTTP auto-commit query spans to
+                   http://<loopback-ip>:<port>/v1/traces. Off when unset",
 };
 
 #[cfg(feature = "mcp")]

@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use relate_test_support::loopback::{exchange, post};
 use support::serve::{
-    auth_header, free_port, graph_db, spawn_serve, spawn_serve_with, wait_for_ports, AUTH,
+    auth_header, free_port, graph_db, spawn_serve, spawn_serve_with, spawn_serve_with_env,
+    wait_for_ports, AUTH,
 };
 use support::{run_cli, tempdir, CliRunOptions};
 
@@ -565,4 +566,205 @@ fn test_mcp_stdio_serves_json_rpc_until_stdin_closes() {
     drop(stdin);
     let status = child.wait().expect("serve exits at stdin EOF");
     assert_eq!(status.code(), Some(0), "stdin EOF is a clean shutdown");
+}
+
+const OTLP_ENDPOINT_ENV: &str = "RELATE_HTTP_OTLP_ENDPOINT";
+const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+const PARENT_SPAN: &str = "00f067aa0ba902b7";
+const SAMPLED_PARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+fn wait_for_exports(sink: &relate_test_support::loopback::CaptureSink, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sink.request_count() < count {
+        assert!(Instant::now() < deadline, "received {:?}", sink.bodies());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn sampled_http_query_exports_redacted_spans_after_response_finalization() {
+    use relate_test_support::loopback::{
+        dechunk, exchange_bytes, header_value, post_with_headers, spawn_capture_server,
+        split_response,
+    };
+
+    let (sink, collector) = spawn_capture_server("200 OK", "{}");
+    let endpoint = format!("http://127.0.0.1:{collector}/v1/traces");
+    let (http, mcp) = (free_port(), free_port());
+    let child = spawn_serve_with_env(
+        ":memory:",
+        http,
+        mcp,
+        Some(AUTH),
+        &[],
+        &[(OTLP_ENDPOINT_ENV, &endpoint)],
+    );
+    wait_for_ports(&[http, mcp]);
+
+    let auth = auth_header();
+    let path = "/db/neo4j/query/v2";
+    let plain = r#"{"statement":"RETURN 1"}"#;
+    for invalid in [
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00",
+        "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+        "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    ] {
+        let headers = [("authorization", auth.as_str()), ("traceparent", invalid)];
+        assert_eq!(
+            exchange(http, post_with_headers(path, plain, &headers).as_bytes()).0,
+            200
+        );
+    }
+    let headers = [
+        ("authorization", auth.as_str()),
+        ("traceparent", SAMPLED_PARENT),
+        ("traceparent", SAMPLED_PARENT),
+    ];
+    assert_eq!(
+        exchange(http, post_with_headers(path, plain, &headers).as_bytes()).0,
+        200
+    );
+    assert_eq!(
+        exchange(http, post(path, plain, Some(&auth)).as_bytes()).0,
+        200
+    );
+    let no_auth = [("traceparent", SAMPLED_PARENT)];
+    assert_eq!(
+        exchange(http, post_with_headers(path, plain, &no_auth).as_bytes()).0,
+        401
+    );
+
+    let req = post_with_headers(
+        path,
+        r#"{"statement":"RETURN $input AS private_cypher, 'private_row' AS r","parameters":{"input":"private_parameter"}}"#,
+        &[
+            ("authorization", auth.as_str()),
+            ("traceparent", SAMPLED_PARENT),
+            ("baggage", "key=private_baggage"),
+            ("tracestate", "vendor=private_tracestate"),
+        ],
+    );
+    let (status, body) = exchange(http, req.as_bytes());
+    assert_eq!(status, 200, "{body}");
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        json["data"]["values"],
+        serde_json::json!([["private_parameter", "private_row"]])
+    );
+
+    let future = "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-03-opaque";
+    let req = post_with_headers(
+        path,
+        plain,
+        &[("authorization", &auth), ("traceparent", future)],
+    );
+    assert_eq!(exchange(http, req.as_bytes()).0, 200);
+
+    let headers = [
+        ("authorization", auth.as_str()),
+        ("traceparent", SAMPLED_PARENT),
+    ];
+    let req = post_with_headers(path, r#"{"statement":"RETURN private_error()"}"#, &headers);
+    let (status, body) = exchange(http, req.as_bytes());
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("private_error"), "{body}");
+
+    let req = post_with_headers(
+        path,
+        r#"{"statement":"UNWIND range(1, 200000) AS n RETURN n / (n - 150000) AS q"}"#,
+        &headers,
+    );
+    let (status, raw) = exchange_bytes(http, req.as_bytes());
+    assert_eq!(status, 200);
+    let (head, frames) = split_response(&raw);
+    assert_eq!(header_value(head, "transfer-encoding"), Some("chunked"));
+    assert!(frames.ends_with(b"0\r\n\r\n"));
+    let (body, _) = dechunk(frames);
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(body["data"]["values"].as_array().unwrap().len() > 10000);
+    assert!(body["errors"].is_array());
+
+    wait_for_exports(&sink, 4);
+    let payloads = sink.bodies();
+    assert_eq!(payloads.len(), 4);
+    let mut ids = std::collections::HashSet::new();
+    for (payload, (status, failed)) in
+        payloads
+            .iter()
+            .zip([(200, false), (200, false), (400, true), (200, true)])
+    {
+        assert!(!payload.contains("private_"), "{payload}");
+        assert!(!payload.contains("UNWIND"), "{payload}");
+        let json: serde_json::Value = serde_json::from_str(payload).unwrap();
+        let span = &json["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+        assert_eq!(span["name"], "POST /db/{databaseName}/query/v2");
+        assert_eq!(span["kind"], 2);
+        assert_eq!(span["traceId"], TRACE_ID);
+        assert_eq!(span["parentSpanId"], PARENT_SPAN);
+        assert_eq!(span["flags"], 0x301);
+        let span_id = span["spanId"].as_str().unwrap();
+        assert_eq!(span_id.len(), 16);
+        assert_ne!(span_id, PARENT_SPAN);
+        assert_ne!(u64::from_str_radix(span_id, 16).unwrap(), 0);
+        assert!(ids.insert(span_id.to_owned()));
+        let time = |key: &str| span[key].as_str().unwrap().parse::<u128>().unwrap();
+        assert!(time("endTimeUnixNano") > time("startTimeUnixNano"));
+        assert_eq!(span["status"]["code"], if failed { 2 } else { 0 });
+        let attrs = span["attributes"].as_array().unwrap();
+        let attr = |key: &str| attrs.iter().find(|a| a["key"] == key).map(|a| &a["value"]);
+        assert_eq!(
+            attr("http.response.status_code").unwrap()["intValue"],
+            status.to_string()
+        );
+        assert_eq!(attrs.len(), if failed { 4 } else { 3 });
+        if failed {
+            assert_eq!(attr("error.type").unwrap()["stringValue"], "query_error");
+        }
+    }
+    child.stop();
+}
+
+#[test]
+fn disabled_and_failing_otlp_collector_leave_http_queries_unchanged() {
+    use relate_test_support::loopback::{post_with_headers, spawn_capture_server};
+
+    let (sink, collector) = spawn_capture_server("503 Service Unavailable", "{}");
+    let endpoint = format!("http://127.0.0.1:{collector}/v1/traces");
+    let semantic_reply = |(status, body): (u16, String)| {
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        (status, body["data"].clone(), body["bookmarks"].clone())
+    };
+    let mut responses = Vec::new();
+    for env in [
+        ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", endpoint.as_str()),
+        (OTLP_ENDPOINT_ENV, endpoint.as_str()),
+    ] {
+        let (http, mcp) = (free_port(), free_port());
+        let child = spawn_serve_with_env(":memory:", http, mcp, Some(AUTH), &[], &[env]);
+        wait_for_ports(&[http, mcp]);
+        let req = post_with_headers(
+            "/db/neo4j/query/v2",
+            r#"{"statement":"RETURN 42 AS n"}"#,
+            &[
+                ("authorization", &auth_header()),
+                ("traceparent", SAMPLED_PARENT),
+            ],
+        );
+        let result = semantic_reply(exchange(http, req.as_bytes()));
+        assert_eq!(result.0, 200);
+        assert_eq!(result.1["values"], serde_json::json!([[42]]));
+        responses.push(result);
+        if env.0 == OTLP_ENDPOINT_ENV {
+            wait_for_exports(&sink, 1);
+            assert_eq!(
+                &semantic_reply(exchange(http, req.as_bytes())),
+                responses.last().unwrap()
+            );
+            wait_for_exports(&sink, 2);
+        }
+        child.stop();
+    }
+    assert_eq!(responses[0], responses[1]);
+    assert_eq!(sink.request_count(), 2);
 }

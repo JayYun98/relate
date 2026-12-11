@@ -13,6 +13,38 @@ refused with a **400** before any gate or body read — the HTTP/1.0 refusal is
 a parsed rejection, not an unparsable head — and is never answered with
 chunked framing (ADR-0386 §8).
 
+## Query tracing
+
+Set `RELATE_HTTP_OTLP_ENDPOINT=http://127.0.0.1:4318/v1/traces` before starting
+`relate serve --http` to send OTLP/HTTP JSON spans to a local collector. The
+endpoint must use HTTP, a numeric loopback address, an explicit nonzero port,
+and the path `/v1/traces`. Use brackets around IPv6 addresses. An unset or blank
+value disables tracing. An invalid value disables tracing and prints a startup
+warning. The exporter bypasses proxies and does not follow redirects.
+
+An admitted auto-commit POST that reaches statement execution records one server
+span if it has a valid, sampled [W3C `traceparent`](https://www.w3.org/TR/trace-context/).
+The span keeps the incoming trace ID and parent span ID and gets its own span
+ID. Missing, malformed, repeated, and unsampled headers do not produce spans.
+Managed transactions, discovery, rejected requests, and the per-connection
+embedding entry points do not produce spans.
+
+The span starts when the handler begins request admission and ends after the
+response body is written, including the final chunk for streamed replies.
+It measures server time, including reads and writes. It does not measure client
+receipt or isolate engine execution time. The span exports the route template,
+method, and the HTTP status if the response write completes. A query failure
+sets `error.type` to `query_error`, including in-band errors after a 200 header.
+A failed response write sets `error.type` to `response_write_error` without
+classifying the cause. The exporter does not send statement text, parameters,
+rows, error messages, concrete URLs, credentials, baggage, or `tracestate`.
+
+A single background worker attempts each export once with a one-second timeout.
+The queue holds 128 waiting spans and drops new spans when full. Query threads
+never wait for the collector. The worker does not retry failed sends or flush
+at process exit. This setting is independent of anonymous usage telemetry. See the
+[local tracing example](examples/query.md#trace-a-query).
+
 ## Entry points (Rust)
 
 ```rust
@@ -63,6 +95,7 @@ serve(db, listener, config)?;           // blocking accept loop (diverges)
   out-of-range deadline in a directly constructed config is returned as
   `io::ErrorKind::InvalidInput` before the loop starts; on success the
   accept loop diverges (the process owns the listener's lifetime).
+  This listener reads the [query tracing](#query-tracing) setting at startup.
 - `serve_handler(db: &Database, stream: TcpStream, config: &HttpConfig) ->
   io::Result<()>` — one plaintext connection. Validates the config on
   entry (an out-of-range deadline is `InvalidInput`), sets the per-read
