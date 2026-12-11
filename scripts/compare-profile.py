@@ -28,20 +28,42 @@ def operator(node, wire):
     return name
 
 
+def split_capture(records):
+    if len(records) == 1 and "rows" in records[0]:
+        envelope = records[0]
+        if not isinstance(envelope["rows"], list) or envelope.get("errors") or envelope.get("error"):
+            raise ValueError("expected one complete agent JSON envelope")
+        if envelope.get("truncated") or "rowCap" in envelope:
+            raise ValueError("truncated rows cannot establish result equality")
+        return envelope, envelope["rows"]
+
+    # For one CLI PROFILE, rows precede the plan, then an optional row cap
+    # marker and timing trailer. Column names in the row prefix are arbitrary.
+    last = records[-1]
+    if set(last) == {"timings", "planCache"}:
+        if not isinstance(last["timings"], dict) or not isinstance(last["planCache"], str):
+            raise ValueError("invalid timing trailer")
+        records = records[:-1]
+    if not records:
+        raise ValueError("missing terminal plan line")
+    envelope = records[-1]
+    if set(envelope) == {"rowCap"}:
+        raise ValueError("truncated rows cannot establish result equality")
+    if (set(envelope) != {"plan", "queryType", "notifications"}
+            or not isinstance(envelope["queryType"], str)
+            or not isinstance(envelope["notifications"], list)):
+        raise ValueError("expected a terminal plan line after the result rows")
+    return envelope, records[:-1]
+
+
 def read_capture(path):
-    # JSONL CLI captures consist of row objects, one plan and optional timing.
-    # A single agent capture may instead contain rows and plan in one envelope.
     records = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
     if not records or not all(isinstance(row, dict) for row in records):
         raise ValueError("expected JSONL objects")
-    if any(row.get("errors") or row.get("error") for row in records
-           if isinstance(row.get("plan"), dict) or "rows" in row or "data" in row):
-        raise ValueError("an input has an error envelope")
-    candidates = [row for row in records if isinstance(row.get("plan"), dict)]
-    if len(candidates) != 1:
-        raise ValueError("capture must contain exactly one plan")
-    envelope = candidates[0]
-    plan = envelope["plan"]
+    envelope, rows = split_capture(records)
+    plan = envelope.get("plan")
+    if not isinstance(plan, dict):
+        raise ValueError("missing plan object")
     if "schema" in plan:
         if plan["schema"] != "relate.plan/v1" or plan.get("profiled") is not True:
             raise ValueError("expected a profiled relate.plan/v1 plan")
@@ -57,18 +79,6 @@ def read_capture(path):
                     or any(has_actual(child) for child in node.get("children", [])))
         if not has_actual(root):
             raise ValueError("wire capture lacks runtime PROFILE metrics")
-    if "rows" in envelope:
-        if len(records) != 1 or not isinstance(envelope["rows"], list):
-            raise ValueError("expected one complete agent JSON envelope")
-        if envelope.get("truncated"):
-            raise ValueError("truncated rows cannot establish result equality")
-        rows = envelope["rows"]
-    elif "data" in envelope:
-        raise ValueError("use CLI JSONL or a native rows envelope")
-    else:
-        rows = [record for record in records if record is not envelope
-                and not (set(record) == {"timings", "planCache"}
-                         and isinstance(record["timings"], dict))]
     return route, root, rows
 
 
