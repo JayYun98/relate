@@ -1,6 +1,8 @@
 //! The bound-parameter view a variable-length hop bound reads
 //! (ADR-0869): what `$name` is, as far as a bound needs to know.
 
+use std::collections::BTreeMap;
+
 /// What a hop-bound parameter resolved to. The caller (the front, which owns
 /// the parameter values) maps its own value type onto this one, so the
 /// parser carries no value representation.
@@ -20,11 +22,12 @@ pub enum HopArg {
 /// The lookup a parameterized parse carries: parameter name to [`HopArg`].
 pub type HopArgs<'a> = &'a dyn Fn(&str) -> HopArg;
 
-/// A parsed statement with whether any variable-length hop bound came from a
-/// parameter: such a statement's plan depends on parameter values and must
-/// not be cached.
+/// A parsed statement and the parameter values its grammar read as hop bounds.
 #[derive(Debug)]
 pub struct ParsedStatement {
     pub statement: crate::ast::Statement,
-    pub hop_params_used: bool,
+    /// One value per name, including successful reads during lookahead. A
+    /// failed read in a discarded probe leaves `None`: the parse succeeded
+    /// but its plan cannot be keyed by resolved integers alone.
+    pub hop_bounds: Option<BTreeMap<String, u32>>,
 }

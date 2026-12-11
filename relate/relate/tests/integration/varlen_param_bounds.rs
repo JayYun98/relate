@@ -1,7 +1,6 @@
 //! A parameter as a variable-length hop bound (ADR-0869, preview
 //! `varlen-param-bounds`): the plan is the literal spelling's plan, the bound
-//! is validated like a `LIMIT` operand, and a statement carrying one never
-//! enters the plan cache.
+//! is validated like a `LIMIT` operand, and reuse requires every bound to match.
 
 use std::collections::BTreeMap;
 
@@ -11,11 +10,15 @@ use common::plan::{operators, plan};
 use common::rows::{err_text, run_with_params, scalar_one};
 use common::values::params;
 use relate::{PlanCacheOutcome, PreviewFeature, Value};
+use relate_core::ErrorKind;
 
-/// A four-node chain `(:A)-[:R]->(:B)-[:R]->(:C)-[:R]->(:D)`.
+/// A chain of five relationships starting at `(:A)`.
 fn chain() -> relate::Connection {
     let mut conn = gated_connection(&[PreviewFeature::VarlenParamBounds]);
-    common::rows::run(&mut conn, "CREATE (:A)-[:R]->(:B)-[:R]->(:C)-[:R]->(:D)");
+    common::rows::run(
+        &mut conn,
+        "CREATE (:A)-[:R]->()-[:R]->()-[:R]->()-[:R]->()-[:R]->()",
+    );
     conn
 }
 
@@ -27,7 +30,7 @@ fn reach(conn: &mut relate::Connection, bound: &str, n: Value) -> Value {
 #[test]
 fn a_parameter_bound_walks_as_far_as_the_value_says() {
     let mut conn = chain();
-    for (n, expected) in [(0, 0), (1, 1), (2, 2), (3, 3), (10, 3)] {
+    for (n, expected) in [(0, 0), (1, 1), (2, 2), (3, 3), (10, 5)] {
         assert_eq!(
             reach(&mut conn, "1..$n", Value::Int(n)),
             Value::Int(expected),
@@ -36,17 +39,30 @@ fn a_parameter_bound_walks_as_far_as_the_value_says() {
     }
     // `*$n` is exactly n hops; `*$n..` and `*..$n` fill the open end.
     assert_eq!(reach(&mut conn, "$n", Value::Int(2)), Value::Int(1));
-    assert_eq!(reach(&mut conn, "$n..", Value::Int(2)), Value::Int(2));
+    assert_eq!(reach(&mut conn, "$n..", Value::Int(2)), Value::Int(4));
     assert_eq!(reach(&mut conn, "..$n", Value::Int(2)), Value::Int(2));
 }
 
 #[test]
-fn a_two_parameter_range_resolves_both_bounds() {
+fn the_lower_and_upper_bounds_each_separate_cache_entries() {
+    use PlanCacheOutcome::{HitRawFastPath, Miss};
     let mut conn = chain();
     let query = "MATCH (:A)-[:R*$lo..$hi]->(b) RETURN count(b) AS c";
-    let both = params(&[("lo", Value::Int(2)), ("hi", Value::Int(3))]);
-    let result = run_with_params(&mut conn, query, both);
-    assert_eq!(common::rows::first_column(&result), vec![Value::Int(2)]);
+    for (lo, hi, count, outcome) in [
+        (1, 3, 3, Miss),
+        (2, 3, 2, Miss),
+        (2, 4, 3, Miss),
+        (1, 3, 3, HitRawFastPath),
+        (2, 3, 2, HitRawFastPath),
+    ] {
+        let result = run_with_params(
+            &mut conn,
+            query,
+            params(&[("lo", Value::Int(lo)), ("hi", Value::Int(hi))]),
+        );
+        assert_eq!(result.rows, vec![vec![Value::Int(count)]], "{lo}..{hi}");
+        assert_eq!(result.plan_cache(), outcome, "{lo}..{hi}");
+    }
 }
 
 /// PROFILE plan-shape (ADR-0869): the parameter and literal spellings of one
@@ -100,41 +116,134 @@ fn parameter_and_literal_bounds_share_one_plan_shape() {
 }
 
 #[test]
-fn a_statement_with_a_parameter_bound_never_enters_the_plan_cache() {
+fn repeating_a_bound_reuses_its_plan_after_an_interleaved_bound() {
+    use PlanCacheOutcome::{HitRawFastPath, Miss};
     let mut conn = chain();
     let query = "MATCH (:A)-[:R*1..$n]->(b) RETURN count(b) AS c";
-    // Same text, different bounds: every run compiles fresh and answers for
-    // its own bound — a cached plan would serve the first bound to the rest.
-    for (n, expected) in [(1, 1), (3, 3), (1, 1), (2, 2)] {
+    for (n, outcome) in [
+        (2, Miss),
+        (2, HitRawFastPath),
+        (5, Miss),
+        (2, HitRawFastPath),
+    ] {
         let result = run_with_params(&mut conn, query, params(&[("n", Value::Int(n))]));
-        assert_eq!(result.plan_cache(), PlanCacheOutcome::Miss, "n = {n}");
-        assert_eq!(
-            common::rows::first_column(&result),
-            vec![Value::Int(expected)],
-            "n = {n}"
-        );
+        assert_eq!(result.rows, vec![vec![Value::Int(n)]], "n = {n}");
+        assert_eq!(result.plan_cache(), outcome, "n = {n}");
+        if outcome == HitRawFastPath {
+            assert_eq!(result.lex_parse_ms(), 0.0);
+        }
     }
+}
+
+#[test]
+fn template_hits_keep_caller_params_and_extracted_literals_separate_from_bounds() {
+    use PlanCacheOutcome::{Bypassed, HitRawFastPath, HitTemplate, Miss};
+    let mut conn = chain();
+    let literal = "MATCH (:A)-[:R*1..2]->(b) RETURN count(b) AS c, $n AS n, $tag AS tag, 7 AS v";
+    let first = "MATCH (:A)-[:R*1..$n]->(b) RETURN count(b) AS c, $n AS n, $tag AS tag, 7 AS v";
+    let second = "MATCH (:A)-[:R*1..$n]->(b) RETURN count(b) AS c, $n AS n, $tag AS tag, 8 AS v";
+    for (query, tag, literal_value, outcome) in [
+        (literal, 70, 7, Miss),
+        (first, 71, 7, Miss),
+        (second, 72, 8, HitTemplate),
+        (second, 73, 8, HitRawFastPath),
+        (second, 74, 8, Bypassed),
+        (literal, 75, 7, HitRawFastPath),
+    ] {
+        let mut args = params(&[("n", Value::Int(2)), ("tag", Value::Int(tag))]);
+        if outcome == Bypassed {
+            args.insert("__AUTO_INT_0__".into(), Value::Int(999));
+        }
+        let result = run_with_params(&mut conn, query, args);
+        assert_eq!(
+            result.rows,
+            vec![vec![
+                Value::Int(2),
+                Value::Int(2),
+                Value::Int(tag),
+                Value::Int(literal_value)
+            ]],
+        );
+        assert_eq!(result.plan_cache(), outcome);
+    }
+}
+
+#[test]
+fn a_schema_change_replans_each_bound_variant_from_its_own_query() {
+    use PlanCacheOutcome::{HitRawFastPath, Miss, Replan};
+    let mut conn = chain();
+    let query = "MATCH (:A)-[:R*1..$n]->(b) RETURN count(b) AS c";
+    let run = |conn: &mut relate::Connection, n, outcome| {
+        let result = run_with_params(conn, query, params(&[("n", Value::Int(n))]));
+        assert_eq!(result.plan_cache(), outcome, "n = {n}");
+        assert_eq!(result.rows, vec![vec![Value::Int(n)]]);
+    };
+    run(&mut conn, 2, Miss);
+    run(&mut conn, 5, Miss);
+
+    common::rows::run(&mut conn, "CREATE RANGE INDEX a_id FOR (a:A) ON (a.id)");
+    run(&mut conn, 2, Replan);
+    run(&mut conn, 2, HitRawFastPath);
+    run(&mut conn, 5, Replan);
+    run(&mut conn, 5, HitRawFastPath);
+}
+
+#[test]
+fn bound_variants_share_the_normal_cache_capacity() {
+    let mut conn = chain();
+    let query = "MATCH (:A)-[:R*1..$n]->(b) RETURN count(b) AS c";
+    let mut run = |n| run_with_params(&mut conn, query, params(&[("n", Value::Int(n))]));
+    for n in 1..=17 {
+        let result = run(n);
+        assert_eq!(result.plan_cache(), PlanCacheOutcome::Miss);
+        assert_eq!(result.rows, vec![vec![Value::Int(n.min(5))]]);
+    }
+    assert_eq!(run(17).plan_cache(), PlanCacheOutcome::HitRawFastPath);
+    assert_eq!(run(1).plan_cache(), PlanCacheOutcome::Miss);
+}
+
+fn assert_syntax_kind(error: &relate::Error, kind: ErrorKind) {
+    assert!(
+        matches!(error.unlocated(), relate::Error::Syntax(detail)
+            if detail.split_once(": ").is_some_and(|(actual, _)| actual == kind.as_str())),
+        "expected {kind:?}, got {error}"
+    );
 }
 
 #[test]
 fn an_unusable_bound_is_a_typed_error_before_any_traversal() {
     let mut conn = chain();
     let query = "MATCH (:A)-[:R*1..$n]->(b) RETURN count(b) AS c";
-    for (n, needle) in [
-        (Value::Null, "InvalidArgumentType"),
-        (Value::Int(-1), "NegativeIntegerArgument"),
-        (Value::Float(1.5), "InvalidArgumentType"),
-        (Value::String("3".into()), "InvalidArgumentType"),
-        (Value::Bool(true), "InvalidArgumentType"),
-        (Value::Int(i64::from(u32::MAX) + 1), "IntegerOverflow"),
-        // Above the traversal-depth cap, the error an equal literal gets.
-        (Value::Int(1_000_000), "TraversalDepthExceeded"),
+    let good = params(&[("n", Value::Int(2))]);
+    run_with_params(&mut conn, query, good.clone());
+    assert_eq!(
+        run_with_params(&mut conn, query, good.clone()).plan_cache(),
+        PlanCacheOutcome::HitRawFastPath,
+    );
+    for (n, kind) in [
+        (Value::Null, ErrorKind::InvalidArgumentType),
+        (Value::Int(-1), ErrorKind::NegativeIntegerArgument),
+        (Value::Float(2.0), ErrorKind::InvalidArgumentType),
+        (Value::String("2".into()), ErrorKind::InvalidArgumentType),
+        (Value::Bool(true), ErrorKind::InvalidArgumentType),
+        (
+            Value::Int(i64::from(u32::MAX) + 1),
+            ErrorKind::IntegerOverflow,
+        ),
+        (Value::Int(1_000_000), ErrorKind::TraversalDepthExceeded),
     ] {
-        let rendered = err_text(conn.query_with_params(query, params(&[("n", n.clone())])));
-        assert!(rendered.contains(needle), "{n:?}: {rendered}");
+        for spelling in [query.to_owned(), format!("/* same template */ {query}")] {
+            let error = conn
+                .query_with_params(&spelling, params(&[("n", n.clone())]))
+                .unwrap_err();
+            assert_syntax_kind(&error, kind);
+        }
     }
-    let rendered = err_text(conn.query(query));
-    assert!(rendered.contains("ParameterMissing"), "{rendered}");
+    assert_syntax_kind(&conn.query(query).unwrap_err(), ErrorKind::ParameterMissing);
+    assert_eq!(
+        run_with_params(&mut conn, query, good).plan_cache(),
+        PlanCacheOutcome::HitRawFastPath
+    );
 }
 
 #[test]

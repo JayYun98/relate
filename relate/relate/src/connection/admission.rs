@@ -25,7 +25,7 @@ use super::cache::{CacheHit, CacheUse, InsertSeed, Lookup, PlanMemory};
 use super::Connection;
 use crate::gate::ResultStamp;
 use crate::plan_bytes::plan_bytes;
-use crate::plan_cache::{HitPayload, MAX_CACHED_STATEMENT_BYTES};
+use crate::plan_cache::{HitPayload, PlanKey, MAX_CACHED_STATEMENT_BYTES};
 use crate::{Result, Value};
 
 /// What [`Connection::admit_statement`] resolves: the parsed preamble
@@ -41,11 +41,6 @@ use crate::{Result, Value};
 /// the EXPLAIN render), and the complete split is constructed only at the
 /// stamping tail, where the result header takes it.
 pub(super) struct Admission {
-    /// A variable-length hop bound was read from a bound parameter
-    /// (ADR-0869): the compiled plan holds that value, so it never
-    /// inserts into the plan cache — a hit would serve another statement's
-    /// bound. Beside the dynamic-operand exclusion, which it mirrors.
-    pub(super) plan_depends_on_params: bool,
     /// ADR-0221: one measurement around the whole statement body —
     /// parse, plan, gates, dispatch — stamped onto every result.
     pub(super) started: Instant,
@@ -90,13 +85,13 @@ pub(super) struct Admission {
     /// reservation, when the ceiling has room.
     pub(super) memory: PlanMemory,
     /// The cache entry this plan was served from (ADR-0687 decision 6):
-    /// the template key the statement's execution records its plan grade
+    /// the key the statement's execution records its plan grade
     /// against, read after the run so no cache lock spans it. The fold is
     /// identity-checked against this admission's own `logical` `Arc`, so a
     /// re-plan landing in between cannot receive the superseded plan's
     /// reading. `None` on every uncached path — a plan the cache never
     /// served has no entry to grade.
-    pub(super) cache_template: Option<Arc<str>>,
+    pub(super) cache_key: Option<PlanKey>,
     /// The statement's authored spellings (ADR-0718), one per extracted
     /// literal, empty on every original-text compile (such a plan never
     /// carries a placeholder — the reserved-prefix caller check excludes
@@ -296,7 +291,7 @@ impl Connection {
             stamp,
             effective,
             outcome,
-            template,
+            key,
         } = self.admit_from_cache(
             cypher,
             hit.handles,
@@ -337,7 +332,6 @@ impl Connection {
                 preamble: PreambleMode::Execute,
                 logical: plan,
                 stamp,
-                plan_depends_on_params: false,
             },
             crate::phase_timing::AdmissionTiming {
                 parse,
@@ -351,7 +345,7 @@ impl Connection {
             },
             Some(effective),
             PlanMemory::Cached,
-            Some(template),
+            Some(key),
             spellings,
         )))
     }
@@ -405,7 +399,6 @@ impl Connection {
                         preamble: compiled.preamble,
                         logical: Arc::clone(&compiled.logical),
                         stamp: compiled.stamp,
-                        plan_depends_on_params: compiled.plan_depends_on_params,
                     },
                     crate::phase_timing::AdmissionTiming {
                         parse: compiled.parse,
@@ -450,7 +443,6 @@ impl Connection {
                 preamble: mode,
                 logical,
                 stamp,
-                plan_depends_on_params: parsed.hop_params_used,
             },
             crate::phase_timing::AdmissionTiming {
                 parse,
@@ -578,7 +570,7 @@ fn stage_admission(
     timing: crate::phase_timing::AdmissionTiming,
     effective: Option<BTreeMap<String, Value>>,
     memory: PlanMemory,
-    cache_template: Option<Arc<str>>,
+    cache_key: Option<PlanKey>,
     spellings: Arc<relate_parser::AuthoredSpellings>,
 ) -> Admission {
     Admission {
@@ -588,11 +580,10 @@ fn stage_admission(
         admin: is_database_admin_command(&staged.logical),
         logical: staged.logical,
         stamp: staged.stamp,
-        plan_depends_on_params: staged.plan_depends_on_params,
         timing,
         effective,
         memory,
-        cache_template,
+        cache_key,
         spellings,
     }
 }
@@ -607,8 +598,6 @@ struct StagedPlan {
     preamble: PreambleMode,
     logical: Arc<LogicalPlan>,
     stamp: ResultStamp,
-    /// A hop bound was read from a bound parameter (ADR-0869).
-    plan_depends_on_params: bool,
 }
 
 /// ADR-0503's insert eligibility, read from the finished admission — the
@@ -629,14 +618,11 @@ struct StagedPlan {
 /// bound *values* at lowering time (LABS-709, with a content half an empty
 /// or null-byte name beyond its type half), and a hit skips lowering, so
 /// caching it would let a later statement's values escape that admission
-/// check. Such statements stay uncached, never silently unvalidated. A plan
-/// that read a variable-length hop bound from a bound parameter
-/// (ADR-0869) never inserts either: the bound is folded into the plan.
+/// check. Such statements stay uncached, never silently unvalidated.
 pub(super) fn cache_insert_eligible(admission: &Admission, cypher: &str) -> bool {
     admission.preamble == PreambleMode::Execute
         && cypher.len() <= MAX_CACHED_STATEMENT_BYTES
         && admission.stamp.qtype == QueryType::Read
         && !admission.stamp.write_route
         && !plan_contains_dynamic_operands(&admission.logical)
-        && !admission.plan_depends_on_params
 }

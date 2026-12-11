@@ -15,6 +15,7 @@ use relate_ir::{
 use relate_names::{SmallName, Token, TokenId};
 use relate_planner::LogicalPlan;
 
+use crate::plan_cache::PlanKey;
 use crate::plan_footprint::{PlanFootprint, SeekRecord};
 
 /// Heap overhead charged for one visited clause or expression node.
@@ -23,7 +24,7 @@ const NODE_BYTES: u64 = 64;
 /// Logical bytes of one cache entry: template, lowered query, plan, raw
 /// text, extracted values, and the plan's token footprint.
 pub(crate) fn entry_bytes(
-    template: &str,
+    key: &PlanKey,
     query: &Query,
     plan: &LogicalPlan,
     text: &str,
@@ -31,7 +32,7 @@ pub(crate) fn entry_bytes(
     spellings: &[relate_parser::AuthoredSpelling],
     footprint: &PlanFootprint,
 ) -> u64 {
-    str_logical_bytes(template)
+    key.logical_bytes()
         .saturating_add(query_bytes(query))
         .saturating_add(plan_bytes(plan))
         .saturating_add(str_logical_bytes(text))
@@ -346,8 +347,9 @@ mod tests {
     fn entry_bytes_charges_the_footprint() {
         let query = relate_front::parse_and_lower("RETURN 1 AS one").unwrap();
         let plan = relate_planner::plan(query.clone(), &mut |_| false).unwrap();
+        let key = PlanKey::new("t".into(), Default::default());
         let bare = entry_bytes(
-            "t",
+            &key,
             &query,
             &plan,
             "RETURN 1 AS one",
@@ -370,7 +372,7 @@ mod tests {
             buckets: Vec::new(),
             absent: false,
         };
-        let charged = entry_bytes("t", &query, &plan, "RETURN 1 AS one", &[], &[], &footprint);
+        let charged = entry_bytes(&key, &query, &plan, "RETURN 1 AS one", &[], &[], &footprint);
         assert_eq!(
             charged - bare,
             2 * std::mem::size_of::<(TokenId, Option<u64>)>() as u64

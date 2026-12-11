@@ -6,13 +6,13 @@
 use super::*;
 
 /// Inject one grade reading on the front entry (ADR-0687 decision 6): the
-/// seam's address is the entry's template and its plan identity, so both are
+/// seam's address is the entry's key and its plan identity, so both are
 /// read from the entry itself — a test never fabricates either half.
 fn grade_front(db: &Database, reads: f64) {
     let mut cache = crate::plan_cache::lock(&db.inner);
-    let template = cache.front_template().expect("one entry");
+    let key = cache.front_key().expect("one entry");
     let plan = cache.front_plan().expect("one entry");
-    cache.record_grade(&template, &plan, reads);
+    cache.record_grade(&key, &plan, reads);
 }
 
 /// ADR-0687: the compiled entry carries the plan's token footprint — the
@@ -177,12 +177,12 @@ fn a_degraded_grade_replans_a_dirty_entry_and_a_congruent_one_serves() {
         c.query(&statement).unwrap().plan_cache()
     };
     assert_eq!(read(&mut c, 1), crate::PlanCacheOutcome::Miss);
-    let template = crate::plan_cache::lock(&db.inner)
-        .front_template()
+    let key = crate::plan_cache::lock(&db.inner)
+        .front_key()
         .expect("one entry");
     grade_front(&db, 4.0);
     grade_front(&db, 4.0);
-    crate::plan_cache::lock(&db.inner).mark_dirty(&template, db.inner.stats_generation.current());
+    crate::plan_cache::lock(&db.inner).mark_dirty(&key, db.inner.stats_generation.current());
     assert_eq!(
         read(&mut c, 2),
         crate::PlanCacheOutcome::HitTemplate,

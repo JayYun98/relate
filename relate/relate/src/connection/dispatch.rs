@@ -329,9 +329,8 @@ impl Connection {
             timing,
             effective,
             memory,
-            cache_template,
+            cache_key,
             spellings,
-            plan_depends_on_params: _,
         } = admission;
         let params = effective.as_ref().unwrap_or(budget_params);
         // LABS-1120: the admission's timing facts ride as the one carrier
@@ -406,9 +405,7 @@ impl Connection {
         // its entry — one named seam, like the stages around it. The probe
         // spans the dispatch alone; the fold waits for the statement's final
         // outcome at the end of the epilogue.
-        let grade_probe = cache_template
-            .is_some()
-            .then(relate_executor::GradeProbe::begin);
+        let grade_probe = cache_key.is_some().then(relate_executor::GradeProbe::begin);
         let mut outcome = self.dispatch(logical, params, parse_plan_ns, cypher, token, ctx, stream);
         // `commit_write` reserves returned rows before it appends to the
         // WAL, so an auto-commit write's result is exempt from the charge
@@ -463,12 +460,7 @@ impl Connection {
         // nothing, and the write is keyed on the admitted plan's identity,
         // so a re-plan landing after the lookup cannot absorb a superseded
         // plan's reading.
-        self.grade_served_execution(
-            cache_template.as_deref(),
-            &admitted_plan,
-            grade_probe,
-            &outcome,
-        );
+        self.grade_served_execution(cache_key.as_ref(), &admitted_plan, grade_probe, &outcome);
         outcome
     }
 
@@ -484,19 +476,19 @@ impl Connection {
     /// reading.
     fn grade_served_execution(
         &self,
-        cache_template: Option<&str>,
+        cache_key: Option<&crate::plan_cache::PlanKey>,
         admitted_plan: &Arc<LogicalPlan>,
         probe: Option<relate_executor::GradeProbe>,
         outcome: &QueryOutcome,
     ) {
-        let (Some(template), Some(probe)) = (cache_template, probe) else {
+        let (Some(key), Some(probe)) = (cache_key, probe) else {
             return;
         };
         let reads = probe.finish();
         if outcome.staged_failure().is_some() || outcome.result.is_err() {
             return;
         }
-        crate::plan_cache::lock(&self.inner).record_grade(template, admitted_plan, reads as f64);
+        crate::plan_cache::lock(&self.inner).record_grade(key, admitted_plan, reads as f64);
     }
 
     /// The normal statement dispatch: explicit-transaction overlay,

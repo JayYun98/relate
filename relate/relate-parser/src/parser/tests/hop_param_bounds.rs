@@ -39,33 +39,45 @@ fn parse(src: &str, n: HopArg) -> Result<ParsedStatement, crate::ParseError> {
 
 #[test]
 fn a_parameter_bound_parses_to_the_literal_spellings_tree() {
-    for (parameter, literal) in [
+    for (parameter, literal, expected) in [
         (
             "MATCH (a)-[:R*1..$n]->(b) RETURN b",
             "MATCH (a)-[:R*1..3]->(b) RETURN b",
+            &[("n", 3)][..],
         ),
         (
             "MATCH (a)-[:R*$n]->(b) RETURN b",
             "MATCH (a)-[:R*3]->(b) RETURN b",
+            &[("n", 3)][..],
         ),
         (
             "MATCH (a)-[:R*$n..]->(b) RETURN b",
             "MATCH (a)-[:R*3..]->(b) RETURN b",
+            &[("n", 3)][..],
         ),
         (
             "MATCH (a)-[:R*..$n]->(b) RETURN b",
             "MATCH (a)-[:R*..3]->(b) RETURN b",
+            &[("n", 3)][..],
         ),
         (
             "MATCH (a)-[:R*$lo..$hi]->(b) RETURN b",
             "MATCH (a)-[:R*2..3]->(b) RETURN b",
+            &[("lo", 2), ("hi", 3)][..],
         ),
     ] {
         let ParsedStatement {
             statement: stmt,
-            hop_params_used: used,
+            hop_bounds: reads,
         } = parse(parameter, HopArg::Int(3)).expect(parameter);
-        assert!(used, "{parameter}");
+        assert_eq!(
+            reads.unwrap(),
+            expected
+                .iter()
+                .map(|&(name, bound)| (name.to_owned(), bound))
+                .collect(),
+            "{parameter}"
+        );
         let literal_stmt = parse_with_options(literal, on()).expect(literal);
         assert_eq!(bounds(&stmt), bounds(&literal_stmt), "{parameter}");
     }
@@ -73,10 +85,10 @@ fn a_parameter_bound_parses_to_the_literal_spellings_tree() {
 
 #[test]
 fn a_literal_bound_reports_no_parameter_use() {
-    let used = parse("MATCH (a)-[:R*1..3]->(b) RETURN b", HopArg::Int(3))
+    let reads = parse("MATCH (a)-[:R*1..3]->(b) RETURN b", HopArg::Int(3))
         .unwrap()
-        .hop_params_used;
-    assert!(!used);
+        .hop_bounds;
+    assert!(reads.unwrap().is_empty());
 }
 
 #[test]
@@ -105,13 +117,13 @@ fn the_opt_in_off_keeps_the_floor_reading() {
     // the front refuses; the parser itself neither resolves nor rejects it.
     let ParsedStatement {
         statement: stmt,
-        hop_params_used: used,
+        hop_bounds: reads,
     } = parse_with_hop_args(
         "MATCH (a)-[:R*1..$n]->(b) RETURN b",
         ParseOptions::default(),
         &|_| HopArg::Int(3),
     )
     .unwrap();
-    assert!(!used);
+    assert!(reads.unwrap().is_empty());
     assert_eq!(bounds(&stmt), (Some(1), None));
 }

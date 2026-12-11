@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::ast::*;
 use crate::error::{ParseError, ParseResult, SUPPORTED_CYPHER_VERSION};
 use crate::lexer::tokenize_with_options;
@@ -113,7 +115,7 @@ pub fn parse_with_options(
 /// variable-length hop bound written as a parameter (`*1..$n`, gated by
 /// `varlen-param-bounds`, ADR-0869) resolves to its integer while the AST is
 /// built: everything downstream sees the literal spelling's tree. The result
-/// also says whether any bound came from a parameter ([`ParsedStatement`]).
+/// also records the bounds read from parameters ([`ParsedStatement`]).
 pub fn parse_with_hop_args<'a>(
     input: &'a str,
     options: crate::lexer::ParseOptions,
@@ -124,7 +126,7 @@ pub fn parse_with_hop_args<'a>(
     let statement = parser.parse()?;
     Ok(ParsedStatement {
         statement,
-        hop_params_used: parser.hop_param_used,
+        hop_bounds: parser.hop_bounds,
     })
 }
 
@@ -358,10 +360,9 @@ struct Parser<'a> {
     /// The statement's bound parameters as far as a variable-length hop
     /// bound needs them (ADR-0869): `None` outside the parameterized entry.
     hop_args: Option<HopArgs<'a>>,
-    /// Whether any hop bound was read from a parameter, so the caller can
-    /// keep a statement whose plan depends on parameter values out of the
-    /// plan cache.
-    hop_param_used: bool,
+    /// Reads survive speculative rollback: their values also determine
+    /// which grammar branch succeeds.
+    hop_bounds: Option<BTreeMap<String, u32>>,
     /// Whether token offsets are statement positions, so expression nodes
     /// carry spans (ADR-0800). `false` only for an interpolation embed's
     /// fragment, lexed apart from the statement with its escapes resolved:
@@ -507,7 +508,7 @@ impl<'a> Parser<'a> {
             pattern_element_depth: 0,
             options,
             hop_args: None,
-            hop_param_used: false,
+            hop_bounds: Some(BTreeMap::new()),
             spans: true,
         })
     }

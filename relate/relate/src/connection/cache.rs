@@ -20,7 +20,7 @@ use relate_planner::LogicalPlan;
 use super::Connection;
 use crate::gate::ResultStamp;
 use crate::plan_bytes::entry_bytes;
-use crate::plan_cache::{EntryHandles, HitPayload};
+use crate::plan_cache::{EntryHandles, HitPayload, PlanKey};
 use crate::token_budget::PlanHold;
 use crate::{Result, Value};
 
@@ -92,14 +92,14 @@ pub(super) struct InsertSeed {
 /// its stamp, the already-built effective parameter map — the caller
 /// merges nothing, clones nothing — the hit's plan-cache outcome
 /// (LABS-1120: which stage served, and whether admission re-planned), and
-/// the entry's template, the key the execution's plan grade is recorded
+/// the key the execution's plan grade is recorded
 /// against (ADR-0687 decision 6).
 pub(super) struct CacheHit {
     pub(super) plan: Arc<LogicalPlan>,
     pub(super) stamp: ResultStamp,
     pub(super) effective: BTreeMap<String, Value>,
     pub(super) outcome: crate::PlanCacheOutcome,
-    pub(super) template: Arc<str>,
+    pub(super) key: PlanKey,
 }
 
 /// How the plan about to run is charged against the workspace pool.
@@ -158,7 +158,7 @@ enum HitAdmission {
 impl Connection {
     /// The plan-cache lookup stages (ADR-0503): stage 1 — the raw string
     /// against each entry's last raw hit, no normalizer pass; stage 2 —
-    /// the auto-parameterized template, the real key, from the
+    /// the auto-parameterized template, from the
     /// lexer-level normalizer. Both run without the publication guard —
     /// only the footprint and epoch check of stage 3 needs it, and only a
     /// hit pays for it — and each lock section is a short data operation:
@@ -190,13 +190,15 @@ impl Connection {
             // the bypass answer — one home, ahead of the guard above
             // only in position, never in effect (both return `Skip`).
             CacheUse::Bypass => Lookup::Skip,
-            CacheUse::RawProbe => self.raw_lookup(cypher).map_or(Lookup::Skip, Lookup::Hit),
+            CacheUse::RawProbe => self
+                .raw_lookup(cypher, params)
+                .map_or(Lookup::Skip, Lookup::Hit),
             CacheUse::Query => {
                 // Stage 1: the raw string.
-                if let Some(raw) = self.raw_lookup(cypher) {
+                if let Some(raw) = self.raw_lookup(cypher, params) {
                     return Lookup::Hit(raw);
                 }
-                self.lookup_template(cypher, preview)
+                self.lookup_template(cypher, params, preview)
             }
         }
     }
@@ -204,12 +206,17 @@ impl Connection {
     /// Stage 1 of the cache lookup: the raw string against each entry's
     /// last raw text — the one spelling of the raw lookup, shared by the
     /// query path and the probe's raw-only resolution (ADR-0663).
-    fn raw_lookup(&self, cypher: &str) -> Option<crate::plan_cache::HitPayload> {
-        crate::plan_cache::lock(&self.inner).lookup_raw(cypher)
+    fn raw_lookup(&self, cypher: &str, params: &BTreeMap<String, Value>) -> Option<HitPayload> {
+        crate::plan_cache::lock(&self.inner).lookup_raw(cypher, params)
     }
 
     /// Stage 2 of the cache lookup: the auto-parameterized template.
-    fn lookup_template(&self, cypher: &str, preview: relate_core::PreviewFeatures) -> Lookup {
+    fn lookup_template(
+        &self,
+        cypher: &str,
+        params: &BTreeMap<String, Value>,
+        preview: relate_core::PreviewFeatures,
+    ) -> Lookup {
         // Stage 2: the template, normalized without any lock held. The
         // participation rule (the reserved-prefix caller check above) is
         // decided here and only here — the front's normalize is a pure
@@ -232,7 +239,7 @@ impl Connection {
         let Some(values) = crate::plan_cache::engine_values(normalized.values) else {
             return Lookup::Skip;
         };
-        match crate::plan_cache::lock(&self.inner).find_template(&normalized.template) {
+        match crate::plan_cache::lock(&self.inner).find_template(&normalized.template, params) {
             Some(handles) => Lookup::Hit(HitPayload {
                 handles,
                 values: Arc::new(values),
@@ -289,7 +296,7 @@ impl Connection {
         let key_stats_epoch_now = self.inner.graph.key_stats_epoch();
         let stats_fresh = handles.key_stats_fresh(key_stats_epoch_now);
         let EntryHandles {
-            template,
+            key,
             query,
             mut plan,
             footprint,
@@ -364,13 +371,13 @@ impl Connection {
                 // The plan still serves and is clean: re-stamp the entry
                 // at the current generation. The recorded numbers stay the
                 // plan-time ones, so gradual drift accumulates.
-                crate::plan_cache::lock(&self.inner).restamp(&template, current);
+                crate::plan_cache::lock(&self.inner).restamp(&key, current);
             }
             HitAdmission::MarkDirty => {
                 // The drift reached the threshold: the plan still serves,
                 // and the dirty mark is what the plan grade re-plans on
                 // (ADR-0687 decisions 5-6).
-                crate::plan_cache::lock(&self.inner).mark_dirty(&template, current);
+                crate::plan_cache::lock(&self.inner).mark_dirty(&key, current);
             }
             HitAdmission::Replan => {
                 // Rebuild from the carried AST against fresh stats; the
@@ -400,7 +407,7 @@ impl Connection {
                 let footprint =
                     Arc::new(self.footprint_under_guard(&replanned, &effective, pricing));
                 crate::plan_cache::lock(&self.inner).update_plan(
-                    &template,
+                    &key,
                     Arc::clone(&replanned),
                     footprint,
                     // The stamps read before the re-plan, so a commit or a
@@ -419,18 +426,18 @@ impl Connection {
         // helper is idempotent — a stage-1 hit's entry already carries
         // exactly this text and these values, so its re-record is a
         // compare-and-skip, never an allocation.
-        crate::plan_cache::lock(&self.inner).note_raw(&template, cypher, values, spellings);
+        crate::plan_cache::lock(&self.inner).note_raw(&key, cypher, values, spellings);
         let stamp = self.gates_classify_under_guard(&plan, &effective)?;
         // The effective map rides out with the plan: the caller merges
         // nothing, clones nothing — the one derivation happened here. The
-        // template rides out too: the execution that follows records its
+        // key rides out too: the execution that follows records its
         // plan grade against this entry (ADR-0687 decision 6).
         Ok(CacheHit {
             plan,
             stamp,
             effective,
             outcome,
-            template,
+            key,
         })
     }
 
@@ -464,6 +471,16 @@ impl Connection {
         else {
             return Ok(None);
         };
+        // A synthetic literal must never stand in for a caller's bound.
+        // Require all parser reads, including speculative ones, to come
+        // from the caller map (which cannot contain auto parameter names).
+        let Some(bounds) = parsed.hop_bounds else {
+            return Ok(None);
+        };
+        let key = PlanKey::new(template.into(), bounds);
+        if !key.matches_params(params) {
+            return Ok(None);
+        }
         let parse = parse_started.elapsed();
         let plan_started = Instant::now();
         let _read = self.inner.read_guard()?;
@@ -495,7 +512,7 @@ impl Connection {
         // starts the grade over — ADR-0687 decision 6: the first graded
         // execution records the baseline).
         let handles = EntryHandles {
-            template: template.into(),
+            key,
             query: Arc::new(parsed.query),
             plan: Arc::new(plan),
             footprint,
@@ -506,7 +523,7 @@ impl Connection {
             churn: crate::plan_cache::ValueChurn::default(),
         };
         let bytes = entry_bytes(
-            &handles.template,
+            &handles.key,
             &handles.query,
             &handles.plan,
             cypher,
@@ -521,7 +538,6 @@ impl Connection {
             parse,
             plan: plan_dur,
             stages: parsed.stages,
-            plan_depends_on_params: parsed.hop_params_used,
             effective,
             pending: PendingCache {
                 handles,
@@ -579,9 +595,6 @@ pub(super) struct ParameterizedCompile {
     /// The rewritten statement's PARSE fine sub-split (LABS-1120) — the
     /// compile's own parse, riding like the coarse durations do.
     pub(super) stages: relate_front::ParseStages,
-    /// A hop bound was read from a parameter (ADR-0869): the plan holds
-    /// that value, so it never inserts.
-    pub(super) plan_depends_on_params: bool,
     pub(super) effective: BTreeMap<String, Value>,
     pub(super) pending: PendingCache,
 }

@@ -55,12 +55,28 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn resolve_hop_parameter(&mut self, tok: &Token<'a>, what: &str) -> ParseResult<u32> {
+        let result = self.read_hop_parameter(tok, what);
+        match result {
+            Ok(value) => {
+                if let Some(bounds) = &mut self.hop_bounds {
+                    let name = tok.literal.as_ref();
+                    if !bounds.contains_key(name) {
+                        bounds.insert(name.to_owned(), value);
+                    }
+                }
+            }
+            Err(_) => self.hop_bounds = None,
+        }
+        result
+    }
+
     /// Resolve a parameter bound from the statement's bound parameters, with
     /// the class the same value gets as a `LIMIT` operand: unbound is
     /// `ParameterMissing`, a non-integer (NULL included) `InvalidArgumentType`,
     /// a negative `NegativeIntegerArgument`, one past the literal range
     /// `IntegerOverflow`.
-    fn resolve_hop_parameter(&mut self, tok: &Token<'a>, what: &str) -> ParseResult<u32> {
+    fn read_hop_parameter(&self, tok: &Token<'a>, what: &str) -> ParseResult<u32> {
         let name = tok.literal.as_ref();
         let Some(args) = self.hop_args else {
             return Err(self
@@ -99,7 +115,6 @@ impl<'a> Parser<'a> {
                     .with_detail("InvalidArgumentType"))
             }
         };
-        self.hop_param_used = true;
         if value < 0 {
             return Err(self
                 .error_at_token(

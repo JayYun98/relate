@@ -1,8 +1,8 @@
 //! The per-store plan cache (ADR-0503): at most [`PLAN_CACHE_CAPACITY`]
-//! template-keyed entries, most-recent-first, shared by every connection
-//! of one store through `Shared`.
+//! entries keyed by template and resolved hop bounds, most-recent-first,
+//! shared by every connection of one store through `Shared`.
 //!
-//! Each entry is one auto-parameterized template: the lowered AST of the
+//! Each entry holds the lowered AST of the
 //! rewritten statement (literals as `$__AUTO_*__` parameters), the plan
 //! compiled from it, the plan's **token footprint** — the store tokens it
 //! reads and the counts it was priced at (ADR-0687) — the **stats
@@ -32,9 +32,11 @@
 //! last raw statement text that hit it plus that text's extracted values,
 //! so an exact retry resolves without the normalizer pass.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, MutexGuard};
 
+use relate_core::str_logical_bytes;
 use relate_ir::Query;
 use relate_parser::NormalizedValue;
 use relate_planner::LogicalPlan;
@@ -120,10 +122,41 @@ pub(crate) const PLAN_CACHE_CAPACITY: usize = 16;
 /// re-record enforce it.
 pub(crate) const MAX_CACHED_STATEMENT_BYTES: usize = 64 * 1024;
 
-/// One cached template.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlanKey {
+    template: Arc<str>,
+    hop_bounds: Option<Arc<[(String, u32)]>>,
+}
+
+impl PlanKey {
+    pub(crate) fn new(template: Arc<str>, hop_bounds: BTreeMap<String, u32>) -> Self {
+        Self {
+            template,
+            hop_bounds: (!hop_bounds.is_empty()).then(|| Arc::from_iter(hop_bounds)),
+        }
+    }
+
+    pub(crate) fn matches_params(&self, params: &BTreeMap<String, Value>) -> bool {
+        self.hop_bounds.as_deref().unwrap_or_default().iter().all(|(name, bound)| {
+            matches!(params.get(name), Some(Value::Int(current)) if *current == i64::from(*bound))
+        })
+    }
+
+    pub(crate) fn logical_bytes(&self) -> u64 {
+        self.hop_bounds.as_deref().unwrap_or_default().iter().fold(
+            str_logical_bytes(&self.template),
+            |bytes, (name, _)| {
+                bytes
+                    .saturating_add(str_logical_bytes(name))
+                    .saturating_add(std::mem::size_of::<(String, u32)>() as u64)
+            },
+        )
+    }
+}
+
+/// One cached template and bound combination.
 pub(crate) struct PlanCacheEntry {
-    /// The entry's shared handles (ADR-0503) — its template (the real
-    /// key; the raw string is only the fast path), the lowered AST the
+    /// The entry's shared handles (ADR-0503) — its key, the lowered AST the
     /// re-plan rebuilds from (the replan clones the AST itself, once, on
     /// the re-plan path only), the plan compiled from that AST, the
     /// plan's token footprint, the stamps it was compiled at and its plan
@@ -175,7 +208,7 @@ pub(crate) struct RawStatement {
 /// the entry's presence).
 #[derive(Clone, Debug)]
 pub(crate) struct EntryHandles {
-    pub(crate) template: Arc<str>,
+    pub(crate) key: PlanKey,
     pub(crate) query: Arc<Query>,
     pub(crate) plan: Arc<LogicalPlan>,
     /// The tokens the plan reads and the counts it was planned against
@@ -377,12 +410,9 @@ pub(crate) struct PlanCache {
 }
 
 impl PlanCache {
-    /// The entry position a template occupies, or `None` — the one
-    /// spelling of the template-key lookup every method below consults.
-    fn position_of(&self, template: &str) -> Option<usize> {
-        self.entries
-            .iter()
-            .position(|e| e.handles.template.as_ref() == template)
+    /// Find a specific entry for updates after admission.
+    fn position_of(&self, key: &PlanKey) -> Option<usize> {
+        self.entries.iter().position(|e| &e.handles.key == key)
     }
 
     /// Move the entry at `index` to the front — the one LRU touch.
@@ -392,12 +422,15 @@ impl PlanCache {
     }
 
     /// The raw-string fast path: the entry whose last raw text is exactly
-    /// `cypher`, moved to the front. No normalizer pass runs.
-    pub(crate) fn lookup_raw(&mut self, cypher: &str) -> Option<HitPayload> {
-        let index = self
-            .entries
-            .iter()
-            .position(|entry| entry.raw.text.as_ref() == cypher)?;
+    /// `cypher` and whose bounds match, moved to the front.
+    pub(crate) fn lookup_raw(
+        &mut self,
+        cypher: &str,
+        params: &BTreeMap<String, Value>,
+    ) -> Option<HitPayload> {
+        let index = self.entries.iter().position(|entry| {
+            entry.raw.text.as_ref() == cypher && entry.handles.key.matches_params(params)
+        })?;
         let handles = self.entries[index].handles();
         let values = Arc::clone(&self.entries[index].raw.values);
         let spellings = Arc::clone(&self.entries[index].raw.spellings);
@@ -411,12 +444,19 @@ impl PlanCache {
         Some(hit)
     }
 
-    /// The template's entry handles, moved to the front: a stage-2 hit
-    /// hands the entry's own shared template (with its plan, AST,
+    /// The matching entry's handles, moved to the front: a stage-2 hit
+    /// hands the entry's own key (with its plan, AST,
     /// footprint and stamps) out as pointer clones — the freshly
     /// normalized template string is dropped, never copied into the hit.
-    pub(crate) fn find_template(&mut self, template: &str) -> Option<EntryHandles> {
-        let index = self.position_of(template)?;
+    pub(crate) fn find_template(
+        &mut self,
+        template: &str,
+        params: &BTreeMap<String, Value>,
+    ) -> Option<EntryHandles> {
+        let index = self.entries.iter().position(|entry| {
+            entry.handles.key.template.as_ref() == template
+                && entry.handles.key.matches_params(params)
+        })?;
         let handles = self.entries[index].handles();
         self.touch_at(index);
         Some(handles)
@@ -433,17 +473,17 @@ impl PlanCache {
     /// in between (the next miss re-inserts it).
     pub(crate) fn update_plan(
         &mut self,
-        template: &str,
+        key: &PlanKey,
         plan: Arc<LogicalPlan>,
         footprint: Arc<PlanFootprint>,
         stamps: PlanStamps,
         key_stats_epoch: Option<u64>,
         churn: ValueChurn,
     ) {
-        if let Some(index) = self.position_of(template) {
+        if let Some(index) = self.position_of(key) {
             let entry = &mut self.entries[index];
             let logical = entry_bytes(
-                &entry.handles.template,
+                &entry.handles.key,
                 &entry.handles.query,
                 &plan,
                 &entry.raw.text,
@@ -471,8 +511,8 @@ impl PlanCache {
     /// threshold (ADR-0687 decision 5): it serves at the current
     /// generation, and its dirty mark stands as it was. A no-op when the
     /// template was evicted in between.
-    pub(crate) fn restamp(&mut self, template: &str, generation: u64) {
-        if let Some(index) = self.position_of(template) {
+    pub(crate) fn restamp(&mut self, key: &PlanKey, generation: u64) {
+        if let Some(index) = self.position_of(key) {
             self.entries[index].handles.stamps.generation = generation;
         }
     }
@@ -481,8 +521,8 @@ impl PlanCache {
     /// (ADR-0687 decisions 5-6), re-stamping it at the current generation:
     /// the plan keeps serving, and the plan grade decides the later
     /// re-plan. A no-op when the template was evicted in between.
-    pub(crate) fn mark_dirty(&mut self, template: &str, generation: u64) {
-        if let Some(index) = self.position_of(template) {
+    pub(crate) fn mark_dirty(&mut self, key: &PlanKey, generation: u64) {
+        if let Some(index) = self.position_of(key) {
             let entry = &mut self.entries[index];
             entry.handles.stamps.generation = generation;
             entry.handles.dirty = true;
@@ -497,8 +537,8 @@ impl PlanCache {
     /// the template was evicted in between, and a *dropped* reading when a
     /// re-plan landed — the fresh entry starts over, and the superseded
     /// plan's measurement is not its work.
-    pub(crate) fn record_grade(&mut self, template: &str, plan: &Arc<LogicalPlan>, reads: f64) {
-        let Some(index) = self.position_of(template) else {
+    pub(crate) fn record_grade(&mut self, key: &PlanKey, plan: &Arc<LogicalPlan>, reads: f64) {
+        let Some(index) = self.position_of(key) else {
             return;
         };
         let entry = &mut self.entries[index];
@@ -516,7 +556,7 @@ impl PlanCache {
     /// slice is cloned into the entry.
     pub(crate) fn note_raw(
         &mut self,
-        template: &str,
+        key: &PlanKey,
         text: &str,
         values: &[(String, Value)],
         spellings: &relate_parser::AuthoredSpellings,
@@ -530,7 +570,7 @@ impl PlanCache {
         if text.len() > MAX_CACHED_STATEMENT_BYTES {
             return;
         }
-        if let Some(index) = self.position_of(template) {
+        if let Some(index) = self.position_of(key) {
             let entry = &mut self.entries[index];
             if entry.raw.text.as_ref() == text
                 && entry.raw.values.as_slice() == values
@@ -539,7 +579,7 @@ impl PlanCache {
                 return;
             }
             let logical = entry_bytes(
-                &entry.handles.template,
+                &entry.handles.key,
                 &entry.handles.query,
                 &entry.handles.plan,
                 text,
@@ -562,12 +602,11 @@ impl PlanCache {
         }
     }
 
-    /// Insert an entry: replace the same template's entry if present,
+    /// Insert an entry: replace the same key if present,
     /// otherwise push the front and evict the least-recently-used beyond
     /// [`PLAN_CACHE_CAPACITY`].
     pub(crate) fn insert(&mut self, entry: PlanCacheEntry) {
-        self.entries
-            .retain(|e| e.handles.template.as_ref() != entry.handles.template.as_ref());
+        self.entries.retain(|e| e.handles.key != entry.handles.key);
         self.entries.insert(0, entry);
         while self.entries.len() > PLAN_CACHE_CAPACITY {
             self.entries.pop();
@@ -613,13 +652,11 @@ impl PlanCache {
             .map(|entry| entry.handles.stamps.generation)
     }
 
-    /// The most recently used entry's template (tests): one half of the
+    /// The most recently used entry's key (tests): one half of the
     /// grade seam's (`record_grade`) address.
     #[cfg(test)]
-    pub(crate) fn front_template(&self) -> Option<Arc<str>> {
-        self.entries
-            .first()
-            .map(|entry| Arc::clone(&entry.handles.template))
+    pub(crate) fn front_key(&self) -> Option<PlanKey> {
+        self.entries.first().map(|entry| entry.handles.key.clone())
     }
 
     /// The most recently used entry's plan, as the `Arc` identity the grade
