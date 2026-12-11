@@ -36,6 +36,40 @@ fn follow_applies_commits_and_keeps_an_open_snapshot() {
 }
 
 #[test]
+fn follow_bookmark_is_ready_only_after_plan_invalidation() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let writer = Database::open_with(uri, writable()).unwrap();
+    writer.checkpoint().unwrap();
+    let follower = Database::open_with(uri, following()).unwrap();
+    let generation = follower.inner.stats_generation.current();
+    let token_changes = follower.inner.lock_token_changes();
+    let bookmark = writer
+        .connect()
+        .unwrap()
+        .query("CREATE (:NewLabel)")
+        .unwrap()
+        .bookmark
+        .unwrap();
+    let sequence = crate::bookmark_sequence(&bookmark).unwrap();
+
+    // Replay advances the generation before it records the changed tokens.
+    // Hold that table to observe the gap without timing a follower poll.
+    let started = Instant::now();
+    while follower.inner.stats_generation.current() == generation {
+        assert!(started.elapsed() < Duration::from_secs(3));
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(follower.try_pin_follow_commit(sequence).unwrap().is_none());
+    drop(token_changes);
+    while follower.try_pin_follow_commit(sequence).unwrap().is_none() {
+        assert!(started.elapsed() < Duration::from_secs(3));
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(count(&follower, "NewLabel"), 1);
+}
+
+#[test]
 fn follow_caught_up_through_checkpoint_does_not_reload() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");

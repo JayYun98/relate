@@ -4,6 +4,8 @@ mod binding;
 mod checkpoint;
 mod clone;
 mod commit;
+#[doc(hidden)]
+pub use commit::bookmark_sequence;
 mod commit_timing;
 mod committed;
 mod connection;

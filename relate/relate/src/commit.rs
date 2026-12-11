@@ -52,11 +52,15 @@ const BOOKMARK_PREFIX: &str = "relate:";
 
 /// The commit sequence `n` of an ADR-0310 bookmark string — the decoder
 /// beside [`bookmark_string`]'s one encoder; `None` for anything that is not
-/// exactly `relate:<n>`. Tests compare the parsed sequences, never the
-/// strings (`relate:10` sorts before `relate:9`).
-#[cfg(test)]
-pub(crate) fn bookmark_sequence(bookmark: &str) -> Option<u64> {
-    bookmark.strip_prefix(BOOKMARK_PREFIX)?.parse().ok()
+/// a canonical token with a positive, non-reserved sequence. The token
+/// carries no store identity.
+#[doc(hidden)]
+pub fn bookmark_sequence(bookmark: &str) -> Option<u64> {
+    let digits = bookmark.strip_prefix(BOOKMARK_PREFIX)?;
+    if !matches!(digits.as_bytes().first(), Some(b'1'..=b'9')) {
+        return None;
+    }
+    digits.parse().ok().filter(|&sequence| sequence != u64::MAX)
 }
 
 /// Auto-commit write entry point. ADR-0209: eligible global bulk writes

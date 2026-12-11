@@ -66,6 +66,12 @@ nothing to pull — are protocol breaches that close the connection with
 `Neo.ClientError.Request.Invalid` (ADR-0314). See the
 [query-type example](examples/query_type.md).
 
+A Bolt listener on a native WAL follower can opt into waiting for a
+bookmark before an auto-commit read. Use this when a client writes to
+one process and then reads from another process following that same
+store. The follower returns a bounded failure if it cannot see the
+commit in time. See the [follower example](examples/follower_bookmarks.md).
+
 Compatibility with the latest Neo4j is probed, not assumed: a boltkit
 wire probe and a one-time neo4rs 0.9.0-rc.10 driver probe compared
 every driver-visible behavior against **Neo4j 2026.09.0 (Community) at

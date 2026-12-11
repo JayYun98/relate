@@ -1,15 +1,14 @@
 //! Tail a native WAL and reload when a checkpoint leaves a gap (ADR-0137).
 
-use std::sync::{Arc, Weak};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, TryLockError, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use relate_storage::{published_checkpoint_lsn, WalCatchUp};
 
 use crate::checkpoint::{self, begin_reload_swap};
-#[cfg(test)]
-use crate::Database;
-use crate::{Result, Shared, ThreadStop};
+use crate::{Database, Error, Result, Shared, ThreadStop};
 
 #[cfg(test)]
 #[derive(Default)]
@@ -54,6 +53,37 @@ const PIN_WAIT: Duration = Duration::from_millis(1);
 const PIN_STALL_AFTER: u32 = 2;
 #[cfg(not(test))]
 const PIN_STALL_AFTER: u32 = 5_000;
+
+impl Database {
+    /// Try to pin the installed native follower graph at or beyond the published
+    /// commit sequence. `None` means behind or a publication swap in progress;
+    /// no guard or pin escapes that branch. Hold the returned pin until the
+    /// statement has taken its own snapshot, then drop it.
+    #[doc(hidden)]
+    pub fn try_pin_follow_commit(&self, sequence: u64) -> Result<Option<impl Sized + '_>> {
+        if !self.is_follower() || !self.is_read_only() {
+            return Err(Error::semantic(
+                "bookmark admission requires a read-only WAL follower",
+            ));
+        }
+        let shared = &self.inner;
+        shared.check_healthy()?;
+        if shared.safe_ts.load(Ordering::Acquire) < sequence {
+            return Ok(None);
+        }
+        let _read = match shared.publication.try_read() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Poisoned(err)) => return Err(err.into()),
+        };
+        shared.check_healthy()?;
+        // Reload can lower the horizon between the first load and the guard.
+        if shared.safe_ts.load(Ordering::Acquire) < sequence {
+            return Ok(None);
+        }
+        shared.graph.pin_now().map(Some)
+    }
+}
 
 /// The follower's test gate under its poison-recovery lock — the one
 /// acquire every consumer shares (the follower's poll/apply/reload hooks

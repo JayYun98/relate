@@ -125,7 +125,11 @@ const BOLT: ServeSurface = ServeSurface {
                    Opt-in cap on concurrent WebSocket sessions.
                    Default: RELATE_WS_MAX_CONNECTIONS, else unlimited —
                    bulk data transfers legitimately run many sessions. The
-                   process-wide --max-connections cap still applies"),
+                   process-wide --max-connections cap still applies
+  RELATE_BOLT_BOOKMARK_TIMEOUT_MS (environment)
+                   With --bolt and --read-only=live, wait up to this many
+                   milliseconds for same-store RUN bookmarks (1-30000).
+                   Unset or 0 keeps accepting bookmarks without waiting."),
 };
 
 /// The surfaces compiled into this build, in help order.

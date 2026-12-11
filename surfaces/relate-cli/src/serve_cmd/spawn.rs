@@ -74,6 +74,7 @@ pub(super) struct BoltSurface {
     pub(super) port: u16,
     pub(super) listener: TcpListener,
     pub(super) identity: String,
+    pub(super) follower_bookmarks: Option<relate_bolt::protocol::FollowerBookmarks>,
 }
 
 /// Spawn the HTTP Query API v2 surface on its own thread: the startup
@@ -206,6 +207,7 @@ pub(super) fn spawn_bolt(
         port,
         listener,
         identity,
+        follower_bookmarks,
     } = surface;
     crate::print_notice(format_args!("Bolt enabled on {}.", endpoint(host, port)));
     let transport = relate_bolt::transport::Transport::loopback_embedded(
@@ -218,6 +220,7 @@ pub(super) fn spawn_bolt(
     let bolt_config = relate_bolt::protocol::ConnConfig {
         auth: std::sync::Arc::new(auth.clone()),
         server_identity: identity,
+        follower_bookmarks,
         limits: relate_bolt::protocol::ConnLimits {
             timeout: admission.statement_timeout,
             ..Default::default()

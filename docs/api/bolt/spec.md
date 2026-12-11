@@ -48,7 +48,7 @@ shares one `Arc<Database>`), not `serve`, which opens a store itself.
 | Message | Support |
 | --- | --- |
 | HELLO | The extra map must carry a string `user_agent`; a HELLO without one is rejected before any auth check, at either version (see [HELLO](#hello-adr-0293-adr-0312-adr-0313)). At 4.4 the auth token rides in the HELLO map, per [Authentication](#authentication-adr-0126). SUCCESS metadata: `server` (the agent string — default `"Relate/<version>"` single-sourced from the crate's `CARGO_PKG_VERSION`, overridable with `--identity`/`RELATE_IDENTITY`, ADR-0293), `connection_id` (`conn-N`, unique per listener — required by the Java driver's HelloResponseHandler) and `hints: {"connection.recv_timeout_seconds": 120}` (ADR-0312), plus `patch_bolt: ["utc"]` when the extra's `patch_bolt` asks for the utc patch (see [patch_bolt utc](#patch_bolt-utc-adr-0329)). At 5.4 (ADR-0484) the HELLO does not authenticate: a `bolt_agent` map of string keys and string values is required beside `user_agent`, the auth fields (`scheme`/`principal`/`credentials`) and `patch_bolt` are silently ignored — no acknowledgment key — the hints add `telemetry.enabled: false`, and the session stays in the AUTHENTICATION state until LOGON opens it; the notifications filter keys are accepted in the extra there (see [Notifications](#notifications-adr-0363)). |
-| RUN | `RUN cypher [params] [extra]` then `PULL`/`DISCARD`. The statement field is required: a RUN whose first field is absent or not a string answers FAILURE `Neo.ClientError.Request.Invalid` (`missing RUN statement …` / `unsupported request value for statement: <kind> …`) and enters the failed state (ADR-0342). The extra's `db` selects the namespace for that auto-commit query (ADR-0117 §7); see [Namespace selection](#namespace-selection-adr-0117). The extra's `bookmarks` are accepted and ignored (ADR-0310). The extra's `tx_timeout` (integer milliseconds) is the statement's time budget ([Timeouts](#timeouts-adr-0110-adr-0141), ADR-0692). The extra's `mode` (`"r"`/`"w"`) is the statement's access mode ([Access mode](#access-mode-adr-0742), ADR-0742). Parameter values are decoded per [Parameter value decoding](#parameter-value-decoding-adr-0177). The RUN SUCCESS carries `fields` (the result column names), `columnTypes` (the per-column type names, a Relate extension key; see [Column types](#column-types-adr-0224)), `t_first` (whole milliseconds until the buffered result was available) and, inside an explicit transaction, `qid` (ADR-0311). An `EXPLAIN`/`PROFILE` statement's structured plan rides the **final PULL SUCCESS** instead — Neo4j's placement, so strict clients (cypher-shell) read it (see [Structured plan](#structured-plan-adr-0344-0345-adr-0357)) — and so do the statement's `notifications` when it has any (see [Notifications](#notifications-adr-0363)). See [Results and summaries](#results-and-summaries-adr-0309-adr-0311). |
+| RUN | `RUN cypher [params] [extra]` then `PULL`/`DISCARD`. The statement field is required: a RUN whose first field is absent or not a string answers FAILURE `Neo.ClientError.Request.Invalid` (`missing RUN statement …` / `unsupported request value for statement: <kind> …`) and enters the failed state (ADR-0342). The extra's `db` selects the namespace for that auto-commit query (ADR-0117 §7); see [Namespace selection](#namespace-selection-adr-0117). The extra's `bookmarks` are accepted and ignored by default; a native WAL follower can opt into [enforcement](#bookmarks-adr-0310). The extra's `tx_timeout` (integer milliseconds) is the statement's time budget ([Timeouts](#timeouts-adr-0110-adr-0141), ADR-0692). The extra's `mode` (`"r"`/`"w"`) is the statement's access mode ([Access mode](#access-mode-adr-0742), ADR-0742). Parameter values are decoded per [Parameter value decoding](#parameter-value-decoding-adr-0177). The RUN SUCCESS carries `fields` (the result column names), `columnTypes` (the per-column type names, a Relate extension key; see [Column types](#column-types-adr-0224)), `t_first` (whole milliseconds until the buffered result was available) and, inside an explicit transaction, `qid` (ADR-0311). An `EXPLAIN`/`PROFILE` statement's structured plan rides the **final PULL SUCCESS** instead — Neo4j's placement, so strict clients (cypher-shell) read it (see [Structured plan](#structured-plan-adr-0344-0345-adr-0357)) — and so do the statement's `notifications` when it has any (see [Notifications](#notifications-adr-0363)). See [Results and summaries](#results-and-summaries-adr-0309-adr-0311). |
 | PULL | `PULL {n, qid}` returns at most `n` buffered RECORD(s) of the result `qid` addresses (`n = -1` drains; `qid` absent or `-1` is the most recent RUN's result). A `n` or `qid` that is present but malformed — not an Int, or an `n` outside `-1` and the non-negative Ints — is a FAILURE `Neo.ClientError.Request.Invalid` and the failed state (ADR-0342); the `-1` defaults apply only when the key is absent, so a present out-of-range `n` (e.g. `-5`) fails instead of draining. A page that leaves records answers exactly `{has_more: true}`; the PULL that takes the last record answers the [ending summary](#results-and-summaries-adr-0309-adr-0311), which carries the `EXPLAIN`/`PROFILE` plan under `plan`/`profile` (ADR-0357, Neo4j's placement) and the statement's `notifications` when it has any (ADR-0363). |
 | DISCARD | `DISCARD {n, qid}` drops at most `n` rows of the addressed result (`n = -1` drops the rest) and answers like PULL: `{has_more: true}` while rows remain, else the ending summary — with the same `plan`/`profile` pair (ADR-0357) and `notifications` list (ADR-0363). A malformed `n` or `qid` is the same FAILURE as PULL (ADR-0342). |
 | RESET | Clears failed state (rolling back an open transaction first) and drops every open result. A failed rollback is a FAILURE — the failed state stays set, so a retrying RESET gets another attempt; it is never reported as a clean reset. A RESET pipelined behind other messages interrupts them: see [RESET priority](#reset-priority-adr-0317). |
@@ -1340,11 +1340,39 @@ bookmark sorts with commits made through any other writer. Nothing
 committed, nothing fabricated: a read, a write that changed nothing, and
 an `EXPLAIN` end without a bookmark, and the COMMIT of a transaction that
 wrote nothing answers `{}`. Inside an explicit transaction no PULL or
-DISCARD SUCCESS carries a bookmark; ROLLBACK SUCCESS is `{}`. Bookmarks a
-client sends in the BEGIN or RUN `bookmarks` list are accepted and ignored:
-this is one embedded store, and every committed transaction is visible to
-the next statement on any connection, so every bookmark is already
-satisfied.
+DISCARD SUCCESS carries a bookmark; ROLLBACK SUCCESS is `{}`. Incoming
+bookmarks are accepted and ignored by default, including on BEGIN and on
+RUN inside an explicit transaction.
+
+For `relate serve --bolt PORT --read-only=live`, set
+`RELATE_BOLT_BOOKMARK_TIMEOUT_MS` to an integer from 1 through 30000 to
+enforce bookmarks on auto-commit RUN against the native follower. Unset,
+blank, or 0 leaves enforcement off. An invalid value fails startup when
+starting that Bolt follower. Embedded Bolt servers can set
+`ConnConfig::follower_bookmarks` with
+`FollowerBookmarks::from_millis(ms)`; its clones share the cancellation
+signal set by `shutdown()`.
+
+An absent or empty list incurs no wait. For a nonempty list the server
+validates each canonical `relate:<n>` string (decimal sequence from 1 to
+`u64::MAX - 1`, without signs or leading zeros) and waits for the
+maximum numeric sequence before staging the query or opening its
+snapshot. Malformed lists or entries fail RUN with
+`Neo.ClientError.Transaction.InvalidBookmark`. The wait ends at the
+smallest of the configured bookmark budget, the effective RUN budget
+(if finite), and the connection's keep-alive interval. A RUN that
+cannot reach the sequence within that budget fails with
+`Neo.TransientError.Transaction.BookmarkTimeout`. A finite RUN budget
+is reduced by time spent waiting. A follower error is returned as an
+engine FAILURE, and shutdown closes a connection that is still waiting.
+A FAILURE leaves the connection in its usual failed state until RESET.
+
+Only pass bookmarks from the writer of the same native store history.
+The token has no store identifier or proof of origin: a well-formed
+sequence from another store can fit the local horizon. This is a wait
+for the applied commit sequence of the shared native WAL; it does not
+add cross-store routing or change crash recovery or durability.
+See the [native follower example](examples/follower_bookmarks.md).
 
 ### Access mode (ADR-0742)
 

@@ -56,7 +56,9 @@ imported by copying it to `<dir>/graph.json` before opening.
   `relate serve --read-only` (or `--read-only=live` to keep showing the
   writer's commits) on the same directory (ADR-0306): the serve takes no writer lease,
   so the writer keeps writing, and every write through the served surfaces
-  fails.
+  fails. For a Bolt follower, set `RELATE_BOLT_BOOKMARK_TIMEOUT_MS` to wait
+  for same-store bookmarks before an auto-commit RUN. This lets a read
+  wait for the writer's commit instead of reading an older snapshot.
 - Inside one process, use transactions (`.begin` / `.commit` /
   `.rollback`) to make a group of writes atomic; `.rollback` discards them.
 

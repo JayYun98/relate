@@ -83,7 +83,10 @@ codecs use `Graph::checkpoint_theater_for_write` and `restore_checkpoint_theater
 to round-trip known metadata and exact legacy-unknown definitions. Legacy GraphData import uses
 `restore_legacy_enforced_constraints` when an older JSON constraint supplies
 an enforced label. See the
-[compiled pinned-read example](examples/pinned_read.md). Direct storage WAL
+[compiled pinned-read example](examples/pinned_read.md). A native Bolt follower
+also uses an engine pin to keep the graph in place between observing a
+[bookmark's applied sequence](../bolt/spec.md#bookmarks-adr-0310) and staging
+the query. Direct storage WAL
 handles also fence further writes and recycling after a physical write, sync
 or rotation error.
 Bounded preflight proofs let group commit validate and encode each candidate

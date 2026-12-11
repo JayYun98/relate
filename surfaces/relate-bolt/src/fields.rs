@@ -28,6 +28,30 @@ fn extra<'a>(fields: &'a [Pack], index: usize, key: &str) -> Option<&'a Pack> {
     fields.get(index).and_then(|extra| extra.get(key))
 }
 
+/// The highest sequence in a native follower RUN's bookmark list.
+pub(crate) fn follower_bookmark(
+    fields: &[Pack],
+    index: usize,
+) -> Result<Option<u64>, &'static str> {
+    let Some(value) = extra(fields, index, "bookmarks") else {
+        return Ok(None);
+    };
+    let Pack::List(bookmarks) = value else {
+        return Err("bookmarks must be a list of same-store relate:<n> strings");
+    };
+    bookmarks
+        .iter()
+        .try_fold(None, |highest: Option<u64>, value| {
+            let sequence = value
+                .as_str()
+                .and_then(relate::bookmark_sequence)
+                .ok_or("expected a canonical same-store bookmark (relate:<n>)")?;
+            Ok(Some(
+                highest.map_or(sequence, |highest| highest.max(sequence)),
+            ))
+        })
+}
+
 /// The string value of `key`: absent, `null`, not a string and the empty
 /// string all mean `None` (ADR-0342).
 pub(crate) fn extra_str<'a>(fields: &'a [Pack], index: usize, key: &str) -> Option<&'a str> {

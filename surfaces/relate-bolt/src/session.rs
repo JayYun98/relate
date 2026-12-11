@@ -11,7 +11,7 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
-use relate::{Connection, Value};
+use relate::{Connection, Database, Value};
 
 use crate::auth::AuthConfig;
 use crate::dialect::Dialect;
@@ -20,9 +20,10 @@ use crate::failures::{
     FAILED_HELLO_DELAY_MS, REQUEST_INVALID_CODE, UNAUTHORIZED_CODE,
 };
 use crate::fields::{
-    bolt_agent_is_string_map, db_name, extra_str, illegal_value_for_field, patch_names,
-    ConsumeRequest, NotificationConfig, RunRequest,
+    bolt_agent_is_string_map, db_name, extra_str, follower_bookmark, illegal_value_for_field,
+    patch_names, ConsumeRequest, NotificationConfig, RunRequest,
 };
+use crate::follower_bookmarks::{WaitError, INVALID_CODE, TIMEOUT_CODE};
 use crate::keepalive::with_keep_alive;
 use crate::packstream::{chunk_message, encode, encode_error, DecodeLimit, Pack};
 use crate::patches::BoltPatches;
@@ -88,6 +89,7 @@ enum Gate {
 /// validated HELLO's patches (ADR-0329, ADR-0484) — and the notifications
 /// filter its 5.2 keys configure (ADR-0484 decision 8).
 pub(crate) struct Session {
+    db: Arc<Database>,
     /// The engine connection; `None` exactly while a streamed result's
     /// worker holds it (ADR-0682, `session_stream.rs`) — read through
     /// [`Self::conn`], which takes it back.
@@ -128,8 +130,14 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn new(conn: Connection, config: &ConnConfig, version: BoltVersion) -> Self {
+    pub(crate) fn new(
+        db: Arc<Database>,
+        conn: Connection,
+        config: &ConnConfig,
+        version: BoltVersion,
+    ) -> Self {
         Self {
+            db,
             conn: Some(conn),
             pipelined: false,
             // With AuthConfig::None every 4.4 connection starts open;
@@ -616,19 +624,50 @@ impl Session {
         // ADR-0117 §7: an auto-commit RUN selects its namespace per request
         // from the extra's `db` (no carry-over). Inside an explicit
         // transaction RUN carries no `db` and keeps the namespace chosen at
-        // BEGIN. The extra's `bookmarks` are accepted and ignored
-        // (ADR-0310).
+        // BEGIN.
         if let Err(e) = apply_extra_db(self.conn(), fields, 2) {
             return self.fail_engine(stream, &e);
         }
-        // ADR-0692: each statement its own clock. ADR-0742: the mode arms
-        // the engine's plan gate, which refuses a store-writing statement
-        // under `Read` before any work is done.
-        self.arm_statement(statement, &config.limits.timeout);
+        let mut limit = config.limits.timeout.resolve(statement.timeout);
+        let follower = config
+            .follower_bookmarks
+            .as_ref()
+            .filter(|_| !in_transaction && self.db.is_follower() && self.db.is_read_only())
+            .map(|policy| (policy, Arc::clone(&self.db)));
+        let mut bookmark_pin = None;
+        if let Some((policy, db)) = &follower {
+            let sequence = match follower_bookmark(fields, 2) {
+                Ok(sequence) => sequence,
+                Err(message) => return self.fail_with_code(stream, INVALID_CODE, message),
+            };
+            if let Some(sequence) = sequence {
+                match policy.wait(db, sequence, limit, config.limits.keep_alive_interval) {
+                    Ok((pin, remaining)) => {
+                        bookmark_pin = Some(pin);
+                        limit = remaining;
+                    }
+                    Err(WaitError::Shutdown) => return Ok(Flow::Close),
+                    Err(WaitError::Engine(error)) => return self.fail_engine(stream, &error),
+                    Err(WaitError::Timeout(budget)) => {
+                        return self.fail_with_code(
+                            stream,
+                            TIMEOUT_CODE,
+                            &format!(
+                                "follower did not apply bookmark within {} ms",
+                                budget.as_millis()
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        self.arm_statement(statement.access_mode, limit);
         // ADR-0319: a failure before execution fails the RUN. An auto-commit
         // statement outside a pipelined batch streams (ADR-0682); every
         // other one is staged whole (`session_stream.rs`).
-        let (body, headline) = match self.stage(stream, &cypher, params, config, in_transaction)? {
+        let staged = self.stage(stream, &cypher, params, config, in_transaction);
+        drop(bookmark_pin);
+        let (body, headline) = match staged? {
             Ok(staged) => staged,
             Err(e) => return self.fail_engine(stream, &e),
         };

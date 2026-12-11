@@ -95,11 +95,11 @@ impl Session {
     /// site, after every decode and application the handler made.
     pub(super) fn arm_statement(
         &mut self,
-        statement: StatementSettings,
-        policy: &relate_core::deadline::TimeoutPolicy,
+        access_mode: relate::AccessMode,
+        limit: Option<relate::StatementLimit>,
     ) {
-        let limit = policy.resolve(statement.timeout);
-        self.conn().set_statement_limit(limit);
-        self.conn().set_access_mode(statement.access_mode);
+        let conn = self.conn();
+        conn.set_statement_limit(limit);
+        conn.set_access_mode(access_mode);
     }
 }

@@ -14,6 +14,7 @@ pub mod cli_args;
 mod dialect;
 mod failures;
 mod fields;
+mod follower_bookmarks;
 mod framing;
 mod keepalive;
 pub mod packstream;

@@ -526,6 +526,16 @@ fn setup(cmd: &ServeCmd) -> Result<Ready, i32> {
                 cmd.bolt_identity.as_deref(),
                 or_report(relate_auth::env_string("RELATE_IDENTITY"))?.as_deref(),
             ),
+            follower_bookmarks: if options.mode.follows() {
+                let key = "RELATE_BOLT_BOOKMARK_TIMEOUT_MS";
+                let ms = or_report(relate_serve::resolve_flag_or_env(None, key, 0))?;
+                or_report(
+                    relate_bolt::protocol::FollowerBookmarks::from_millis(ms)
+                        .map_err(|err| format!("invalid {key}: {err}")),
+                )?
+            } else {
+                None
+            },
         }),
         None => None,
     };
@@ -819,6 +829,10 @@ pub(crate) fn run(cmd: ServeCmd) -> i32 {
                 );
             }
             #[cfg(feature = "bolt")]
+            let follower_bookmarks = bolt
+                .as_ref()
+                .and_then(|surface| surface.follower_bookmarks.clone());
+            #[cfg(feature = "bolt")]
             if let Some(surface) = bolt {
                 spawn::spawn_bolt(
                     &db,
@@ -844,7 +858,14 @@ pub(crate) fn run(cmd: ServeCmd) -> i32 {
                 McpRole::Listener(surface) => {
                     spawn::spawn_mcp(&db, surface, &auth, cmd.host.as_str(), &admission);
                 }
-                McpRole::StdioForeground => return run_mcp_stdio(&db, &cmd, admission.result_cap),
+                McpRole::StdioForeground => {
+                    let code = run_mcp_stdio(&db, &cmd, admission.result_cap);
+                    #[cfg(feature = "bolt")]
+                    if let Some(policy) = follower_bookmarks {
+                        policy.shutdown();
+                    }
+                    return code;
+                }
             }
 
             // The workspace's one shutdown-signal wait (ADR-0233,
@@ -857,6 +878,10 @@ pub(crate) fn run(cmd: ServeCmd) -> i32 {
                 .take()
                 .expect("a run that reaches the wait armed the watcher before setup")
                 .wait();
+            #[cfg(feature = "bolt")]
+            if let Some(policy) = follower_bookmarks {
+                policy.shutdown();
+            }
             crate::print_error("serve: shutting down");
             let storage = crate::telemetry::StorageKind::for_uri(&cmd.database);
             crate::session::final_checkpoint(&db, storage, 0)

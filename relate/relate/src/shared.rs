@@ -535,8 +535,6 @@ impl Shared {
     }
 
     pub(crate) fn publish_data_state(&self, lsn: u64, ts: u64) {
-        self.safe_lsn.store(lsn, Ordering::Release);
-        self.safe_ts.store(ts, Ordering::Release);
         // ADR-0503: a published data state is a new one, so the generation
         // advances with it — ADR-0687 decides staleness per entry from the
         // stamps below, never from this bump alone. The pair is one
@@ -553,6 +551,10 @@ impl Shared {
         let changes = self.graph.take_applied_token_changes();
         self.lock_token_changes()
             .record(&changes, self.stats_generation.current());
+        // Bookmark admission may start a plan lookup as soon as it sees
+        // safe_ts. Publish only after cache invalidation is visible too.
+        self.safe_lsn.store(lsn, Ordering::Release);
+        self.safe_ts.store(ts, Ordering::Release);
     }
 
     /// Lock the store's per-token change table (ADR-0687), recovering from a

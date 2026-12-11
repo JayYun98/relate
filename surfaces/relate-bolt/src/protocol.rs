@@ -111,6 +111,8 @@ pub enum QueryOutcome {
 #[derive(Clone)]
 pub struct ConnConfig {
     pub limits: ConnLimits,
+    /// Opt in to bounded native follower bookmark admission for auto-commit RUN.
+    pub follower_bookmarks: Option<FollowerBookmarks>,
     pub auth: Arc<AuthConfig>,
     /// The connection's local socket address: the ROUTE fallback when the
     /// routing context carries no usable `address` (ADR-0140). Set by
@@ -147,6 +149,8 @@ pub struct ConnConfig {
     pub on_query: Option<Arc<dyn Fn(QueryOutcome) + Send + Sync>>,
 }
 
+pub use crate::follower_bookmarks::FollowerBookmarks;
+
 impl ConnConfig {
     /// Allocate the next connection's id (`conn-N`, unique within this
     /// config's listener). The Java driver requires a `connection_id`
@@ -167,6 +171,7 @@ impl Default for ConnConfig {
     fn default() -> Self {
         Self {
             limits: ConnLimits::default(),
+            follower_bookmarks: None,
             auth: Arc::new(AuthConfig::None),
             local_address: String::new(),
             server_identity: default_server_identity(),
@@ -221,7 +226,7 @@ pub fn handle_conn<S: Read + Write + SocketTimeouts>(
     if config.caller_thread_carries_worker_stack {
         conn.assume_worker_stack_on_caller_thread();
     }
-    let mut session = Session::new(conn, &config, version);
+    let mut session = Session::new(Arc::clone(&db), conn, &config, version);
     let mut framer = Framer::new();
     loop {
         // A yielded follower is waiting for the host to drop this engine
@@ -369,6 +374,9 @@ mod access_mode_tests;
 #[cfg(test)]
 #[path = "protocol_breach_tests.rs"]
 mod breach_tests;
+#[cfg(test)]
+#[path = "protocol_follower_bookmark_tests.rs"]
+mod follower_bookmark_tests;
 #[cfg(test)]
 #[path = "protocol_handshake_tests.rs"]
 mod handshake_tests;
