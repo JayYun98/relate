@@ -51,7 +51,7 @@ use crate::UsedSet;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::expr_safety::is_bare_node_scan_of;
+use super::ordered_source::admits_window;
 use relate_core::{NodeId, RelId, Result, Value};
 use relate_ir::{
     each_element_binding_name, each_group_binding_name, Expr, PathMode, PathPattern,
@@ -643,8 +643,9 @@ impl MatchTail<'_> {
     /// stop early.
     pub(crate) fn window_basis(&self) -> Option<OrderBasis> {
         let (reduce, fold) = self.single_input_fold()?;
-        fold.window_basis()
-            .filter(|basis| is_bare_node_scan_of(reduce.patterns, reduce.where_clause, basis.var()))
+        fold.window_basis().filter(|basis| {
+            admits_window(reduce.patterns, reduce.where_clause, reduce.params, basis)
+        })
     }
 
     /// One accepted row into a collector's output — the shared back half

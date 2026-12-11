@@ -2,16 +2,72 @@
 //! range index's postings walked in key order, so an `ORDER BY n.p … LIMIT`
 //! window can stop reading once it is full.
 
-use relate_core::{NodeId, Result};
-use relate_ir::{rejects_null_property, Expr, NodePattern, PathPattern};
+use std::collections::BTreeMap;
 
-use super::expr_safety::is_bare_node_scan_of;
+use relate_core::{NodeId, Result, Value};
+use relate_ir::{rejects_null_property, BinaryOp, Expr, NodePattern, PathPattern};
+use relate_names::SmallName;
+
+use super::expr_safety::{id_call_variable, is_bare_node_scan_of};
 use super::order_basis::OrderBasis;
 use super::pattern_policies::RowFold;
 use super::pushdown::flatten_and_owned;
-use crate::graph::{Extremum, OrderedPostedWalk, WalkStep};
+use crate::graph::{Extremum, NodeScanRange, OrderedPostedWalk, WalkStep};
 use crate::overlay::ExecGraph;
 use crate::row::Row;
+
+/// The inclusive start slot for a single integer lower bound. Other values
+/// keep the normal evaluator, including its missing-parameter and type rules.
+fn id_start(expr: &Expr, var: &SmallName, params: &BTreeMap<String, Value>) -> Option<usize> {
+    let Expr::Binary { op, left, right } = expr else {
+        return None;
+    };
+    let (bound, strict) = match op {
+        BinaryOp::Gt | BinaryOp::Gte if id_call_variable(left) == Some(var) => {
+            (right, *op == BinaryOp::Gt)
+        }
+        BinaryOp::Lt | BinaryOp::Lte if id_call_variable(right) == Some(var) => {
+            (left, *op == BinaryOp::Lt)
+        }
+        _ => return None,
+    };
+    let Value::Int(bound) = bound.seek_value(params)? else {
+        return None;
+    };
+    let first = i128::from(bound) + i128::from(strict);
+    Some(usize::try_from(first.max(0)).unwrap_or(usize::MAX))
+}
+
+pub(crate) fn admits_window(
+    patterns: &[PathPattern],
+    predicate: Option<&Expr>,
+    params: &BTreeMap<String, Value>,
+    basis: &OrderBasis,
+) -> bool {
+    let var = basis.var();
+    is_bare_node_scan_of(patterns, predicate, var)
+        || (matches!(basis, OrderBasis::Id(_))
+            && predicate.is_some_and(|expr| id_start(expr, var, params).is_some())
+            && is_bare_node_scan_of(patterns, None, var)
+            && !patterns[0].nodes[0].has_label_requirement())
+}
+
+pub(crate) fn ordered_id_range(
+    graph: &ExecGraph<'_>,
+    np: &NodePattern,
+    row: &Row,
+    conjuncts: &[Expr],
+    params: &BTreeMap<String, Value>,
+    basis: &OrderBasis,
+) -> Option<NodeScanRange> {
+    let (OrderBasis::Id(var), [predicate]) = (basis, conjuncts) else {
+        return None;
+    };
+    if np.variable.as_ref() != Some(var) || row.get_name(var).is_some() {
+        return None;
+    }
+    graph.dense_node_scan_from(id_start(predicate, var, params)?)
+}
 
 /// The walk that serves `np` in `basis` order, when every fact the arm needs
 /// holds — and `None` for a clause that runs exactly as before:
@@ -136,7 +192,7 @@ impl StartSource {
 /// ([`ordered_arm`] owns when). [`is_bare_node_scan_of`] owns what a scan
 /// the walker may stop is.
 pub(crate) fn is_ordered_node_scan(
-    graph: &ExecGraph<'_>,
+    ctx: crate::ctx::ExecCtx<'_>,
     rows: &[Row],
     optional: bool,
     patterns: &[PathPattern],
@@ -149,14 +205,14 @@ pub(crate) fn is_ordered_node_scan(
     let (Some(node), Some(basis)) = (path.nodes.first(), fold.window_basis()) else {
         return false;
     };
-    if !is_bare_node_scan_of(patterns, where_clause, basis.var()) {
+    if !admits_window(patterns, where_clause, ctx.params, &basis) {
         return false;
     }
     match basis {
         OrderBasis::Id(_) => true,
         OrderBasis::Property { .. } => {
             let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
-            serves_ordered(graph, node, row, &conjuncts, &basis)
+            serves_ordered(ctx.graph, node, row, &conjuncts, &basis)
         }
     }
 }

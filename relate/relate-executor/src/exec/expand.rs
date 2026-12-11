@@ -18,6 +18,7 @@
 
 use crate::UsedSet;
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 
 use relate_core::{
     bare_type_name, expected_value_type_detail, Error, NodeId, RelId, Result, Value,
@@ -26,7 +27,8 @@ use relate_ir::{Direction, NodePattern, PathPattern};
 
 use crate::ctx::ExecCtx;
 use crate::exec::order_basis::OrderBasis;
-use crate::exec::ordered_source::{ordered_arm, StartSource};
+use crate::exec::ordered_source::{ordered_arm, ordered_id_range, StartSource};
+use crate::graph::DEFAULT_SCAN_CHUNK;
 use crate::overlay::ExecGraph;
 use crate::pattern_walk::{
     bind_path_length, bind_pattern_node, node_candidates_for_want, rel_list_binding, Binding,
@@ -353,40 +355,6 @@ pub(crate) fn match_node(
     let window = (start_scan && forced.is_none())
         .then(|| sink.window_basis())
         .flatten();
-    let walk = window
-        .as_ref()
-        .and_then(|basis| ordered_arm(graph, np, &row, residual.conjuncts, basis));
-    let mut source = match (walk, forced) {
-        (Some(walk), _) => StartSource::Walk(walk),
-        (None, Some(id)) => match forced_candidate(np, probe, id) {
-            Some(ids) => StartSource::Ids(ids),
-            None => return Ok(()),
-        },
-        (None, None) => {
-            let plain_want = start_scan.then(|| sink.plain_want()).flatten();
-            StartSource::Ids(node_candidates_for_want(
-                graph,
-                np,
-                &row,
-                params,
-                residual.conjuncts,
-                plain_want,
-            )?)
-        }
-    };
-    // When a full window ends the loop: a walk at each bucket boundary
-    // (`window` is its property basis); an id-ordered window on every
-    // candidate of a scan whose ids ascend strictly (checked, never assumed
-    // — an index seek or a bound start need not), since no later id enters
-    // the window. `window_basis` already proved the basis variable is this
-    // node's own.
-    let stop_at_bucket = matches!(source, StartSource::Walk(_));
-    let stop_at_candidate = match (&source, &window) {
-        (StartSource::Ids(ids), Some(OrderBasis::Id(_))) => {
-            ids.windows(2).all(|pair| pair[0] < pair[1])
-        }
-        _ => false,
-    };
     // The residual's ready conjuncts, derived once for the whole candidate
     // loop (every candidate binds the same names before the residual
     // runs), not re-derived per scanned node — with the gate-settled
@@ -456,6 +424,55 @@ pub(crate) fn match_node(
             crate::ctx::phase_walk(|| expand_rel(pm, idx, id, row2, used.clone(), path_len, sink))?;
         }
         Ok(sink.halted())
+    };
+
+    if let Some(range) = window
+        .as_ref()
+        .and_then(|basis| ordered_id_range(graph, np, &row, residual.conjuncts, params, basis))
+    {
+        return graph.for_each_node_chunk_in_range(range, DEFAULT_SCAN_CHUNK, None, |ids| {
+            crate::ctx::count_node_reads(ids.len() as u64);
+            for &id in ids {
+                if sink.order_saturated() || visit(id, sink)? {
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
+            Ok(if sink.order_saturated() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        });
+    }
+    let walk = window
+        .as_ref()
+        .and_then(|basis| ordered_arm(graph, np, &row, residual.conjuncts, basis));
+    let mut source = match (walk, forced) {
+        (Some(walk), _) => StartSource::Walk(walk),
+        (None, Some(id)) => match forced_candidate(np, probe, id) {
+            Some(ids) => StartSource::Ids(ids),
+            None => return Ok(()),
+        },
+        (None, None) => {
+            let plain_want = start_scan.then(|| sink.plain_want()).flatten();
+            StartSource::Ids(node_candidates_for_want(
+                graph,
+                np,
+                &row,
+                params,
+                residual.conjuncts,
+                plain_want,
+            )?)
+        }
+    };
+    // A property-ordered walk stops at a bucket boundary (ties may span the
+    // bucket); an id-ordered window can stop at any strictly ordered id.
+    let stop_at_bucket = matches!(source, StartSource::Walk(_));
+    let stop_at_candidate = match (&source, &window) {
+        (StartSource::Ids(ids), Some(OrderBasis::Id(_))) => {
+            ids.windows(2).all(|pair| pair[0] < pair[1])
+        }
+        _ => false,
     };
     while let Some(chunk) = source.next_chunk(graph)? {
         for id in chunk {

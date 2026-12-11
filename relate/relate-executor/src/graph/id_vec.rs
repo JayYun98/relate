@@ -333,6 +333,11 @@ impl<T> IdVec<T> {
         self.slots.read().expect("id store lock").dense.len()
     }
 
+    pub(super) fn dense_only_span(&self) -> Option<usize> {
+        let store = self.slots.read().expect("id store lock");
+        store.overflow.is_empty().then_some(store.dense.len())
+    }
+
     /// O(1) one-sided upper bound on live entries: dense span (holes included)
     /// plus side-map entries, with no slot iteration.
     pub(super) fn upper_len(&self) -> usize {

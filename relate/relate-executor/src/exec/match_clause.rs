@@ -223,14 +223,7 @@ pub(crate) fn run_match_operator_ladder(
     // start-node loop stops once the window is full, where a finished-
     // container rung would build a row for every candidate first.
     let ordered_scan = fold.is_some_and(|fold| {
-        ordered_source::is_ordered_node_scan(
-            ctx.graph,
-            &rows,
-            optional,
-            patterns,
-            where_clause,
-            fold,
-        )
+        ordered_source::is_ordered_node_scan(ctx, &rows, optional, patterns, where_clause, fold)
     });
     let mut rung_rows = Vec::new();
     let emit = |batch: Vec<Row>| -> Result<()> {

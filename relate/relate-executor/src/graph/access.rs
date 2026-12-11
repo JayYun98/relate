@@ -108,6 +108,17 @@ impl Graph {
         self.nodes.span()
     }
 
+    /// A strictly ordered suffix if no ids live in the side map. An entry
+    /// added after this check cannot be visible at the reader's pinned ts.
+    pub(crate) fn dense_node_scan_from(&self, start: usize) -> Option<NodeScanRange> {
+        let end = self.nodes.dense_only_span()?;
+        Some(NodeScanRange {
+            start: start.min(end),
+            end,
+            include_overflow: false,
+        })
+    }
+
     /// Resolve an interned label id back to its shared string spelling.
     pub(crate) fn label_name(&self, lid: u32) -> Arc<str> {
         self.interner.get(lid)
@@ -245,6 +256,19 @@ mod tests {
                 assert_eq!(got_tag, expected_tag, "label filter count={count}");
             }
         }
+    }
+
+    #[test]
+    fn ordered_dense_suffix_declines_the_side_map() {
+        let g = Graph::default();
+        g.apply_redo((0..10).map(|i| create_node_op(i, &[])).collect(), 1)
+            .unwrap();
+        let suffix = g.dense_node_scan_from(7).unwrap();
+        assert_eq!(collect_chunks(&g, suffix, 2, None).0, [7, 8, 9]);
+
+        g.apply_redo(vec![create_node_op(i64::from(i32::MAX), &[])], 2)
+            .unwrap();
+        assert!(g.dense_node_scan_from(7).is_none());
     }
 
     #[test]

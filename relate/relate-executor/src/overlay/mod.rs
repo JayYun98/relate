@@ -780,6 +780,13 @@ impl<'a> ExecGraph<'a> {
         }
     }
 
+    pub(crate) fn dense_node_scan_from(&self, start: usize) -> Option<NodeScanRange> {
+        if !self.has_no_pending_writes() {
+            return None;
+        }
+        self.base.dense_node_scan_from(start)
+    }
+
     /// Split the base node store's dense span into up to `num_partitions`
     /// disjoint [`NodeScanRange`] slices; the last partition carries
     /// `include_overflow: true` so overflow side-map and overlay-created nodes
