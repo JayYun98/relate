@@ -12,6 +12,7 @@ use std::sync::Arc;
 use super::corpus_build::build_corpus;
 use super::Analyzer;
 use crate::exec::kernels::memo::MemoLedger;
+use crate::exec::{record_fulltext_corpus, FulltextBuild, FulltextCorpusOutcome};
 use crate::fulltext_corpus::{Corpus, FulltextCorpusKey};
 #[cfg(test)]
 use crate::fulltext_corpus::{CorpusField, FieldStats, TermPostings};
@@ -131,6 +132,7 @@ impl CorpusMemo {
         // The one recency policy (the shared `RecencySlots`): a hit
         // refreshes its slot to the back.
         if let Some(slot) = state.slots.hit(|slot| slot.key == key) {
+            record_fulltext_corpus(FulltextCorpusOutcome::StatementHit);
             return Ok(Arc::clone(&slot.corpus));
         }
         // The kernel memo's own freeze gate
@@ -142,6 +144,10 @@ impl CorpusMemo {
         // meters by the one comparison — the new corpus against the
         // evicted refund.
         let corpus = Arc::new(build_corpus(graph, detail, index)?);
+        record_fulltext_corpus(FulltextCorpusOutcome::Build {
+            kind: FulltextBuild::Statement,
+            documents: corpus.docs.len(),
+        });
         if !state
             .ledger
             .admits(state.ledger.charged(), state.ledger.table_ceiling())

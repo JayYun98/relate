@@ -119,10 +119,10 @@ pub use relate_error::{
 };
 pub use relate_executor::{
     parse_load_csv_max_bytes, require_load_csv_max_bytes, BatchFlow, CsvRemote, ExpandIntoCounters,
-    FrontierCounters, FrontierDecline, FrontierDeclineReason, FrontierRunDecline, InTxBatches,
-    KernelRung, MemoCounters, PatternEngine, PhaseTimes, Procedure, PullKind, QueryStats,
-    RemoteFailure, StartReason, StatementEffect, StoreReads, VectorScanCounters, WalkStart,
-    DEFAULT_LOAD_CSV_MAX_BYTES, LOAD_CSV_MAX_BYTES_CEILING,
+    FrontierCounters, FrontierDecline, FrontierDeclineReason, FrontierRunDecline,
+    FulltextCorpusCounters, InTxBatches, KernelRung, MemoCounters, PatternEngine, PhaseTimes,
+    Procedure, PullKind, QueryStats, RemoteFailure, StartReason, StatementEffect, StoreReads,
+    VectorScanCounters, WalkStart, DEFAULT_LOAD_CSV_MAX_BYTES, LOAD_CSV_MAX_BYTES_CEILING,
 };
 pub use typed_value::{typed_param_value, typed_response_value, TypedValueError};
 // Research-only (speed-of-light kernels), quarantined behind the

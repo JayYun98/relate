@@ -633,7 +633,13 @@ plan.
   (ADR-0893) — `0` beside a nonzero `value_scan` or `companion` being the
   score-first decline; the packed
   matrix was deleted, ADR-0786), `expand_into` (`{probes, reversed}`) and `hash_join`
-  (`{build_rows, probe_rows, semi_mask_rejected}`).
+  (`{build_rows, probe_rows, semi_mask_rejected}`). `fulltext_corpus` is
+  another optional group. It carries integer counts `hits`, `cold_builds`,
+  `rebuilds`, `statement_hits`, `statement_builds`, `documents`, and
+  numeric wall times `enumerate_ms`, `read_tokenize_ms`, `assemble_ms`.
+  See the [fulltext corpus example](../rust/examples/profile_fulltext_corpus.md)
+  for the meaning of each field. A missing group is unknown. A present
+  group with zero builds and nonzero hits records reuse.
 - Field names are `snake_case` and numbers are numbers; there is no nested
   `args` map and no rendered text to parse. A breaking change bumps the
   `schema` version and ships its own ADR.

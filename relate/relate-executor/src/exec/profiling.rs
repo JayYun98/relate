@@ -12,6 +12,8 @@ use std::cell::Cell;
 
 use web_time::Instant;
 
+use crate::metrics::FulltextCorpusCounters;
+
 thread_local! {
     pub(crate) static HOP_EXPANDS: Cell<u64> = const { Cell::new(0) };
     pub(crate) static NEIGHBOR_WALKS: Cell<u64> = const { Cell::new(0) };
@@ -354,6 +356,99 @@ pub(crate) fn vector_scan_counters() -> crate::metrics::VectorScanCounters {
     VECTOR_SCAN.with(Cell::get)
 }
 
+pub(crate) enum FulltextBuild {
+    Cold,
+    Rebuild,
+    Statement,
+}
+
+pub(crate) enum FulltextCorpusOutcome {
+    Hit,
+    StatementHit,
+    Build {
+        kind: FulltextBuild,
+        documents: usize,
+    },
+}
+
+pub(crate) enum FulltextBuildPhase {
+    Enumerate,
+    ReadTokenize,
+    Assemble,
+}
+
+thread_local! {
+    static FULLTEXT_CORPUS: Cell<FulltextCorpusCounters> =
+        const { Cell::new(FulltextCorpusCounters::ZERO) };
+}
+
+pub(crate) fn fulltext_corpus_counters() -> FulltextCorpusCounters {
+    FULLTEXT_CORPUS.with(Cell::get)
+}
+
+fn update_fulltext_corpus(update: impl FnOnce(&mut FulltextCorpusCounters)) {
+    FULLTEXT_CORPUS.with(|cell| {
+        let mut total = cell.get();
+        update(&mut total);
+        cell.set(total);
+    });
+}
+
+pub(crate) fn record_fulltext_corpus(outcome: FulltextCorpusOutcome) {
+    if !crate::ctx::is_phase_profiling_armed() {
+        return;
+    }
+    update_fulltext_corpus(|total| match outcome {
+        FulltextCorpusOutcome::Hit => total.hits += 1,
+        FulltextCorpusOutcome::StatementHit => total.statement_hits += 1,
+        FulltextCorpusOutcome::Build { kind, documents } => {
+            total.documents += documents as u64;
+            match kind {
+                FulltextBuild::Cold => total.cold_builds += 1,
+                FulltextBuild::Rebuild => total.rebuilds += 1,
+                FulltextBuild::Statement => total.statement_builds += 1,
+            }
+        }
+    });
+}
+
+pub(crate) struct FulltextBuildProfile(Option<FulltextCorpusCounters>);
+
+impl FulltextBuildProfile {
+    pub(crate) fn start() -> Self {
+        Self(crate::ctx::is_phase_profiling_armed().then(FulltextCorpusCounters::default))
+    }
+
+    pub(crate) fn measure<T>(&mut self, phase: FulltextBuildPhase, work: impl FnOnce() -> T) -> T {
+        let Some(times) = self.0.as_mut() else {
+            return work();
+        };
+        let start = Instant::now();
+        let output = work();
+        let ns = u64::try_from(start.elapsed().as_nanos())
+            .expect("a fulltext build phase fits in u64 nanoseconds");
+        match phase {
+            FulltextBuildPhase::Enumerate => times.enumerate_ns = ns,
+            FulltextBuildPhase::ReadTokenize => times.read_tokenize_ns = ns,
+            FulltextBuildPhase::Assemble => times.assemble_ns = ns,
+        }
+        output
+    }
+
+    pub(crate) fn finish(self) {
+        if let Some(times) = self.0 {
+            update_fulltext_corpus(|total| *total += times);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn add_fulltext_corpus_counters(delta: FulltextCorpusCounters) {
+    if delta.ran() {
+        update_fulltext_corpus(|total| *total += delta);
+    }
+}
+
 /// The ExpandInto counters right now.
 pub(crate) fn expand_into_counters() -> crate::metrics::ExpandIntoCounters {
     EXPAND_INTO.with(Cell::get)
@@ -611,6 +706,7 @@ profile_family! {
         expand_into: crate::metrics::ExpandIntoCounters,
         hash_join: crate::metrics::HashJoinCounters,
         vector_scan: crate::metrics::VectorScanCounters,
+        fulltext_corpus: FulltextCorpusCounters,
     }
 }
 
@@ -628,6 +724,7 @@ impl DeltaSnapshot {
             expand_into: expand_into_counters(),
             hash_join: hash_join_counters(),
             vector_scan: vector_scan_counters(),
+            fulltext_corpus: fulltext_corpus_counters(),
         }
     }
 }

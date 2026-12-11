@@ -40,3 +40,27 @@ fn a_streamed_scan_reads_the_store_before_the_reading_is_taken() {
         "the scan's reads landed before the reading was taken: {reads}"
     );
 }
+
+#[test]
+fn a_cache_grade_does_not_collect_fulltext_profile_facts() {
+    use super::profiling::fulltext_corpus_counters;
+    use super::test_support::exec_autocommit;
+
+    let graph = crate::graph::Graph::default();
+    exec_autocommit(&graph, "CREATE (:GradeDocument {body: 'alpha'})").unwrap();
+    exec_autocommit(
+        &graph,
+        "CREATE FULLTEXT INDEX ft_grade FOR (n:GradeDocument) ON EACH [n.body]",
+    )
+    .unwrap();
+    let before = fulltext_corpus_counters();
+    let probe = GradeProbe::begin();
+    let result = exec_autocommit(
+        &graph,
+        "MATCH (n:GradeDocument) SEARCH n IN (FULLTEXT INDEX ft_grade FOR 'alpha' LIMIT 10) RETURN n",
+    )
+    .unwrap();
+    probe.finish();
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(fulltext_corpus_counters(), before);
+}

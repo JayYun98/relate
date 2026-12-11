@@ -92,6 +92,12 @@ A checkpoint already in progress finishes
 before the next frame is written; checkpoints otherwise dump pinned snapshots
 and recycle closed WAL segments (ADR-0020).
 
+For fulltext searches, `PROFILE` can tell whether the engine reused an
+in-memory corpus or had to build one. Inspect the
+[fulltext corpus counters](examples/profile_fulltext_corpus.md) to separate
+build work from the cost of returning matches. The same search without
+`PROFILE` returns the same rows and scores.
+
 The Parquet codec is an on-by-default Cargo feature, `parquet`, on both
 `relate` and `relate-storage` (ADR-0105). Depending on `relate`
 with `default-features = false` drops Arrow and Parquet from the build. Such a

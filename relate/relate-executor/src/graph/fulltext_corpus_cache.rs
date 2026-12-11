@@ -42,6 +42,7 @@ use dashmap::mapref::entry::Entry;
 use relate_core::NodeId;
 use relate_model::EntityKind;
 
+use crate::exec::{record_fulltext_corpus, FulltextBuild, FulltextCorpusOutcome};
 use crate::fulltext_corpus::{Corpus, FulltextCorpusKey};
 use crate::redo::{IndexDetailSpec, IndexKindSpec};
 
@@ -266,8 +267,12 @@ impl FulltextCorpusSlot {
     }
 }
 
-/// The one serve policy: count the serve, hand back the shared corpus.
-fn serve(key: &FulltextCorpusKey, corpus: Arc<Corpus>) -> relate_core::Result<Option<Arc<Corpus>>> {
+fn serve(
+    key: &FulltextCorpusKey,
+    corpus: Arc<Corpus>,
+    outcome: FulltextCorpusOutcome,
+) -> relate_core::Result<Option<Arc<Corpus>>> {
+    record_fulltext_corpus(outcome);
     note_served(key);
     Ok(Some(corpus))
 }
@@ -428,7 +433,9 @@ impl Graph {
         {
             let guard = slot.cached.read().expect("fulltext corpus lock poisoned");
             match slot.check(guard.as_ref(), ts) {
-                SlotCheck::Serve(corpus) => return serve(key, corpus),
+                SlotCheck::Serve(corpus) => {
+                    return serve(key, corpus, FulltextCorpusOutcome::Hit);
+                }
                 SlotCheck::Decline => return Ok(None),
                 // The cold-decline policy, spelled once in both paths: a
                 // cold slot we cannot build now declines (the detach is a
@@ -444,8 +451,10 @@ impl Graph {
         // Slow path: build or rebuild under the write lock so concurrent
         // cold/dirty readers for the same index share one build.
         let mut guard = slot.cached.write().expect("fulltext corpus lock poisoned");
-        match slot.check(guard.as_ref(), ts) {
-            SlotCheck::Serve(corpus) => return serve(key, corpus),
+        let kind = match slot.check(guard.as_ref(), ts) {
+            SlotCheck::Serve(corpus) => {
+                return serve(key, corpus, FulltextCorpusOutcome::Hit);
+            }
             SlotCheck::Decline => return Ok(None),
             SlotCheck::Cold => {
                 if self.cannot_build_fulltext_at(ts) {
@@ -455,9 +464,10 @@ impl Graph {
                 if !self.is_fulltext_slot_registered(key, slot) {
                     return Ok(None);
                 }
+                FulltextBuild::Cold
             }
-            SlotCheck::Rebuild => {}
-        }
+            SlotCheck::Rebuild => FulltextBuild::Rebuild,
+        };
 
         // The count records a build the cache performed: a cancelled or
         // failed build (the fallible closure, ADR-0832) never bumps it.
@@ -469,7 +479,11 @@ impl Graph {
             corpus: Arc::clone(&corpus),
         });
         drop(guard);
-        serve(key, corpus)
+        let outcome = FulltextCorpusOutcome::Build {
+            kind,
+            documents: corpus.docs.len(),
+        };
+        serve(key, corpus, outcome)
     }
 }
 

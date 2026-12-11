@@ -160,6 +160,18 @@ pub const VECTOR_SCAN_GROUP_KEYS: [&str; 3] = [
     VECTOR_SCAN_COMPANION,
     VECTOR_SCAN_FILTER_FIRST,
 ];
+/// Fulltext corpus cache and build counters, emitted together on PROFILE nodes.
+pub const FULLTEXT_CORPUS_GROUP_KEYS: [&str; 9] = [
+    "FulltextCorpusHits",
+    "FulltextCorpusColdBuilds",
+    "FulltextCorpusRebuilds",
+    "FulltextCorpusStatementHits",
+    "FulltextCorpusStatementBuilds",
+    "FulltextCorpusDocuments",
+    "FulltextCorpusEnumerateNs",
+    "FulltextCorpusReadTokenizeNs",
+    "FulltextCorpusAssembleNs",
+];
 /// The frontier family's run counters (ADR-0478): the BFS's edge
 /// visits, completed levels, and accepted endpoints — emitted only
 /// when the family ran the clause (`levels > 0`), the three together

@@ -1988,6 +1988,12 @@ column of rendered string lines is gone), so the plan table is the whole
 output. The plan text is rendered at this boundary through
 `relate-formatter` (`plan_text_lines`), never in the engine.
 
+For fulltext search, the structured `PROFILE` plan emits the
+`FulltextCorpus*` counters together in the executing node's `args`.
+The [fulltext corpus example](../rust/examples/profile_fulltext_corpus.md)
+lists the keys and explains the build source and wall times. If the group
+is absent, the plan does not report a corpus outcome.
+
 The `Query:` echo and `Plan:` marker print raw — a statement can be
 arbitrarily large, and a box stretched to its width would bury the table —
 and every line from the column header onward is the operator table, boxed

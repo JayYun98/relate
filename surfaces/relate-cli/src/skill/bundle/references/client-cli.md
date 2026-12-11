@@ -68,6 +68,9 @@ block, and agent-mode `relate --help` ends with one pointer line.
 
 ## Gotchas
 
+- **Fulltext corpus PROFILE** — machine plan output carries
+  `FulltextCorpus*` args when collected. See
+  `docs/api/rust/examples/profile_fulltext_corpus.md` for the fields.
 - **Ask before every send.** The recorded grant is consent for the channel,
   not approval of *this* draft; an unapproved draft is never sent.
 - **Free text is validated and redacted before any send.** Emails, URLs, host

@@ -1812,7 +1812,11 @@ The plan representation is the `PlanNode` tree:
   wire emits `VectorScanValue`, `VectorScanCompanion` and
   `VectorScanFilterFirst` together with the metric set when any is nonzero.
   EXPLAIN states the static half: an eligible filtered search's MATCH
-  operator carries `filter-first: eligible` in its details (ADR-0894). `PlanNode::pattern_engine`
+  operator carries `filter-first: eligible` in its details (ADR-0894).
+  `fulltext_corpus` (`relate::FulltextCorpusCounters`) reports fulltext
+  corpus acquisitions and build work. See the [PROFILE fulltext corpus
+  example](examples/profile_fulltext_corpus.md) for the outcome and timing
+  contract. `PlanNode::pattern_engine`
   (`Option<relate_executor::PatternEngine>`, LABS-1117) carries the
   store's static `RELATE_PATTERN_ENGINE` mode on every `MATCH` operator,
   EXPLAIN included (the wire `PatternEngine` arg) — the runtime rungs

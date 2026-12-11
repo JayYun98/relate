@@ -14,6 +14,7 @@ use super::Analyzer;
 use crate::exec::candidates::{index_population, node_population_ids};
 use crate::exec::parallel::{run_chunks_parallel, ChunkSource};
 use crate::exec::parallel_budget::corpus_build_budget;
+use crate::exec::profiling::{FulltextBuildPhase, FulltextBuildProfile};
 use crate::fulltext_corpus::{Corpus, CorpusField, FieldStats};
 use crate::overlay::ExecGraph;
 use crate::redo::IndexDetailSpec;
@@ -105,14 +106,17 @@ pub(super) fn build_corpus(
     detail: &IndexDetailSpec,
     index: Analyzer,
 ) -> relate_core::Result<Corpus> {
-    let chunk_size = parallel_chunk_size();
-    match &enumerate_documents(graph, detail) {
+    let mut profile = FulltextBuildProfile::start();
+    let population = profile.measure(FulltextBuildPhase::Enumerate, || {
+        enumerate_documents(graph, detail)
+    });
+    let corpus = match &population {
         Population::Nodes(ids) => build_over(
             graph,
             detail,
             index,
             ids,
-            chunk_size,
+            &mut profile,
             |id| *id,
             build_chunk_nodes,
         ),
@@ -121,11 +125,13 @@ pub(super) fn build_corpus(
             detail,
             index,
             records,
-            chunk_size,
+            &mut profile,
             |(id, _)| *id,
             build_chunk_records,
         ),
-    }
+    }?;
+    profile.finish();
+    Ok(corpus)
 }
 
 /// One build over a typed population: the pool's chunked parallel pass
@@ -138,7 +144,7 @@ fn build_over<T: Sync>(
     detail: &IndexDetailSpec,
     index: Analyzer,
     items: &[T],
-    chunk_size: usize,
+    profile: &mut FulltextBuildProfile,
     doc_id: impl Fn(&T) -> i64,
     chunk_builder: impl Fn(
             &ExecGraph<'_>,
@@ -149,20 +155,25 @@ fn build_over<T: Sync>(
         ) -> relate_core::Result<Vec<FieldChunk>>
         + Sync,
 ) -> relate_core::Result<Corpus> {
+    let chunk_size = parallel_chunk_size();
     let docs: Vec<i64> = items.iter().map(&doc_id).collect();
     // The two loop-invariants bind once; the pool and the serial
     // fallback call the same closure.
     let build_chunk = |graph: &ExecGraph<'_>, items: &[T], doc_base: u32| {
         chunk_builder(graph, detail, index, items, doc_base)
     };
-    let chunks = build_parallel(
-        graph,
-        items,
-        detail.properties.len(),
-        chunk_size,
-        &build_chunk,
-    )?;
-    Ok(assemble(docs, detail, chunks))
+    let chunks = profile.measure(FulltextBuildPhase::ReadTokenize, || {
+        build_parallel(
+            graph,
+            items,
+            detail.properties.len(),
+            chunk_size,
+            &build_chunk,
+        )
+    })?;
+    Ok(profile.measure(FulltextBuildPhase::Assemble, || {
+        assemble(docs, detail, chunks)
+    }))
 }
 
 /// One chunk's per-field build output: the shared model's own

@@ -31,12 +31,14 @@ mod native {
         replace_phase_profiling,
     };
     use crate::exec::profiling::{
-        add_memo_counters, add_zone_skips, count_expand_into, count_frontier, count_hop_expands,
-        count_neighbor_walks, expand_into_counters, frontier_counters, is_store_profiling_armed,
-        memo_counters, replace_store_profiling, store_reads, zone_skips,
+        add_fulltext_corpus_counters, add_memo_counters, add_zone_skips, count_expand_into,
+        count_frontier, count_hop_expands, count_neighbor_walks, expand_into_counters,
+        frontier_counters, fulltext_corpus_counters, is_store_profiling_armed, memo_counters,
+        replace_store_profiling, store_reads, zone_skips,
     };
     use crate::metrics::{
-        ExpandIntoCounters, FrontierCounters, MemoCounters, PhaseTimes, StoreReads,
+        ExpandIntoCounters, FrontierCounters, FulltextCorpusCounters, MemoCounters, PhaseTimes,
+        StoreReads,
     };
     use crate::overlay::ExecGraph;
 
@@ -68,6 +70,7 @@ mod native {
         frontier: FrontierCounters,
         zone_skips: u64,
         memo: MemoCounters,
+        fulltext_corpus: FulltextCorpusCounters,
         expr_bytes: u64,
         #[cfg(test)]
         path_fold_bindings: u64,
@@ -86,6 +89,7 @@ mod native {
         start_frontier: FrontierCounters,
         start_zone_skips: u64,
         start_memo: MemoCounters,
+        start_fulltext_corpus: FulltextCorpusCounters,
         #[cfg(test)]
         start_path_fold_bindings: u64,
     }
@@ -125,6 +129,11 @@ mod native {
                 start_frontier: frontier_counters(),
                 start_zone_skips: zone_skips(),
                 start_memo,
+                start_fulltext_corpus: if flags.phase_armed {
+                    fulltext_corpus_counters()
+                } else {
+                    FulltextCorpusCounters::default()
+                },
                 #[cfg(test)]
                 start_path_fold_bindings: crate::exec::agg_fold::path_fold_bindings(),
             }
@@ -153,6 +162,8 @@ mod native {
             }
             if self.flags.phase_armed {
                 delta.phases = phase_times().since(self.start_phases);
+                delta.fulltext_corpus =
+                    fulltext_corpus_counters().since(self.start_fulltext_corpus);
             }
             delta
         }
@@ -193,6 +204,7 @@ mod native {
             if self.memo != MemoCounters::default() {
                 add_memo_counters(self.memo);
             }
+            add_fulltext_corpus_counters(self.fulltext_corpus);
             if self.expr_bytes > 0 {
                 coordinator_graph.record_expression_bytes(self.expr_bytes);
             }

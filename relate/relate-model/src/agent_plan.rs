@@ -383,13 +383,25 @@ fn actual_in_tx(metrics: &PlanMetricsWire) -> Option<Value> {
     }))
 }
 
-/// The operator-specific counter groups, each present only when its
-/// operator ran on the node (the memo and `in_tx` presence rule, one
-/// `ran()` per wire group): the vector scans by serving path (ADR-0705,
-/// ADR-0424),
-/// the bound-both-ends ExpandInto probes, and the HashJoin / SemiMasker
-/// SIP facts. A node that ran none carries none of the three keys.
+/// Operator-specific counters are present only on nodes that did the
+/// corresponding work.
 fn insert_operator_counters(out: &mut Map<String, Value>, metrics: &PlanMetricsWire) {
+    if let Some(corpus) = metrics.fulltext_corpus {
+        out.insert(
+            "fulltext_corpus".to_string(),
+            json!({
+                "hits": corpus.hits,
+                "cold_builds": corpus.cold_builds,
+                "rebuilds": corpus.rebuilds,
+                "statement_hits": corpus.statement_hits,
+                "statement_builds": corpus.statement_builds,
+                "documents": corpus.documents,
+                "enumerate_ms": crate::wire::time_ns_ms(corpus.enumerate_ns),
+                "read_tokenize_ms": crate::wire::time_ns_ms(corpus.read_tokenize_ns),
+                "assemble_ms": crate::wire::time_ns_ms(corpus.assemble_ns),
+            }),
+        );
+    }
     let (scan, probe, join) = (metrics.vector_scan, metrics.expand_into, metrics.hash_join);
     let groups = [
         (
@@ -512,6 +524,7 @@ mod tests {
             expand_into: _,
             hash_join: _,
             vector_scan: _,
+            fulltext_corpus: _,
         } = metrics;
         let actual = actual_json(&metrics, 0, None);
         let mut keys: Vec<&str> = actual

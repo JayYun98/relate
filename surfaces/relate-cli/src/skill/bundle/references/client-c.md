@@ -54,6 +54,9 @@ explicit transaction — `"relate:<n>"`, the engine's commit sequence.
 
 ## Gotchas
 
+- **Fulltext corpus PROFILE** — `relate_result_plan_json` may carry
+  `actual.fulltext_corpus`. A missing group means unknown; see
+  `docs/api/rust/examples/profile_fulltext_corpus.md` for the fields.
 - **A failing statement still returns `RELATE_OK`** — the failure rides
   the result (`relate_result_is_error` / `relate_result_error_json`).
   Always test `is_error` before reading cells; checking only the status

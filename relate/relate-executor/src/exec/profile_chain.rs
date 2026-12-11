@@ -87,6 +87,7 @@ pub(crate) fn clause_record(
         expand_into: own.expand_into,
         hash_join: own.hash_join,
         vector_scan: own.vector_scan,
+        fulltext_corpus: own.fulltext_corpus,
     }
 }
 

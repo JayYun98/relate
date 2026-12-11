@@ -23,8 +23,9 @@ use crate::procedure_registry::call_writes_store;
 use crate::StatementEffect;
 pub(crate) use profiling::{
     arm_store_profiling, count_frontier, count_neighbor_walks, count_vector_scan, count_zone_skip,
-    record_memos, record_walk_start, restore_store_profiling, take_walk_start, DeltaSnapshot,
-    StageDelta, WalkStartSwap, WalkTallies,
+    record_fulltext_corpus, record_memos, record_walk_start, restore_store_profiling,
+    take_walk_start, DeltaSnapshot, FulltextBuild, FulltextCorpusOutcome, StageDelta,
+    WalkStartSwap, WalkTallies,
 };
 #[cfg(test)]
 pub(crate) use profiling::{

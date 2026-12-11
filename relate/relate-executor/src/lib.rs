@@ -148,9 +148,9 @@ pub use graph::attach_vortex_store;
 #[doc(hidden)]
 pub use graph::VortexStore;
 pub use metrics::{
-    BatchFacts, ClauseMetricsRecord, ExpandIntoCounters, FrontierCounters, HashJoinCounters,
-    InTxBatches, KernelRung, MemoCounters, PhaseTimes, PlanMetricsSink, StartReason,
-    StatementMemoRecord, StoreReads, VectorScanCounters, WalkStart,
+    BatchFacts, ClauseMetricsRecord, ExpandIntoCounters, FrontierCounters, FulltextCorpusCounters,
+    HashJoinCounters, InTxBatches, KernelRung, MemoCounters, PhaseTimes, PlanMetricsSink,
+    StartReason, StatementMemoRecord, StoreReads, VectorScanCounters, WalkStart,
 };
 // One public path (the graph module stays private): the whole-graph
 // index-rebuild count the facade's reopen tests read to pin the

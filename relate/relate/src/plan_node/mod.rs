@@ -363,6 +363,8 @@ pub struct ClauseMetrics {
     /// the exact `Value` sweep), ADR-0424, with the sweep's filter-first
     /// engagements counted beside them (ADR-0894).
     pub vector_scan: relate_executor::VectorScanCounters,
+    /// Fulltext corpus cache outcomes and build work.
+    pub fulltext_corpus: relate_executor::FulltextCorpusCounters,
 }
 
 /// The one record→metric conversion: destructured, so a new
@@ -392,6 +394,7 @@ impl From<relate_executor::ClauseMetricsRecord> for ClauseMetrics {
             expand_into,
             hash_join,
             vector_scan,
+            fulltext_corpus,
         } = record;
         ClauseMetrics {
             rows,
@@ -414,6 +417,7 @@ impl From<relate_executor::ClauseMetricsRecord> for ClauseMetrics {
             expand_into,
             hash_join,
             vector_scan,
+            fulltext_corpus,
         }
     }
 }

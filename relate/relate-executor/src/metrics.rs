@@ -233,6 +233,52 @@ delta_counters! {
     }
 }
 
+delta_counters! {
+    merge
+    /// Fulltext corpus acquisitions and completed build work for one PROFILE operator.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct FulltextCorpusCounters: u64 {
+        /// Reuses of a valid graph-level cache entry.
+        hits,
+        /// First completed builds into empty graph cache slots.
+        cold_builds,
+        /// Builds replacing graph corpora with visible indexed writes.
+        rebuilds,
+        /// Reuses of the statement-local fallback memo.
+        statement_hits,
+        /// Builds outside the graph cache, whether retained by the memo or not.
+        statement_builds,
+        /// Population entries in completed builds, including documents with no tokens.
+        documents,
+        /// Wall nanoseconds spent enumerating corpus populations.
+        enumerate_ns,
+        /// Wall nanoseconds spent reading and tokenizing fields and building chunk postings.
+        read_tokenize_ns,
+        /// Wall nanoseconds spent assembling chunk results into corpora.
+        assemble_ns,
+    }
+}
+
+impl FulltextCorpusCounters {
+    pub(crate) const ZERO: Self = Self {
+        hits: 0,
+        cold_builds: 0,
+        rebuilds: 0,
+        statement_hits: 0,
+        statement_builds: 0,
+        documents: 0,
+        enumerate_ns: 0,
+        read_tokenize_ns: 0,
+        assemble_ns: 0,
+    };
+
+    /// Whether the operator acquired any fulltext corpus.
+    pub fn ran(&self) -> bool {
+        self.hits | self.cold_builds | self.rebuilds | self.statement_hits | self.statement_builds
+            != 0
+    }
+}
+
 impl VectorScanCounters {
     /// Whether any vector scan ran — the group's one presence rule: the
     /// wire emits its keys only when it holds, and the thread-local merge
@@ -754,6 +800,8 @@ pub struct ClauseMetricsRecord {
     pub hash_join: HashJoinCounters,
     /// Vector scans by serving path (ADR-0705).
     pub vector_scan: VectorScanCounters,
+    /// Fulltext cache outcomes and build work (PROFILE only).
+    pub fulltext_corpus: FulltextCorpusCounters,
 }
 
 /// Per-clause PROFILE metrics sink (ADR-0344 phase 2): the dispatch loop

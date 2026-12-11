@@ -193,6 +193,8 @@ pub struct PlanMetricsWire {
     /// Vector scans by serving path (ADR-0705), `Default` = no vector scan
     /// ran on this operator.
     pub vector_scan: PlanVectorScanWire,
+    /// Absent when the operator did not acquire a fulltext corpus.
+    pub fulltext_corpus: Option<PlanFulltextCorpusWire>,
 }
 
 impl PlanMetricsWire {
@@ -202,6 +204,20 @@ impl PlanMetricsWire {
     pub fn nonzero_peak_working_set_bytes(&self) -> Option<i64> {
         (self.peak_working_set_bytes > 0).then_some(self.peak_working_set_bytes)
     }
+}
+
+/// The fulltext corpus outcomes and build work a PROFILE node reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlanFulltextCorpusWire {
+    pub hits: u64,
+    pub cold_builds: u64,
+    pub rebuilds: u64,
+    pub statement_hits: u64,
+    pub statement_builds: u64,
+    pub documents: u64,
+    pub enumerate_ns: i64,
+    pub read_tokenize_ns: i64,
+    pub assemble_ns: i64,
 }
 
 /// The composable HashJoin and SemiMasker SIP counters a PROFILE node reports:

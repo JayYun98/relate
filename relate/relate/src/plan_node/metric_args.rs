@@ -119,6 +119,24 @@ pub(super) fn put_metrics(args: &mut BTreeMap<String, Value>, metrics: &ClauseMe
     put_expand_into(args, metrics);
     put_hash_join(args, metrics);
     put_vector_scan(args, metrics);
+    let corpus = metrics.fulltext_corpus;
+    if corpus.ran() {
+        put_group_values(
+            args,
+            plan_keys::FULLTEXT_CORPUS_GROUP_KEYS,
+            [
+                corpus.hits,
+                corpus.cold_builds,
+                corpus.rebuilds,
+                corpus.statement_hits,
+                corpus.statement_builds,
+                corpus.documents,
+                corpus.enumerate_ns,
+                corpus.read_tokenize_ns,
+                corpus.assemble_ns,
+            ],
+        );
+    }
 }
 
 /// LABS-369: the read-kind mix behind the one `DbHits` total — the

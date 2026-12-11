@@ -12,7 +12,7 @@ use relate_executor::{take_fulltext_corpus_builds, take_fulltext_corpus_serves};
 use relate_model::EntityKind;
 
 use crate::common;
-use common::plan::{find_node_where, plan, tree_metric};
+use common::plan::{find_node_where, neo4j_wire_arg, plan, tree_metric};
 
 #[derive(Clone, Copy)]
 struct CorpusCounter<'a> {
@@ -84,6 +84,126 @@ fn oracle(c: &mut Connection, statement: &str, p: &BTreeMap<String, Value>) -> V
     let rows = answer(c, statement, p);
     c.rollback().unwrap();
     rows
+}
+
+fn corpus_profiles(node: &serde_json::Value) -> Vec<&serde_json::Value> {
+    let mut observed = Vec::new();
+    if let Some(corpus) = node["actual"].get("fulltext_corpus") {
+        observed.push(corpus);
+    }
+    for child in node["children"].as_array().unwrap() {
+        observed.extend(corpus_profiles(child));
+    }
+    observed
+}
+
+#[test]
+fn profile_reports_fulltext_corpus_outcomes_without_changing_results() {
+    fn check(
+        c: &mut Connection,
+        query: &str,
+        expected: [u64; 6],
+        returned: &[i64],
+    ) -> Vec<Vec<Value>> {
+        let result = c.query(&format!("PROFILE {query}")).unwrap();
+        let document = relate::plan_wire_json(&result).unwrap().unwrap();
+        let groups = corpus_profiles(&document["root"]);
+        let [metrics] = groups.as_slice() else {
+            panic!("expected one fulltext corpus metric group, got {groups:?}");
+        };
+        let node = find_node_where(plan(&result), |node| {
+            node.metrics
+                .as_ref()
+                .is_some_and(|m| m.fulltext_corpus.ran())
+        })
+        .expect("the typed PROFILE plan reports a corpus acquisition");
+        if query.starts_with("MATCH") {
+            assert!(node.details.contains(", SEARCH"), "{}", node.details);
+        }
+        let counts = [
+            ("hits", "FulltextCorpusHits"),
+            ("cold_builds", "FulltextCorpusColdBuilds"),
+            ("rebuilds", "FulltextCorpusRebuilds"),
+            ("statement_hits", "FulltextCorpusStatementHits"),
+            ("statement_builds", "FulltextCorpusStatementBuilds"),
+            ("documents", "FulltextCorpusDocuments"),
+        ];
+        for ((field, arg), expected) in counts.into_iter().zip(expected) {
+            assert_eq!(metrics[field].as_u64().unwrap(), expected, "{field}");
+            assert_eq!(neo4j_wire_arg(node, arg), Some(Value::Int(expected as i64)));
+        }
+        for (phase, arg) in [
+            ("enumerate_ms", "FulltextCorpusEnumerateNs"),
+            ("read_tokenize_ms", "FulltextCorpusReadTokenizeNs"),
+            ("assemble_ms", "FulltextCorpusAssembleNs"),
+        ] {
+            let wall_ms = metrics[phase].as_f64().unwrap();
+            let Some(Value::Int(wall_ns)) = neo4j_wire_arg(node, arg) else {
+                panic!("missing wall time in Neo4j plan arg {arg}");
+            };
+            assert!(wall_ns >= 0);
+            assert_eq!(wall_ms, relate_model::wire::time_ns_ms(wall_ns));
+            if expected[1] + expected[2] + expected[4] == 0 {
+                assert_eq!(wall_ns, 0, "{arg} on cache hit");
+            }
+        }
+        assert_eq!(result.rows.len(), returned.len());
+        for (row, id) in result.rows.iter().zip(returned) {
+            assert_eq!(row[0], Value::Int(*id));
+            assert!(matches!(row[1], Value::Float(score) if score.is_finite() && score > 0.0));
+        }
+        result.rows
+    }
+
+    let db = Database::open(":memory:").unwrap();
+    let mut c = db.connect().unwrap();
+    c.query("CREATE FULLTEXT INDEX ft_profile FOR (n:FtProfileDoc) ON EACH [n.body]")
+        .unwrap();
+    c.query(
+        "CREATE (:FtProfileDoc {id: 1, body: 'alpha'}), \
+         (:FtProfileDoc {id: 2, body: 'alpha'}), (:FtProfileDoc {id: 3}), \
+         (:OutsideProfileDoc {id: 4, body: 'alpha'})",
+    )
+    .unwrap();
+
+    let search =
+        "MATCH (n:FtProfileDoc) SEARCH n IN (FULLTEXT INDEX ft_profile FOR 'alpha' LIMIT 10) \
+                  SCORE AS score RETURN n.id AS id, score";
+    let call = "CALL db.index.fulltext.queryNodes('ft_profile', 'alpha') \
+                YIELD node, score RETURN node.id AS id, score";
+    let explain = c.query(&format!("EXPLAIN {search}")).unwrap();
+    let explained_search = find_node_where(plan(&explain), |n| n.details.contains(", SEARCH"))
+        .expect("EXPLAIN still shows the SEARCH operator");
+    assert_eq!(neo4j_wire_arg(explained_search, "FulltextCorpusHits"), None);
+    let explain = relate::plan_wire_json(&explain).unwrap().unwrap();
+    assert!(corpus_profiles(&explain["root"]).is_empty());
+
+    let cold = check(&mut c, search, [0, 1, 0, 0, 0, 3], &[1, 2]);
+    assert_eq!(cold[0][1], cold[1][1]);
+    let plain = c.query(search).unwrap();
+    assert!(relate::plan_wire_json(&plain).unwrap().is_none());
+    assert_eq!(plain.rows, cold);
+    assert_eq!(check(&mut c, call, [1, 0, 0, 0, 0, 0], &[1, 2]), cold);
+
+    c.query("MATCH (n:FtProfileDoc {id: 1}) SET n.unindexed = true")
+        .unwrap();
+    assert_eq!(check(&mut c, search, [1, 0, 0, 0, 0, 0], &[1, 2]), cold);
+
+    c.query("MATCH (n:FtProfileDoc {id: 1}) SET n.body = 'beta'")
+        .unwrap();
+    let rebuilt = check(&mut c, call, [0, 0, 1, 0, 0, 3], &[2]);
+    assert_eq!(c.query(search).unwrap().rows, rebuilt);
+    assert_eq!(check(&mut c, search, [1, 0, 0, 0, 0, 0], &[2]), rebuilt);
+
+    c.begin().unwrap();
+    c.query("CREATE (:FulltextProfileScratch)").unwrap();
+    let repeated = format!("UNWIND [1, 2] AS i {call}");
+    assert_eq!(
+        check(&mut c, &repeated, [0, 0, 0, 1, 1, 3], &[2, 2]),
+        [rebuilt[0].clone(), rebuilt[0].clone()],
+    );
+    c.rollback().unwrap();
+    assert_eq!(check(&mut c, search, [1, 0, 0, 0, 0, 0], &[2]), rebuilt);
 }
 
 /// ADR-0781 two-size work pin + PROFILE plan-shape assertions:
@@ -712,7 +832,16 @@ fn a_large_population_cold_build_runs_parallel_once_with_serial_answers() {
 
     let absent = "MATCH (n:FtParallel) SEARCH n IN (FULLTEXT INDEX ft_par FOR 'zzqxv' LIMIT 10) \
                   SCORE AS s RETURN n.id AS id, s";
-    assert_eq!(answer(&mut c, absent, &empty), Vec::new());
+    let absent = c.query(&format!("PROFILE {absent}")).unwrap();
+    assert!(absent.rows.is_empty());
+    let profile = relate::plan_wire_json(&absent).unwrap().unwrap();
+    let groups = corpus_profiles(&profile["root"]);
+    let [build] = groups.as_slice() else {
+        panic!("expected one fulltext corpus metric group, got {groups:?}");
+    };
+    assert_eq!(build["cold_builds"], 1);
+    assert_eq!(build["documents"], 9000);
+    assert!(build["read_tokenize_ms"].as_f64().unwrap() > 0.0);
     let unique =
         "MATCH (n:FtParallel) SEARCH n IN (FULLTEXT INDEX ft_par FOR 'uniquetoken' LIMIT 10) \
                   SCORE AS s RETURN n.id AS id, s";
