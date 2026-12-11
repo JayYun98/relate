@@ -95,6 +95,60 @@ fn query_syntax_passes_through() {
     assert_eq!(titles(&result), ["Frozen", "Snow White"]);
 }
 
+#[test]
+fn two_term_search_preserves_score_bits_and_element_id_ties() {
+    let mut c = connection();
+    run(
+        &mut c,
+        "CREATE FULLTEXT INDEX pairFt FOR (n:Pair) ON EACH [n.text]",
+    );
+    run(
+        &mut c,
+        "CREATE (:Pair {text: 'alpha beta'}), (:Pair {text: 'beta alpha'}), \
+         (:Pair {text: 'alpha pad'}), (:Pair {text: 'beta pad'}), (:Pair {text: 'pad pad'})",
+    );
+    let bits = |result: relate::QueryResult| {
+        result
+            .rows
+            .into_iter()
+            .map(|row| match (&row[0], &row[1]) {
+                (Value::Int(id), Value::Float(score)) => (*id, score.to_bits()),
+                other => panic!("expected (INTEGER, FLOAT), got {other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    for query in [
+        "alpha OR beta",
+        "beta alpha",
+        "alpha OR alpha",
+        "absent OR beta",
+        "absent OR missing",
+    ] {
+        for limit in [1, 3, 10] {
+            let search = bits(run(
+                &mut c,
+                &format!("MATCH (n:Pair) SEARCH n IN (FULLTEXT INDEX pairFt FOR '{query}' LIMIT {limit}) \
+                          SCORE AS score RETURN id(n) AS id, score"),
+            ));
+            let procedure = bits(run(
+                &mut c,
+                &format!(
+                    "CALL db.index.fulltext.queryNodes('pairFt', '{query}', {{limit: {limit}}}) \
+                          YIELD node, score RETURN id(node) AS id, score"
+                ),
+            ));
+            assert_eq!(search, procedure, "{query}, LIMIT {limit}");
+            if query == "alpha OR beta" && limit == 3 {
+                assert_eq!(
+                    search.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+                    [0, 1, 2]
+                );
+                assert_eq!(search[0].1, search[1].1);
+            }
+        }
+    }
+}
+
 /// FulltextSearchAcceptance [40]: on a multi-label index without a label
 /// restriction the boolean query narrows to the index's own entities —
 /// only lowercase `and` is a term, `AND`/`NOT` are operators.

@@ -72,6 +72,7 @@ use crate::exec::ddl_options::{index_analyzer, index_eventually_consistent};
 use crate::exec::search_filters::{
     entity_filters_pass, prepare_search_filters, PreparedSearchFilter,
 };
+use crate::fulltext_corpus::{Corpus, FieldStats};
 use crate::memory::{vec_heap, vec_heap_exact};
 use crate::overlay::{intersect_ids, union_ids, ExecGraph};
 use crate::redo::{IndexDetailSpec, IndexKindSpec};
@@ -82,7 +83,10 @@ pub(crate) use corpus::CorpusMemo;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use corpus_build::take_fulltext_parallel_corpus_builds;
-use scoring::{clause_matches, resolve_clause, ClauseMatches, ResolvedClause, ENTRY_BYTES};
+use scoring::{
+    bm25_idf, bm25_score, clause_matches, resolve_clause, ClauseMatches, ResolvedClause,
+    ENTRY_BYTES,
+};
 
 mod analyzer;
 mod corpus;
@@ -95,7 +99,7 @@ mod stemmer;
 mod wildcard;
 
 pub(crate) use analyzer::{analyzer_catalog, Analyzer, Analyzers};
-use query::{parse, Occur};
+use query::{parse, Clause, Occur, Target};
 
 /// The SEARCH clause's fulltext candidate generation — the vector
 /// orchestration's twin ([`crate::exec::vector::index_candidates`]):
@@ -136,7 +140,15 @@ pub(crate) fn index_candidates(
     let candidates = ranked_candidates(
         graph,
         kind,
-        search(corpora, graph, &scan, query, 0, window, &prepared)?,
+        rank(
+            corpora,
+            graph,
+            &scan,
+            query,
+            TopWindow::new(0, window),
+            &prepared,
+            RankSource::Search,
+        )?,
     );
     Ok((kind, candidates))
 }
@@ -202,7 +214,7 @@ fn analyzers_from(
     Ok(FulltextScan { detail, analyzers })
 }
 
-/// The one fulltext scan, windowed: rank the index's matching entities by
+/// The windowed procedure entry: rank the index's matching entities by
 /// the calibrated BM25 score, best-first under
 /// [`crate::exec::candidates::ranked_better_cmp`] (score descending,
 /// element id ascending), through the shared CIP-225 [`TopWindow`], in the
@@ -228,6 +240,7 @@ pub(crate) fn search(
         query,
         TopWindow::new(offset, limit),
         filters,
+        RankSource::Procedure,
     )
 }
 
@@ -245,6 +258,11 @@ pub(crate) fn operand(value: &Value) -> Result<Option<&str>> {
     }
 }
 
+enum RankSource {
+    Search,
+    Procedure,
+}
+
 fn rank(
     memo: &CorpusMemo,
     graph: &ExecGraph<'_>,
@@ -252,6 +270,7 @@ fn rank(
     query: &str,
     mut window: TopWindow,
     filters: &[PreparedSearchFilter<'_>],
+    source: RankSource,
 ) -> Result<Vec<(i64, f64)>> {
     let FulltextScan { detail, analyzers } = scan;
     let clauses = parse(query, analyzers.query)?;
@@ -259,6 +278,11 @@ fn rank(
         return Ok(Vec::new());
     }
     let corpus = memo.corpus(graph, detail, analyzers.index)?;
+    if matches!(source, RankSource::Search) && filters.is_empty() {
+        if let ([field], Some(terms)) = (corpus.fields.as_slice(), term_pair(&clauses)) {
+            return Ok(merge_term_pair(&corpus, &field.stats, terms, window));
+        }
+    }
     // Each clause beside its resolved match set — the posting lists carry
     // exactly the documents a clause's terms address, and the fold
     // preserves the walk's two-level addend order bit-for-bit; the pair
@@ -301,6 +325,82 @@ fn rank(
         window.push_if_passes(score, id, || entity_filters_pass(graph, kind, id, filters))?;
     }
     Ok(window.into_sorted_rows())
+}
+
+fn term_pair(clauses: &[Clause]) -> Option<[&str; 2]> {
+    fn exact_term(clause: &Clause) -> Option<&str> {
+        match &clause.target {
+            Target::Term(term)
+                if clause.occur == Occur::Should
+                    && clause.property.is_none()
+                    && clause.boost == 1.0 =>
+            {
+                Some(term)
+            }
+            _ => None,
+        }
+    }
+    let [first, second] = clauses else {
+        return None;
+    };
+    Some([exact_term(first)?, exact_term(second)?])
+}
+
+fn term_scores<'a>(stats: &'a FieldStats, term: &str) -> impl Iterator<Item = (u32, f64)> + 'a {
+    stats
+        .postings
+        .get(term)
+        .into_iter()
+        .flat_map(move |postings| {
+            let idf = bm25_idf(stats.n(), postings.df() as f64);
+            let avgdl = stats.avgdl();
+            postings.doc_tf_iter().map(move |(doc, tf)| {
+                (
+                    doc,
+                    bm25_score(1.0, idf, f64::from(tf), stats.doc_len(doc), avgdl),
+                )
+            })
+        })
+}
+
+/// A two-list union in document order. The single positive contribution
+/// per clause needs no intermediate field fold; add shared documents in
+/// query order, then offer each document to the same top window.
+fn merge_term_pair(
+    corpus: &Corpus,
+    stats: &FieldStats,
+    [first, second]: [&str; 2],
+    mut window: TopWindow,
+) -> Vec<(i64, f64)> {
+    let mut first = term_scores(stats, first);
+    let mut second = term_scores(stats, second);
+    let (mut left, mut right) = (first.next(), second.next());
+    let mut scored = 0;
+    while let (Some((a, sa)), Some((b, sb))) = (left, right) {
+        let (doc, score) = match a.cmp(&b) {
+            std::cmp::Ordering::Less => {
+                left = first.next();
+                (a, sa)
+            }
+            std::cmp::Ordering::Greater => {
+                right = second.next();
+                (b, sb)
+            }
+            std::cmp::Ordering::Equal => {
+                left = first.next();
+                right = second.next();
+                (a, sa + sb)
+            }
+        };
+        scored += 1;
+        window.push(score, corpus.docs[doc as usize]);
+    }
+    for (doc, score) in left.into_iter().chain(first).chain(right).chain(second) {
+        scored += 1;
+        window.push(score, corpus.docs[doc as usize]);
+    }
+    note_docs_scored(scored);
+    window.into_sorted_rows()
 }
 
 /// The scan's scored-documents count — the differential suite's work pin:

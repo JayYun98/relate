@@ -18,7 +18,7 @@ use super::analyzer::PositionedToken;
 use super::corpus::CorpusMemo;
 use super::query::{parse, Occur};
 use super::scoring::{bm25_idf, bm25_score, resolve_clause, FieldMatch, ResolvedClause};
-use super::{rank, resolve_analyzers, take_docs_scored, Analyzer, FulltextScan};
+use super::{resolve_analyzers, search, take_docs_scored, Analyzer, FulltextScan};
 use crate::exec::candidates::{index_population, TopWindow};
 use crate::exec::test_support::exec_autocommit;
 use crate::graph::Graph;
@@ -303,7 +303,7 @@ fn posting_rank(
     skip: usize,
     limit: usize,
 ) -> Vec<(i64, f64)> {
-    rank(memo, graph, scan, query, TopWindow::new(skip, limit), &[]).expect("a battery query scans")
+    search(memo, graph, scan, query, skip, limit, &[]).expect("a battery query scans")
 }
 
 /// The differential: every battery query, every window, both indexes,
@@ -422,7 +422,7 @@ fn the_scan_scores_only_the_admitted_documents() {
     let memo = CorpusMemo::new(&graph);
     let run = |query: &str| -> (usize, u64) {
         let scan = resolve_analyzers(&graph, "pin_ft", None).unwrap();
-        let rows = rank(&memo, &graph, &scan, query, TopWindow::new(0, 10), &[]).unwrap();
+        let rows = posting_rank(&graph, &memo, &scan, query, 0, 10);
         (rows.len(), take_docs_scored())
     };
     // A term no document holds: no rows, and no document scored.
@@ -486,7 +486,7 @@ fn second_statement_work_is_flat_across_index_sizes() {
             let memo = CorpusMemo::new(&graph);
             let scan = resolve_analyzers(&graph, &format!("ft_{label}"), None).unwrap();
             let _ = take_docs_scored();
-            let rows = rank(&memo, &graph, &scan, query, TopWindow::new(0, 10), &[]).unwrap();
+            let rows = posting_rank(&graph, &memo, &scan, query, 0, 10);
             (
                 rows.len(),
                 take_docs_scored(),
