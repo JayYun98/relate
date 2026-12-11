@@ -1,0 +1,8 @@
+{"case":"case-a","tool_call":"lookup","query_shape":"entity.lookup","trace_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","span_id":"bbbbbbbbbbbbbbbb","attempt":1,"db_reads":8}
+{"case":"case-a","tool_call":"lookup","query_shape":"entity.lookup","trace_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","span_id":"cccccccccccccccc","attempt":2,"db_reads":12}
+{"case":"case-a","tool_call":"other-lookup","query_shape":"entity.lookup","trace_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","span_id":"dddddddddddddddd","attempt":1,"db_reads":1}
+{"case":"case-b","tool_call":"lookup","query_shape":"entity.lookup","trace_id":"dddddddddddddddddddddddddddddddd","span_id":"ffffffffffffffff","attempt":1,"db_reads":21}
+{"case":"case-incomplete","tool_call":"lookup","query_shape":"entity.lookup","trace_id":"00000000000000000000000000000002","span_id":"0000000000000002","attempt":1,"db_reads":99}
+{"case":"case-incomplete","tool_call":"lookup","query_shape":"entity.lookup","trace_id":"00000000000000000000000000000002","span_id":"0000000000000003","attempt":2}
+{"case":"case-shape","tool_call":"lookup","query_shape":"entity.lookup.v2","trace_id":"00000000000000000000000000000004","span_id":"0000000000000005","attempt":1,"db_reads":20}
+{"case":"case-head-only","tool_call":"lookup","query_shape":"entity.lookup","trace_id":"00000000000000000000000000000006","span_id":"0000000000000007","attempt":1,"db_reads":5}

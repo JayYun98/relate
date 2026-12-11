@@ -1,0 +1,5 @@
+{"case":"case-a","tool_call":"lookup","query_shape":"entity.lookup","trace_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","span_id":"aaaaaaaaaaaaaaaa","attempt":1,"db_reads":10}
+{"case":"case-b","tool_call":"lookup","query_shape":"entity.lookup","trace_id":"cccccccccccccccccccccccccccccccc","span_id":"eeeeeeeeeeeeeeee","attempt":1,"db_reads":12}
+{"case":"case-incomplete","tool_call":"lookup","query_shape":"entity.lookup","trace_id":"00000000000000000000000000000001","span_id":"0000000000000001","attempt":1,"db_reads":0}
+{"case":"case-shape","tool_call":"lookup","query_shape":"entity.lookup","trace_id":"00000000000000000000000000000003","span_id":"0000000000000004","attempt":1,"db_reads":10}
+{"case":"case-base-only","tool_call":"lookup","query_shape":"entity.lookup","trace_id":"00000000000000000000000000000005","span_id":"0000000000000006","attempt":1,"db_reads":null}
