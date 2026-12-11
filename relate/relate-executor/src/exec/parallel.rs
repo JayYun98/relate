@@ -615,6 +615,50 @@ where
     Ok(())
 }
 
+/// Assign one static lane per scoped worker. Each caller slices its immutable
+/// inputs by lane; unlike chunk dispatch, workers do not claim each batch.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn run_lanes_parallel<Acc, Out, Work, Merge>(
+    ctx: ExecCtx<'_>,
+    max_lanes: usize,
+    per_worker_bytes: u64,
+    mut acc: Acc,
+    work: Work,
+    mut merge: Merge,
+) -> Result<Option<Acc>>
+where
+    Out: Send,
+    Work: Fn(ExecCtx<'_>, usize, usize, &AtomicBool) -> Result<Out> + Sync,
+    Merge: FnMut(&mut Acc, Out) -> Result<()>,
+{
+    let configured = relate_core::resolve_query_threads();
+    let Some(workers) = reserve_workers(configured.min(max_lanes), per_worker_bytes) else {
+        return Ok(None);
+    };
+    let Some(shared) = ctx.graph.shared_read_view() else {
+        return Ok(None);
+    };
+    let abort = AtomicBool::new(false);
+    let lane = AtomicUsize::new(0);
+    spawn_workers(
+        ctx,
+        &shared,
+        workers,
+        &abort,
+        &mut acc,
+        |worker_ctx| {
+            work(
+                worker_ctx,
+                lane.fetch_add(1, Ordering::Relaxed),
+                workers,
+                &abort,
+            )
+        },
+        &mut merge,
+    )?;
+    Ok(Some(acc))
+}
+
 /// Run chunks of `items` (e.g. 64-lane MS-BFS seed chunks or WCOJ start
 /// candidates) in parallel across read-only MVCC worker threads using
 /// lock-free work stealing, with worker count and chunk size decided by

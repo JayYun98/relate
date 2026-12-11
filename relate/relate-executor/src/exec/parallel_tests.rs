@@ -328,6 +328,100 @@ fn multi_hop_parallel_fanout_below_4096_starts_matches_serial_and_profile() {
     });
 }
 
+#[test]
+fn parallel_supernode_first_hop_preserves_match_and_profile() {
+    let b = Builder::new();
+    let hub = b.node("hub", &["Seed", "Mid", "End"]);
+    let other = b.node("other", &["Seed"]);
+    let first = b.node("first", &["Mid"]);
+    let end = b.anon(&["End"]);
+
+    // One row has enough edges for a split, with a parallel edge and a
+    // deletion at the same endpoints. Unrelated starts must still run once.
+    b.rel(hub, first, "E", &[("remove", Value::Bool(true))]);
+    b.edge(hub, first);
+    b.edge(other, first);
+    b.rel(first, end, "F", &[]);
+    b.rel(first, hub, "F", &[]);
+    b.edge(hub, hub);
+    b.rel(hub, end, "F", &[]);
+    for _ in 0..16_384 {
+        let mid = b.anon(&["Mid"]);
+        let end = b.anon(&["End"]);
+        b.edge(hub, mid);
+        b.rel(mid, end, "F", &[]);
+    }
+    let graph = b.done();
+    let pin = graph.pin_now().unwrap();
+    let scratch = write_scratch(&graph);
+    exec_write(
+        &graph,
+        &scratch,
+        "MATCH ()-[r:E {remove: true}]->() DELETE r",
+    )
+    .unwrap();
+    commit_scratch(&graph, scratch);
+
+    let q = "MATCH (a:Seed)-[:E]->(b:Mid)-[:F]->(c:End) WHERE a <> c RETURN count(*)";
+    let expected = vec![vec![Value::Int(16_388)]];
+    assert_eq!(
+        with_query_threads(4, || exec_cypher(&graph, q)).rows,
+        expected
+    );
+    let (rows, peak) =
+        with_query_threads(4, || crate::exec::test_support::profiled_metered(&graph, q));
+    assert_eq!(rows, expected);
+    assert!(
+        peak >= 16_384 * 8 + 2 * 72 * 1024,
+        "split count workspace peak: {peak}"
+    );
+    assert_serial_parallel_parity(&graph, q);
+    assert_profile_parity(&graph, q);
+    let seen = with_query_threads(4, || profiled(&graph, q));
+    assert!(seen
+        .iter()
+        .any(|r| r.rows == Some(16_388) && r.reads.neighbor_walks >= 32_768));
+
+    let params = BTreeMap::new();
+    let logical = plan(parse_and_lower(q).unwrap(), &mut |_| false).unwrap();
+    let req = ExecRequest::new(&logical, &params, q);
+    let read = ExecGraph::read_at(&graph, pin.ts());
+    let pinned = with_query_threads(4, || execute(&read, &req)).unwrap();
+    assert_eq!(pinned.rows, vec![vec![Value::Int(16_389)]]);
+    drop(pin);
+
+    let cap = 24 * CHARGE_QUANTUM_BYTES;
+    let pool = TestPool::new(cap);
+    let mut ledger = TokenLedger::new(cap, 0, pool.clone());
+    {
+        let _guard = LedgerGuard::install(&mut ledger);
+        let result = with_query_threads(4, || execute(&ExecGraph::read(&graph), &req)).unwrap();
+        assert_eq!(result.rows, expected);
+        assert_eq!(workspace_meter().unwrap().0, 0);
+    }
+    drop(ledger);
+    assert_eq!(pool.reserved(), 0);
+
+    let token = CancelToken::new();
+    token.cancel();
+    let cancelled = ExecGraph::read(&graph).with_cancel(Some(&token));
+    assert!(matches!(
+        with_query_threads(4, || execute(&cancelled, &req)),
+        Err(Error::Cancelled)
+    ));
+
+    let scratch = write_scratch(&graph);
+    exec_write(
+        &graph,
+        &scratch,
+        "MATCH (a:Seed {id:'hub'}), (b:Mid {id:'first'}) CREATE (a)-[:E]->(b)",
+    )
+    .unwrap();
+    let overlay = ExecGraph::write(&graph, &scratch);
+    let pending = with_query_threads(4, || execute(&overlay, &req)).unwrap();
+    assert_eq!(pending.rows, vec![vec![Value::Int(16_389)]]);
+}
+
 fn assert_wcoj_profile_parity(graph: &Graph, cypher: &str) {
     let rec1 = with_query_threads(1, || profiled(graph, cypher));
     let rec4 =

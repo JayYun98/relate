@@ -56,6 +56,15 @@ impl<'a> PreparedNodeFilter<'a> {
         Ok(Self { labels, check })
     }
 
+    /// Use one node-store read guard for a batch of static label checks,
+    /// instead of taking a guard on each miss in the worker-local label memo.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn prefer_batched_labels(&mut self) {
+        if matches!(self.check, NodeCheck::Memo(_)) {
+            self.check = NodeCheck::LabelsOnly;
+        }
+    }
+
     /// Whether this filter admits every live node (captured from
     /// [`NodeTarget::unfiltered`] at preparation time).
     #[inline]

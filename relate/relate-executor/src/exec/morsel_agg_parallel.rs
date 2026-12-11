@@ -32,6 +32,9 @@ use super::parallel_budget::{self, PipelineEnds};
 use super::pushdown::Residual;
 use super::WalkTallies;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod supernode;
+
 /// Owned worker-local aggregate state returned across `std::thread::scope` and
 /// merged sequentially on the coordinator thread.
 pub(super) struct PartialSink {
@@ -642,6 +645,14 @@ fn run_morsel_agg_general_on_stream(
             parallel_budget::pipeline_budget(ctx.graph, n_starts, &chain.hops, PipelineEnds::Plain);
         let per_worker = (PipelineRunner::total_stage_bytes(hops, false) as u64)
             .saturating_add(sink.scratch_bytes);
+        #[cfg(not(target_arch = "wasm32"))]
+        if key_specs.is_empty()
+            && matches!(agg_specs.as_slice(), [AggSpec::CountStar])
+            && bound_nodes.iter().all(Option::is_none)
+            && supernode::try_run_count(ctx, chain, stream, per_worker, sink)?.is_some()
+        {
+            return Ok(());
+        }
         parallel::run_stream_parallel(
             ctx,
             stream,

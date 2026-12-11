@@ -655,6 +655,60 @@ impl<'a> PipelineRunner<'a> {
             .expand_stage(self.ctx, &mut self.stage_chunks, 0, sink)
     }
 
+    /// Run a slice of one admitted start's directed first hop. Resolve at the
+    /// same timestamp as the ordinary walk and feed the same first stage filter
+    /// and downstream stages. No graph read guard survives a stage flush.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn execute_first_hop_span(
+        &mut self,
+        start: NodeId,
+        ids: &[RelId],
+        filter: &mut PreparedNodeFilter<'a>,
+        sink: &mut dyn MorselSink,
+        abort: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
+        debug_assert!(!self.core.cross_filters.has_start_filters());
+        debug_assert!(self.core.hops[0].expand_into.is_none());
+        self.ctx.graph.check_cancelled()?;
+        if !filter.admits(self.ctx, start)? {
+            return Ok(());
+        }
+        let (curr, rest) = self.stage_chunks.split_at_mut(1);
+        let input = &mut curr[0];
+        input.clear();
+        input.nodes[0].push(start);
+        let dir = self.core.hops[0].traverse;
+        let ts = self.ctx.graph.snapshot_ts();
+        for batch in ids.chunks(BATCH_ROWS) {
+            if abort.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            self.ctx.graph.cancel_ticks_n(batch.len())?;
+            {
+                let rels = self.ctx.graph.base().rels_read_guard();
+                for &rid in batch {
+                    let Some((a, b)) = rels.rel_ends_at(rid, ts) else {
+                        continue;
+                    };
+                    if let Some(peer) = crate::store::hop_other(start, a, b, dir) {
+                        PipelineCore::push_hop_candidate(
+                            &self.core.tallies,
+                            input,
+                            &mut rest[0],
+                            0,
+                            0,
+                            None,
+                            rid,
+                            peer,
+                        );
+                    }
+                }
+            }
+            self.core.flush_and_filter_hop(self.ctx, rest, 0, sink)?;
+        }
+        Ok(())
+    }
+
     /// Stream `starts` (either chunked `IdVec` `AllNodes` or pre-selected `Ids`),
     /// optionally attaching a per-start multiplicity weight before entering the
     /// pipeline hops.

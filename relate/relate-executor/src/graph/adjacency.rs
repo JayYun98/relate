@@ -343,6 +343,34 @@ impl Graph {
         .filter(move |&(_, scan_dir)| dir == Direction::Both || dir == scan_dir)
     }
 
+    /// Copy the visible IDs of one directed, typed hop into precharged scratch.
+    /// A concurrent insert that outgrows the buffer makes the caller decline.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn copy_directed_hop_ids_at(
+        &self,
+        id: NodeId,
+        dir: relate_ir::Direction,
+        ts: u64,
+        type_id: u32,
+        out: &mut Vec<RelId>,
+    ) -> bool {
+        use relate_ir::Direction;
+        let side = match dir {
+            Direction::Outgoing => self.out_side(),
+            Direction::Incoming => self.in_side(),
+            Direction::Both => return false,
+        };
+        side.with_adj(id, |adj, region| {
+            let needed = adj.total_len(region, type_id);
+            if needed > out.capacity() - out.len() {
+                return false;
+            }
+            adj.for_each_hop_of(region, type_id, ts, |hop| out.push(hop.id));
+            true
+        })
+        .unwrap_or(false)
+    }
+
     /// The incoming adjacency pair — the one place `in_adj` meets
     /// `sealed_in`.
     pub(super) fn in_side(&self) -> AdjSide<'_> {
