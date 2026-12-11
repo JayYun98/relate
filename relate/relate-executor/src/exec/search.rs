@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use relate_core::{Error, Result, Value};
+use relate_core::{tokens::WorkspaceCharge, Error, Result, Value};
 use relate_ir::{
     Expr, PathPattern, PatternPayload, SearchClause, SearchIndexSpec, SearchKind, SearchSpec,
 };
@@ -34,10 +34,12 @@ mod combine;
 mod deferred;
 mod direct;
 mod growth;
+mod source_scores;
 
 use combine::combine_candidates;
 use deferred::deferred_search_rows;
 use direct::{direct_search_rows, pre_bound_search_rows};
+use source_scores::SourceScores;
 
 /// The SEARCH clause's legacy `InvalidValueType` detail channel: the class
 /// token is spelled once for the helper's users here, the call site owns
@@ -97,6 +99,18 @@ fn eval_window_int(
 pub(super) struct SearchEnv<'a> {
     ctx: ExecCtx<'a>,
     corpora: fulltext::CorpusMemo,
+    source_aliases: Vec<&'a SmallName>,
+}
+
+impl SearchEnv<'_> {
+    fn attach_source_scores(&self, row: &mut Row, hits: &[(SmallName, f64)]) {
+        for name in &self.source_aliases {
+            row.insert(name.to_string(), Value::Null);
+        }
+        for (name, score) in hits {
+            row.insert(name.to_string(), Value::Float(*score));
+        }
+    }
 }
 
 /// What an un-deferred row source reads about its MATCH clause: the clause's
@@ -118,21 +132,13 @@ struct RowSourceCtx<'a> {
 pub(super) struct SpecCandidates {
     kind: EntityKind,
     candidates: Vec<(Value, f64)>,
+    source_scores: SourceScores,
     /// For an index fetch: `true` when the fetch filled its depth, so a
     /// wider fetch may reach deeper candidates and the growth loop
     /// continues; `false` when the scan is exhausted or the source
     /// cannot widen, and the loop stops. A fused rank list is a fixed
     /// window, so the fusion always answers `false`.
     may_widen: bool,
-}
-
-/// The OPTIONAL rule's null row for one input row: the pattern's bound
-/// variables nulled, the score column (if named) nulled -- the one shape
-/// `search_match_clause` emits for an input row its sources left unmatched.
-fn optional_null_row(mut row: Row, patterns: &[PathPattern], score_var: Option<&SmallName>) -> Row {
-    bind_pattern_nulls(&mut row, patterns);
-    attach_score(&mut row, score_var, Value::Null);
-    row
 }
 
 /// The growth demand one fetch carries: the growth loops widen an index
@@ -326,6 +332,7 @@ fn search_index_candidates(
     Ok(Some(SpecCandidates {
         kind,
         candidates,
+        source_scores: SourceScores::empty(),
         may_widen,
     }))
 }
@@ -442,7 +449,14 @@ pub(crate) fn search_match_clause(
     // binding and the pattern matches per candidate (`direct`).
     let reads_pattern = search_reads_pattern(search, patterns);
     let corpora = fulltext::CorpusMemo::new(ctx.graph);
-    let env = SearchEnv { ctx, corpora };
+    let env = SearchEnv {
+        ctx,
+        corpora,
+        source_aliases: search.spec.source_score_vars(),
+    };
+    let _alias_charge = WorkspaceCharge::retain_with(|| {
+        (env.source_aliases.capacity() * std::mem::size_of::<&SmallName>()) as u64
+    })?;
     let mut out = Vec::new();
     for input in rows {
         let mut matched = if reads_pattern {
@@ -480,11 +494,11 @@ pub(crate) fn search_match_clause(
         // source match and no produced row both mean the input row rides
         // through with the score null.
         let matched = if matched.is_empty() && optional {
-            vec![optional_null_row(
-                input,
-                patterns,
-                search.score_var.as_ref(),
-            )]
+            let mut row = input;
+            bind_pattern_nulls(&mut row, patterns);
+            attach_score(&mut row, search.score_var.as_ref(), Value::Null);
+            env.attach_source_scores(&mut row, &[]);
+            vec![row]
         } else {
             matched
         };

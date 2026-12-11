@@ -196,7 +196,7 @@ struct RowState {
 /// decides survival once the row's WHERE verdict is known.
 fn deferred_row_binding(
     env: &SearchEnv<'_>,
-    row: &Row,
+    row: &mut Row,
     window: super::SearchWindow,
     extra: usize,
     binding_kind: Option<EntityKind>,
@@ -234,5 +234,10 @@ fn deferred_row_binding(
     };
     let id = candidate_entity_id(bound)?;
     let score = fetched.candidates[rank].1;
+    // Only COMBINE has source aliases and its window never widens. Put
+    // its evidence on the matched row while the charged fetch is live.
+    if !env.source_aliases.is_empty() {
+        env.attach_source_scores(row, fetched.source_scores.hits(id));
+    }
     Ok(Some((id, rank, score)))
 }

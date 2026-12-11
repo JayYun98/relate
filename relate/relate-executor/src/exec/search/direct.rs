@@ -7,7 +7,9 @@
 use relate_core::{Result, Value};
 
 use super::growth::{grow_candidates, Round};
-use super::{attach_score, spec_window, RowSourceCtx, SearchEnv};
+use super::{
+    attach_score, candidate_entity_id, spec_window, RowSourceCtx, SearchEnv, SourceScores,
+};
 use crate::exec::match_clause::match_clause;
 use crate::row::Row;
 
@@ -18,9 +20,16 @@ fn match_candidate(
     input: &Row,
     source: &RowSourceCtx<'_>,
     (candidate, score): (Value, f64),
+    source_scores: &SourceScores,
 ) -> Result<Vec<Row>> {
     let search = source.search;
     let mut seeded = input.clone();
+    if !env.source_aliases.is_empty() {
+        env.attach_source_scores(
+            &mut seeded,
+            source_scores.hits(candidate_entity_id(&candidate)?),
+        );
+    }
     seeded.insert(search.binding_var.to_string(), candidate);
     attach_score(&mut seeded, search.score_var.as_ref(), Value::Float(score));
     match_clause(
@@ -75,9 +84,9 @@ pub(super) fn direct_search_rows(
         search,
         source.binding_kind,
         window,
-        |candidates| {
+        |candidates, source_scores| {
             for candidate in candidates {
-                let matched = match_candidate(env, input, source, candidate)?;
+                let matched = match_candidate(env, input, source, candidate, source_scores)?;
                 if matched.is_empty() {
                     continue;
                 }
@@ -140,7 +149,7 @@ pub(super) fn pre_bound_search_rows(
         search,
         source.binding_kind,
         window,
-        |candidates| {
+        |candidates, source_scores| {
             // An entity appears once in its own ranking (a wider window only
             // appends lower-ranked entities), so its candidate is the row's
             // one verdict: kept rows or none, never another round.
@@ -150,7 +159,7 @@ pub(super) fn pre_bound_search_rows(
             else {
                 return Ok(Round::NeedMore);
             };
-            verdict = match_candidate(env, input, source, candidate)?;
+            verdict = match_candidate(env, input, source, candidate, source_scores)?;
             Ok(Round::Done)
         },
     )?;

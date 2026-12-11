@@ -434,3 +434,190 @@ fn the_hybrid_search_opt_in_name_enables_combine() {
     let result = c.query(WEIGHTED_COMBINE_QUERY).unwrap();
     assert_eq!(result.rows.len(), 5);
 }
+
+const CONCEPT_VECTOR: &str = "VECTOR INDEX concept_embedding FOR [1.0, 0.0] LIMIT 3";
+const CONCEPT_TEXT: &str = "FULLTEXT INDEX concept_text FOR 'relay' LIMIT 3";
+
+fn concept_store() -> relate::Connection {
+    let mut c = common::fixtures::gated_connection(&[PreviewFeature::HybridSearch]);
+    for query in [
+        "CREATE VECTOR INDEX concept_embedding FOR (c:Concept) ON c.embedding          OPTIONS {indexConfig: {`vector.dimensions`: 2, `vector.similarity_function`: 'cosine'}}",
+        "CREATE FULLTEXT INDEX concept_text FOR (c:Concept) ON EACH [c.text]",
+        "CREATE (:Concept {id:'A', text:'relay relay', embedding:[1.0, 0.0]}),                 (:Concept {id:'B', text:'beacon', embedding:[0.0, 1.0]}),                 (:Concept {id:'M', text:'relay'}),                 (:Concept {id:'Z', text:'relay obsolete', embedding:[-1.0, 0.0]})",
+    ] {
+        c.query(query).unwrap();
+    }
+    c
+}
+
+#[test]
+fn combine_source_scores_equal_standalone_and_leave_wrrf_unchanged() {
+    use common::plan::{metrics, plan, served};
+
+    let mut c = concept_store();
+    let plain = c.query(&format!(
+        "PROFILE MATCH (c:Concept) SEARCH c IN (COMBINE ({CONCEPT_VECTOR}, {CONCEPT_TEXT})          USING WRRF) SCORE AS fused RETURN c.id, fused"
+    )).unwrap();
+    assert_eq!(titles(&plain), ["A", "Z", "B", "M"]); // Includes the id-ascending tie.
+    let query = format!(
+        "PROFILE MATCH (c:Concept) SEARCH c IN (COMBINE ({CONCEPT_VECTOR} SCORE AS v,          {CONCEPT_TEXT} SCORE AS t) USING WRRF) SCORE AS fused RETURN c.id, fused, v, t"
+    );
+    let aliased = c.query(&query).unwrap();
+    assert_eq!(
+        aliased.rows.iter().map(|row| &row[..2]).collect::<Vec<_>>(),
+        plain.rows.iter().map(Vec::as_slice).collect::<Vec<_>>()
+    );
+    let (plain_op, aliased_op) = (
+        served(plan(&plain)).unwrap(),
+        served(plan(&aliased)).unwrap(),
+    );
+    assert_eq!(plain_op.operator, aliased_op.operator);
+    let (plain_metrics, aliased_metrics) =
+        (metrics(plain_op).unwrap(), metrics(aliased_op).unwrap());
+    assert_eq!(plain_metrics.db_hits, aliased_metrics.db_hits);
+    assert!(aliased_metrics.peak_working_set_bytes > plain_metrics.peak_working_set_bytes);
+
+    for (column, source) in [(2, CONCEPT_VECTOR), (3, CONCEPT_TEXT)] {
+        let standalone = c
+            .query(&format!(
+                "MATCH (c:Concept) SEARCH c IN ({source}) SCORE AS s RETURN c.id, s"
+            ))
+            .unwrap();
+        for row in &aliased.rows {
+            let expected = standalone
+                .rows
+                .iter()
+                .find(|hit| hit[0] == row[0])
+                .map_or(&Value::Null, |hit| &hit[1]);
+            assert_eq!(&row[column], expected, "source {source}, row {row:?}");
+        }
+    }
+    assert_eq!(float(&aliased.rows[1][2]), 0.0);
+    assert_eq!(aliased.rows[3][2], Value::Null);
+    let shortened = c
+        .query(&query.replace("LIMIT 3 SCORE AS v", "LIMIT 2 SCORE AS v"))
+        .unwrap();
+    let z = shortened
+        .rows
+        .iter()
+        .find(|row| row[0] == Value::String("Z".into()))
+        .unwrap();
+    assert_eq!(z[2], Value::Null);
+    assert_eq!(z[3], aliased.rows[1][3]);
+}
+
+#[test]
+fn combine_source_scores_obey_nested_limits_and_distinguish_the_same_index() {
+    let mut c = concept_store();
+    let query = format!(
+        "MATCH (c:Concept) SEARCH c IN (COMBINE (COMBINE (            {CONCEPT_VECTOR} SCORE AS v, {CONCEPT_TEXT} SCORE AS relayScore          ) USING WRRF LIMIT 1 SCORE AS child WEIGHT 2,          FULLTEXT INDEX concept_text FOR 'obsolete' LIMIT 3 SCORE AS obsoleteScore          ) USING WRRF) SCORE AS fused          RETURN c.id, v, relayScore, child, obsoleteScore, fused"
+    );
+    let result = c.query(&query).unwrap();
+    assert_eq!(titles(&result), ["A", "Z"]);
+    let a = &result.rows[0];
+    let z = &result.rows[1];
+    assert_eq!(float(&a[3]), 2.0 / 61.0);
+    assert_eq!(a[4], Value::Null);
+    assert_eq!(&z[1..4], &[Value::Null, Value::Null, Value::Null]);
+    assert_eq!(float(&z[5]), 1.0 / 61.0);
+
+    let widened = c
+        .query(&query.replace("LIMIT 1 SCORE AS child", "LIMIT 2 SCORE AS child"))
+        .unwrap();
+    assert_eq!(titles(&widened), ["Z", "A"]);
+    let z = &widened.rows[0];
+    assert_eq!(float(&z[1]), 0.0);
+    assert_eq!(float(&z[3]), 2.0 / 63.0);
+    assert_eq!(float(&z[5]), 2.0 / 62.0 + 1.0 / 61.0);
+    assert_eq!(z[4], result.rows[1][4]);
+    assert_ne!(z[2], z[4]); // Different queries of concept_text, different scores.
+}
+
+#[test]
+fn combine_source_scores_bind_in_where_optional_prebound_and_deferred_paths() {
+    let mut c = concept_store();
+    let spec =
+        format!("COMBINE ({CONCEPT_VECTOR} SCORE AS v, {CONCEPT_TEXT} SCORE AS t) USING WRRF");
+    let filtered = c
+        .query(&format!(
+            "MATCH (c:Concept) SEARCH c IN ({spec}) WHERE v = 0.0 WITH c, t RETURN c.id, t"
+        ))
+        .unwrap();
+    assert_eq!(titles(&filtered), ["Z"]);
+    assert!(float(&filtered.rows[0][1]) > 0.0);
+
+    let optional = c.query(&format!(
+        "OPTIONAL MATCH (c:Concept) SEARCH c IN ({spec} LIMIT 1) SCORE AS fused          WHERE v = 0.0 RETURN c, v, t, fused"
+    )).unwrap();
+    assert_eq!(optional.rows, vec![vec![Value::Null; 4]]); // Post-filter; no backfill.
+
+    let prebound = c
+        .query(&format!(
+            "MATCH (c:Concept {{id:'Z'}}) WITH c MATCH (c) SEARCH c IN ({spec}) RETURN c.id, v, t"
+        ))
+        .unwrap();
+    assert_eq!(
+        prebound.rows,
+        filtered
+            .rows
+            .iter()
+            .map(|row| { vec![row[0].clone(), Value::Float(0.0), row[1].clone()] })
+            .collect::<Vec<_>>()
+    );
+
+    let per_row = spec
+        .replace("[1.0, 0.0]", "seed.embedding")
+        .replace("'relay'", "seed.text");
+    let deferred = c.query(&format!(
+        "MATCH (seed:Concept), (c:Concept) SEARCH c IN ({per_row})          WHERE seed.id IN ['A', 'Z'] AND c.id = 'Z' RETURN seed.id, v ORDER BY seed.id"
+    )).unwrap();
+    assert_eq!(titles(&deferred), ["A", "Z"]);
+    assert_eq!(float(&deferred.rows[0][1]), 0.0);
+    assert_eq!(float(&deferred.rows[1][1]), 1.0);
+}
+
+#[test]
+fn combine_source_scores_require_distinct_output_names_and_the_preview() {
+    use common::rows::assert_rejected;
+
+    let mut c = concept_store();
+    let spec =
+        format!("COMBINE ({CONCEPT_VECTOR} SCORE AS v, {CONCEPT_TEXT} SCORE AS t) USING WRRF");
+    let query = format!("MATCH (c:Concept) SEARCH c IN ({spec}) RETURN v, t");
+    assert_preview_closed_on(&mut connection(), PreviewFeature::HybridSearch, &query);
+    for invalid in [
+        query.replace("SCORE AS t", "SCORE AS v"),
+        query.replace(") RETURN", ") SCORE AS v RETURN"),
+        query.replace("SCORE AS v", "SCORE AS c"),
+        format!("WITH 1 AS v {query}"),
+    ] {
+        assert_rejected(&mut c, &invalid, "already defined");
+    }
+    assert_rejected(
+        &mut c,
+        &query.replace("FOR 'relay'", "FOR v"),
+        "not defined",
+    );
+}
+
+#[test]
+fn combine_source_scores_export_from_scoped_call_and_cannot_rebind_imports() {
+    use common::rows::assert_rejected;
+
+    let mut c = concept_store();
+    let spec =
+        format!("COMBINE ({CONCEPT_VECTOR} SCORE AS v, {CONCEPT_TEXT} SCORE AS t) USING WRRF");
+    let result = c.query(&format!(
+        "MATCH (c:Concept {{id:'Z'}}) CALL (c) {{ MATCH (c) SEARCH c IN ({spec}) RETURN * }}          RETURN c.id, v, t"
+    )).unwrap();
+    assert_eq!(titles(&result), ["Z"]);
+    assert_eq!(float(&result.rows[0][1]), 0.0);
+    assert!(float(&result.rows[0][2]) > 0.0);
+    assert_rejected(
+        &mut c,
+        &format!(
+        "WITH 1 AS v CALL (v) {{ MATCH (c:Concept) SEARCH c IN ({spec}) RETURN t }} RETURN v, t"
+    ),
+        "already defined",
+    );
+}

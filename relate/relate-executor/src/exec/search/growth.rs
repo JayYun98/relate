@@ -18,7 +18,9 @@ use relate_core::{Result, Value};
 use relate_ir::SearchClause;
 use relate_model::EntityKind;
 
-use super::{check_binding_kind, search_spec_candidates, Growth, SearchEnv, SearchWindow};
+use super::{
+    check_binding_kind, search_spec_candidates, Growth, SearchEnv, SearchWindow, SourceScores,
+};
 use crate::row::Row;
 
 /// What a scan shape's `take` decides after seeing one round's new
@@ -49,7 +51,7 @@ pub(super) fn grow_candidates(
     search: &SearchClause,
     binding_kind: Option<EntityKind>,
     window: SearchWindow,
-    mut take: impl FnMut(Vec<(Value, f64)>) -> Result<Round>,
+    mut take: impl FnMut(Vec<(Value, f64)>, &SourceScores) -> Result<Round>,
 ) -> Result<()> {
     if window.satisfied(0) {
         return Ok(());
@@ -72,7 +74,7 @@ pub(super) fn grow_candidates(
         );
         let fresh = fetched.candidates.split_off(processed);
         processed = seen;
-        if matches!(take(fresh)?, Round::Done) || !fetched.may_widen {
+        if matches!(take(fresh, &fetched.source_scores)?, Round::Done) || !fetched.may_widen {
             break;
         }
         extra = widen_extra(extra, window.limit);

@@ -15,6 +15,7 @@ use crate::eval::eval;
 use crate::exec::candidates::{ranked_candidates, TopWindow};
 use crate::row::Row;
 
+use super::source_scores::SourceScores;
 use super::{
     candidate_entity_id, invalid_value_type, search_spec_candidates, spec_window, Growth,
     SearchEnv, SearchWindow, SpecCandidates,
@@ -55,6 +56,7 @@ pub(super) fn combine_candidates(
     // scores only; the entities materialize from the windowed ids at
     // the end, never carried per source.
     let mut fused: HashMap<i64, f64> = HashMap::new();
+    let mut source_scores = SourceScores::empty();
     for source in &combine.sources {
         // An absent source query contributes no ranks -- the CIP's
         // "missing from a source" rule (zero contribution).
@@ -93,7 +95,9 @@ pub(super) fn combine_candidates(
         // the `limit` entries ranked after the SKIP — the same ranks the
         // scan-side offset once selected (ADR-0678). The fused window is
         // the combined specification's own LIMIT below.
-        for (rank, (candidate, _score)) in fetched
+        let alias = source.score_var.as_ref();
+        let carries_scores = alias.is_some() || !fetched.source_scores.is_empty();
+        for (rank, (candidate, score)) in fetched
             .candidates
             .into_iter()
             .skip(source_window.skip)
@@ -105,6 +109,9 @@ pub(super) fn combine_candidates(
                 .entry(id)
                 .and_modify(|score| *score += contribution)
                 .or_insert(contribution);
+            if carries_scores {
+                source_scores.record(id, alias, score, &fetched.source_scores)?;
+            }
         }
     }
     let Some(kind) = kind else {
@@ -126,6 +133,7 @@ pub(super) fn combine_candidates(
     Ok(Some(SpecCandidates {
         kind,
         candidates,
+        source_scores,
         // The fused window is a user constraint (keep the n best
         // fused results), not a fetched slice, so it never widens.
         may_widen: false,
