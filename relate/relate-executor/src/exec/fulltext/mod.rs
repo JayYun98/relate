@@ -87,6 +87,7 @@ use scoring::{clause_matches, resolve_clause, ClauseMatches, ResolvedClause, ENT
 mod analyzer;
 mod corpus;
 mod corpus_build;
+mod delta;
 mod distance;
 mod fold;
 mod query;
@@ -257,6 +258,10 @@ fn rank(
     let clauses = parse(query, analyzers.query)?;
     if clauses.is_empty() {
         return Ok(Vec::new());
+    }
+    if filters.is_empty() && delta::try_rank(graph, detail, analyzers.index, &clauses, &mut window)?
+    {
+        return Ok(window.into_sorted_rows());
     }
     let corpus = memo.corpus(graph, detail, analyzers.index)?;
     // Each clause beside its resolved match set — the posting lists carry

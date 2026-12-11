@@ -333,7 +333,9 @@ fn node_mutations_invalidate_selectively_and_match_oracle() {
         );
     }
 
-    // Invalidating writes: EACH must rebuild `ft_node` once and match the oracle.
+    // A qualified term uses the general corpus path. Every invalidating
+    // write must rebuild once on that path and agree with the oracle.
+    let p_qualified = common::values::params(&[("q", Value::String("title:rust".into()))]);
     let invalidating = [
         (
             "indexed-label create",
@@ -375,7 +377,7 @@ fn node_mutations_invalidate_selectively_and_match_oracle() {
     for (name, write_stmt) in invalidating {
         c.query(&write_stmt).unwrap();
         SINGLE_COUNTER.drain();
-        check_agree(&mut c, &search_q, &p_rust, name);
+        check_agree(&mut c, &search_q, &p_qualified, name);
         // Second statement after the rebuild hits the refreshed cache.
         check_agree(&mut c, proc_q, &p_rust, name);
         assert_eq!(
@@ -405,6 +407,85 @@ fn node_mutations_invalidate_selectively_and_match_oracle() {
     check_agree(&mut c, multi_q, &p_multi, "covered multi label prop edit");
     assert_eq!(MULTI_COUNTER.builds(), 1);
     assert_eq!(MULTI_COUNTER.serves(), 1);
+}
+
+#[test]
+fn exact_fulltext_delta_preserves_scores_and_snapshot_visibility() {
+    const COUNT: CorpusCounter<'static> = CorpusCounter::node(&["FtSmallDelta"], &["body"]);
+    let db = Database::open(":memory:").unwrap();
+    let mut c = db.connect().unwrap();
+    let mut pinned = db.connect().unwrap();
+    c.query("CREATE FULLTEXT INDEX ft_delta FOR (n:FtSmallDelta) ON EACH [n.body]")
+        .unwrap();
+    c.query("UNWIND range(0, 2047) AS i CREATE (:FtSmallDelta {id: i, body: 'common base'})")
+        .unwrap();
+    let profiled =
+        "PROFILE MATCH (n:FtSmallDelta) SEARCH n IN (FULLTEXT INDEX ft_delta FOR $q LIMIT 10) \
+                    SCORE AS s RETURN n.id AS id, s";
+    let procedure = "CALL db.index.fulltext.queryNodes('ft_delta', $q, {limit: 10}) \
+                     YIELD node, score RETURN node.id AS id, score";
+    let p = |q: &str| common::values::params(&[("q", Value::String(q.into()))]);
+    let old = answer(&mut c, profiled, &p("common"));
+    assert_eq!(COUNT.builds(), 1);
+    pinned.begin().unwrap();
+    assert_eq!(answer(&mut pinned, profiled, &p("common")), old);
+
+    // Repeated edits of one ID, a term introduced by the last edit, a
+    // formerly matching property removed, and a string-array replacement.
+    c.query("MATCH (n:FtSmallDelta {id: 0}) SET n.body = 'transient common'")
+        .unwrap();
+    c.query("MATCH (n:FtSmallDelta {id: 0}) SET n.body = ['beacon', 'beacon extra']")
+        .unwrap();
+    c.query("MATCH (n:FtSmallDelta {id: 1}) REMOVE n.body")
+        .unwrap();
+    for term in ["beacon", "common", "transient"] {
+        let params = p(term);
+        let fresh = oracle(&mut c, profiled, &params);
+        assert_eq!(answer(&mut c, profiled, &params), fresh, "SEARCH {term}");
+        assert_eq!(COUNT.builds(), 0, "small property delta must not rebuild");
+        assert_eq!(
+            answer(&mut c, procedure, &params),
+            oracle(&mut c, procedure, &params)
+        );
+        assert_eq!(COUNT.builds(), 0, "procedure should also avoid a rebuild");
+    }
+    let updated = answer(&mut c, profiled, &p("common"));
+    assert_eq!(updated[0].0, 2);
+    assert_ne!(updated[0].1, old[0].1, "BM25 field statistics must change");
+    let result = c.query_with_params(profiled, p("beacon")).unwrap();
+    assert_search_plan(&result, "dirty exact term");
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(answer(&mut pinned, profiled, &p("common")), old);
+    pinned.rollback().unwrap();
+
+    // An unbounded procedure keeps the general rank path and its budget.
+    let unbounded = "CALL db.index.fulltext.queryNodes('ft_delta', $q) \
+                     YIELD node, score RETURN node.id AS id, score";
+    let common = p("common");
+    assert_eq!(
+        answer(&mut c, unbounded, &common),
+        oracle(&mut c, unbounded, &common)
+    );
+    assert_eq!(COUNT.builds(), 1);
+
+    // Beyond the bounded edit set, publish a complete corpus. A later
+    // population change must not be lost even when the prior edits fit.
+    c.query("MATCH (n:FtSmallDelta) WHERE n.id >= 2 AND n.id <= 18 SET n.body = 'beacon'")
+        .unwrap();
+    assert_eq!(
+        answer(&mut c, profiled, &p("beacon")),
+        oracle(&mut c, profiled, &p("beacon"))
+    );
+    assert_eq!(COUNT.builds(), 1);
+    c.query("MATCH (n:FtSmallDelta {id: 0}) SET n.body = 'changed again'")
+        .unwrap();
+    c.query("CREATE (:FtSmallDelta {id: 2048, body: 'beacon'})")
+        .unwrap();
+    assert_eq!(
+        answer(&mut c, profiled, &p("beacon")),
+        oracle(&mut c, profiled, &p("beacon"))
+    );
+    assert_eq!(COUNT.builds(), 1);
 }
 
 /// Differential pin for relationship fulltext indexes: writes to other

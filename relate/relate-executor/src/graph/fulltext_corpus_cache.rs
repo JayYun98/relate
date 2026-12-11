@@ -187,10 +187,33 @@ struct CachedCorpus {
     corpus: Arc<Corpus>,
 }
 
+const MAX_DELTA_DOCS: usize = 16;
+
+#[derive(Debug)]
+struct DirtyCorpus {
+    span: DirtySpan,
+    /// `None` means the dirty span is not covered by a bounded set of
+    /// property edits. Keep that refusal until the entire span is rebuilt.
+    edited_nodes: Option<Vec<NodeId>>,
+}
+
+impl DirtyCorpus {
+    fn note_node(&mut self, id: Option<NodeId>) {
+        let Some(nodes) = &mut self.edited_nodes else {
+            return;
+        };
+        match id {
+            Some(id) if nodes.contains(&id) => {}
+            Some(id) if nodes.len() < MAX_DELTA_DOCS => nodes.push(id),
+            _ => self.edited_nodes = None,
+        }
+    }
+}
+
 /// One fulltext index shape's cached corpus and write-dirt state.
 #[derive(Debug, Default)]
 pub(super) struct FulltextCorpusSlot {
-    dirty: Mutex<Option<DirtySpan>>,
+    dirty: Mutex<Option<DirtyCorpus>>,
     cached: RwLock<Option<CachedCorpus>>,
 }
 
@@ -231,7 +254,8 @@ impl FulltextCorpusSlot {
         self.dirty
             .lock()
             .expect("fulltext corpus dirty lock poisoned")
-            .is_some_and(|span| span.has_pending_at(ts))
+            .as_ref()
+            .is_some_and(|dirty| dirty.span.has_pending_at(ts))
     }
 
     fn check(&self, cached: Option<&CachedCorpus>, ts: u64) -> SlotCheck {
@@ -247,14 +271,17 @@ impl FulltextCorpusSlot {
         }
     }
 
-    fn note_write(&self, ts: u64) {
+    fn note_write(&self, ts: u64, edited_node: Option<NodeId>) {
         let mut dirty = self
             .dirty
             .lock()
             .expect("fulltext corpus dirty lock poisoned");
-        dirty
-            .get_or_insert_with(|| DirtySpan::single(ts))
-            .note_write(ts);
+        let dirty = dirty.get_or_insert_with(|| DirtyCorpus {
+            span: DirtySpan::single(ts),
+            edited_nodes: edited_node.map(|_| Vec::new()),
+        });
+        dirty.span.note_write(ts);
+        dirty.note_node(edited_node);
     }
 
     fn clear_up_to(&self, built_ts: u64) {
@@ -262,7 +289,12 @@ impl FulltextCorpusSlot {
             .dirty
             .lock()
             .expect("fulltext corpus dirty lock poisoned");
-        *dirty = dirty.and_then(|span| span.clear_up_to(built_ts));
+        *dirty = dirty.take().and_then(|dirty| {
+            dirty.span.clear_up_to(built_ts).map(|span| DirtyCorpus {
+                span,
+                edited_nodes: None,
+            })
+        });
     }
 }
 
@@ -342,7 +374,8 @@ impl Graph {
             return;
         }
         let label_ids = self.live_label_ids(id);
-        self.fulltext_note_write(EntityKind::Node, &label_ids, scope);
+        let edited_node = matches!(scope, FulltextWriteScope::Property(_)).then_some(id);
+        self.note_fulltext_write(EntityKind::Node, &label_ids, scope, edited_node);
     }
 
     /// Record a committed entity or property write against every cached
@@ -356,6 +389,16 @@ impl Graph {
         entity_classes: &[u32],
         scope: FulltextWriteScope<'_>,
     ) {
+        self.note_fulltext_write(entity, entity_classes, scope, None);
+    }
+
+    fn note_fulltext_write(
+        &self,
+        entity: EntityKind,
+        entity_classes: &[u32],
+        scope: FulltextWriteScope<'_>,
+        edited_node: Option<NodeId>,
+    ) {
         if entity_classes.is_empty() || self.indexes.caches.fulltext_corpora.is_empty() {
             return;
         }
@@ -365,10 +408,43 @@ impl Graph {
             .collect();
         let ts = self.read_ts();
         for entry in self.indexes.caches.fulltext_corpora.iter() {
-            if entry.key().covers_write(entity, &names, scope) {
-                entry.value().note_write(ts);
+            let key = entry.key();
+            if key.covers_write(entity, &names, scope) {
+                let record_id = if key.labels.len() == 1 && key.properties.len() == 1 {
+                    edited_node
+                } else {
+                    None
+                };
+                entry.value().note_write(ts, record_id);
             }
         }
+    }
+
+    /// Use the stale corpus only as a base for a query-specific correction.
+    /// A caller must read the listed properties at the same committed pin.
+    pub(crate) fn fulltext_property_delta(
+        &self,
+        key: &FulltextCorpusKey,
+        ts: u64,
+    ) -> Option<(Arc<Corpus>, Vec<NodeId>)> {
+        if self.cannot_build_fulltext_at(ts) {
+            return None;
+        }
+        let slot = Arc::clone(self.indexes.caches.fulltext_corpora.get(key)?.value());
+        let guard = slot.cached.read().expect("fulltext corpus lock poisoned");
+        let cached = guard.as_ref()?;
+        if cached.built_ts >= ts {
+            return None;
+        }
+        let dirty = slot
+            .dirty
+            .lock()
+            .expect("fulltext corpus dirty lock poisoned");
+        let dirty = dirty.as_ref()?;
+        if dirty.span.clear_up_to(ts).is_some() {
+            return None;
+        }
+        Some((Arc::clone(&cached.corpus), dirty.edited_nodes.clone()?))
     }
 
     /// Evict cached corpora matching a dropped fulltext index's shape unless
@@ -518,8 +594,8 @@ mod tests {
         assert!(!slot.has_pending_at(5));
 
         // Writes at ts=6 and ts=8; a build at ts=6 consumes <=6 and keeps >6.
-        slot.note_write(6);
-        slot.note_write(8);
+        slot.note_write(6, None);
+        slot.note_write(8, None);
         assert!(!slot.has_pending_at(5));
         assert!(slot.has_pending_at(6));
         slot.clear_up_to(6);
@@ -534,7 +610,7 @@ mod tests {
 
         // A write arriving during build at ts=9 stays pending for ts=9 while
         // readers at ts=8 remain clean.
-        slot.note_write(9);
+        slot.note_write(9, None);
         slot.clear_up_to(8);
         assert!(!slot.has_pending_at(8));
         assert!(slot.has_pending_at(9));

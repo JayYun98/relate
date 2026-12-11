@@ -439,6 +439,11 @@ impl TopWindow {
         Self::new(0, limit)
     }
 
+    /// Whether ranking can fill the requested window without growing its heap.
+    pub(crate) fn fits_reserved_capacity(&self) -> bool {
+        self.window <= self.worst_first.capacity()
+    }
+
     /// The admission decision for `(score, id)`: what the window would do
     /// with it — `None` drops it. The window has room, or the candidate
     /// beats the worst retained entry; equal `(score, id)` pairs never
