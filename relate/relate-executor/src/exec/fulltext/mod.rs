@@ -95,7 +95,7 @@ mod stemmer;
 mod wildcard;
 
 pub(crate) use analyzer::{analyzer_catalog, Analyzer, Analyzers};
-use query::{parse, Occur};
+use query::{parse, Clause, Occur, Target};
 
 /// The SEARCH clause's fulltext candidate generation — the vector
 /// orchestration's twin ([`crate::exec::vector::index_candidates`]):
@@ -257,6 +257,17 @@ fn rank(
     let clauses = parse(query, analyzers.query)?;
     if clauses.is_empty() {
         return Ok(Vec::new());
+    }
+    if let [Clause {
+        occur: Occur::Should,
+        property: None,
+        target: Target::Term(term),
+        ..
+    }] = clauses.as_slice()
+    {
+        if corpus::proves_miss_after_edit(graph, detail, analyzers.index, term)? {
+            return Ok(Vec::new());
+        }
     }
     let corpus = memo.corpus(graph, detail, analyzers.index)?;
     // Each clause beside its resolved match set — the posting lists carry

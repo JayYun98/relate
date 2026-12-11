@@ -86,6 +86,64 @@ fn oracle(c: &mut Connection, statement: &str, p: &BTreeMap<String, Value>) -> V
     rows
 }
 
+#[test]
+fn exact_miss_after_one_node_edit_does_not_rebuild() {
+    const COUNTER: CorpusCounter<'static> = CorpusCounter::node(&["FtOneEdit"], &["body"]);
+    const SEARCH: &str = "MATCH (n:FtOneEdit) SEARCH n IN \
+        (FULLTEXT INDEX ft_one_edit FOR $q LIMIT 10) SCORE AS score RETURN n.id, score";
+    const PROCEDURE: &str = "CALL db.index.fulltext.queryNodes('ft_one_edit', $q) \
+        YIELD node, score RETURN node.id, score";
+    let db = Database::open(":memory:").unwrap();
+    let mut c = db.connect().unwrap();
+    c.query("CREATE FULLTEXT INDEX ft_one_edit FOR (n:FtOneEdit) ON EACH [n.body]")
+        .unwrap();
+    c.query("CREATE (:FtOneEdit {id: 1, body: 'alpha'}), (:FtOneEdit {id: 2, body: 'beta'})")
+        .unwrap();
+    let missing = common::values::params(&[("q", Value::String("needle".into()))]);
+    COUNTER.drain();
+    assert!(answer(&mut c, SEARCH, &missing).is_empty());
+    assert_eq!(COUNTER.builds(), 1);
+
+    c.query("MATCH (n:FtOneEdit {id: 1}) SET n.body = 'gamma delta'")
+        .unwrap();
+    assert!(answer(&mut c, SEARCH, &missing).is_empty());
+    assert!(answer(&mut c, PROCEDURE, &missing).is_empty());
+    assert_eq!(
+        COUNTER.builds(),
+        0,
+        "the term is absent before and after the edit"
+    );
+
+    // The miss must leave dirt pending: even a hit on the untouched node
+    // needs fresh BM25 statistics after the other document grew.
+    let present = common::values::params(&[("q", Value::String("beta".into()))]);
+    let rows = answer(&mut c, SEARCH, &present);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(COUNTER.builds(), 1);
+    assert_eq!(rows, oracle(&mut c, SEARCH, &present));
+
+    // This edit can introduce the term even though the stale corpus lacks it.
+    // A pinned reader still sees the earlier value.
+    let mut pinned = db.connect().unwrap();
+    pinned.begin_read_only().unwrap();
+    c.query("MATCH (n:FtOneEdit {id: 1}) SET n.body = 'needle delta'")
+        .unwrap();
+    assert!(answer(&mut pinned, SEARCH, &missing).is_empty());
+    pinned.commit().unwrap();
+    COUNTER.drain();
+    let rows = answer(&mut c, SEARCH, &missing);
+    assert_eq!(rows.iter().map(|row| row.0).collect::<Vec<_>>(), [1]);
+    assert_eq!(COUNTER.builds(), 1);
+    assert_eq!(rows, oracle(&mut c, SEARCH, &missing));
+
+    // A miss after edits to two nodes leaves the existing rebuild policy intact.
+    c.query("MATCH (n:FtOneEdit) SET n.body = 'replacement'")
+        .unwrap();
+    let unseen = common::values::params(&[("q", Value::String("unseen".into()))]);
+    assert!(answer(&mut c, SEARCH, &unseen).is_empty());
+    assert_eq!(COUNTER.builds(), 1);
+}
+
 /// ADR-0781 two-size work pin + PROFILE plan-shape assertions:
 /// second and later fulltext statements over an unchanged store pay only the
 /// posting-list scan (`builds == 0`, `serves == 1`, identical `db_hits` across

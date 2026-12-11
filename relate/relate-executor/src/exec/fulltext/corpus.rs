@@ -20,6 +20,48 @@ use crate::overlay::ExecGraph;
 use crate::recency::RecencySlots;
 use crate::redo::IndexDetailSpec;
 
+/// Prove that an exact unqualified term still has no postings after a
+/// committed property edit. No hit can be scored against a stale corpus.
+pub(super) fn proves_miss_after_edit(
+    graph: &ExecGraph<'_>,
+    detail: &IndexDetailSpec,
+    index: Analyzer,
+    term: &str,
+) -> relate_core::Result<bool> {
+    if !graph.has_no_pending_writes() {
+        return Ok(false);
+    }
+    let key = FulltextCorpusKey::from_detail(detail, index);
+    let Some((corpus, id)) = graph
+        .base()
+        .fulltext_single_edited_node(&key, graph.snapshot_ts())
+    else {
+        return Ok(false);
+    };
+    if corpus
+        .fields
+        .iter()
+        .any(|field| field.stats.postings.contains_key(term))
+    {
+        return Ok(false);
+    }
+    for field in &corpus.fields {
+        graph.cancel_tick()?;
+        let name = relate_names::unresolved(relate_names::SmallName::from_name(&field.property));
+        let mut value = [None];
+        graph.node_prop_batch(&[id], &name, &mut value);
+        if value[0].as_ref().is_some_and(|value| {
+            index
+                .value_positioned_tokens(value)
+                .iter()
+                .any(|token| token.term == term)
+        }) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// How many distinct `(index, analyzer)` corpora one fallback memo keeps
 /// alive — the constant bound on retained *slot count* regardless of who
 /// owns the memo. A SEARCH clause's source list is statement text (a COMBINE
