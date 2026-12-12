@@ -666,6 +666,10 @@ fn two_pattern_hash_join_pays(
     if a_rels.intersection(&b_rels).next().is_some() {
         return false;
     }
+    let bound_view = |name: &str| bound.contains(name);
+    if super::patterns_have_cross_inline_refs(&patterns[0], &patterns[1], &bound_view) {
+        return false;
+    }
     shared_nodes.sort();
 
     let unbound = |_: &str| false;

@@ -37,9 +37,10 @@ pub use junction::{
     can_reverse_varlen_leg, detect_junction_split, junction_legs_have_cross_inline_refs,
     reverse_varlen_leg, split_junction_legs, JunctionSplitPoint,
 };
-pub use reverse::{can_reverse_path, reverse_path};
+pub use reverse::{can_reverse_path, patterns_have_cross_inline_refs, reverse_path};
 use reverse::{
-    compact_hops, element_hops, has_reversible_quantified_elements, path_endpoints, reversal_safe,
+    compact_hops, element_hops, has_reversible_quantified_elements, inline_refs_need_peer,
+    path_endpoints, pattern_inline_refs, pattern_own_vars, reversal_safe,
 };
 pub use selectivity::SelectivityBucket;
 pub use strategy::{
@@ -466,61 +467,113 @@ fn choose_orientation(
     }
 }
 
-fn pattern_touches(path: &PathPattern, bound: Bound<'_>) -> bool {
-    relate_ir::path_pattern_vars(path).any(|var| var.with_str(|text| bound(text)))
+struct PendingPattern {
+    written: usize,
+    path: PathPattern,
+    inline_refs: HashSet<String>,
+    own_vars: HashSet<String>,
 }
 
-/// Greedy seed plus connected expansion: the cheapest pattern seeds, then
-/// each next pattern that shares a variable already bound (LABS-157), or
-/// the cheapest remaining one when none is connected. Orientation and the
-/// bound set advance with every chosen pattern; the grown set stays
-/// internal (connectivity/orientation state — the caller's binding set is
-/// `rewrite.rs`'s `advance_bound` fold, the one spelling of what a clause
-/// binds). Equal costs keep written order.
+impl PendingPattern {
+    fn touches(&self, bound: Bound<'_>) -> bool {
+        relate_ir::path_pattern_vars(&self.path).any(|var| var.with_str(|text| bound(text)))
+            || self.inline_refs.iter().any(|var| bound(var.as_str()))
+    }
+}
+
+/// Indices in `pending` whose inline predicates do not depend on an unbound
+/// variable introduced by another pending pattern. Falls back to every pending
+/// index only on a cyclic cross-pattern inline reference (invalid Cypher; the
+/// executor reports `UndefinedVariable`).
+fn ready_pending_indices(pending: &[PendingPattern], bound: Bound<'_>) -> Vec<usize> {
+    let ready: Vec<usize> = (0..pending.len())
+        .filter(|&i| {
+            let item = &pending[i];
+            !pending.iter().enumerate().any(|(j, peer)| {
+                j != i
+                    && inline_refs_need_peer(
+                        &item.inline_refs,
+                        &item.own_vars,
+                        &peer.own_vars,
+                        bound,
+                    )
+            })
+        })
+        .collect();
+    if ready.is_empty() {
+        (0..pending.len()).collect()
+    } else {
+        ready
+    }
+}
+
+/// Greedy seed plus connected expansion: the cheapest ready pattern seeds, then
+/// each next ready pattern that shares a variable already bound (LABS-157), or
+/// the cheapest remaining ready one when none is connected. Orientation and the
+/// bound set advance with every chosen pattern; equal costs keep written order.
 pub(crate) fn order_patterns(
     patterns: &mut Vec<PathPattern>,
     prebound: &HashSet<String>,
     where_clause: Option<&Expr>,
     stats: &dyn PatternStats,
 ) {
-    let mut bound = prebound.clone();
-    // The MATCH's conjunct view, derived once for every orientation this
-    // MATCH prices: the where clause is loop-invariant, so each
-    // candidate's `choose_orientation` reads this slice instead of
-    // re-flattening the `AND` tree per call.
     let where_conjuncts = where_conjuncts_of(where_clause);
-    let mut pending: Vec<(usize, PathPattern)> =
-        std::mem::take(patterns).into_iter().enumerate().collect();
+    if patterns.len() <= 1 {
+        if let Some(path) = patterns.first_mut() {
+            let bound_view = |name: &str| prebound.contains(name);
+            let (reversed, _) = choose_orientation(path, &bound_view, &where_conjuncts, stats);
+            if reversed {
+                reverse_path(path);
+            }
+        }
+        return;
+    }
+
+    let mut bound = prebound.clone();
+    let mut pending: Vec<PendingPattern> = std::mem::take(patterns)
+        .into_iter()
+        .enumerate()
+        .map(|(written, path)| {
+            let inline_refs = pattern_inline_refs(&path);
+            let own_vars = pattern_own_vars(&path);
+            PendingPattern {
+                written,
+                path,
+                inline_refs,
+                own_vars,
+            }
+        })
+        .collect();
     let mut chosen = Vec::with_capacity(pending.len());
     while !pending.is_empty() {
-        // The bound set stays the loop's mutable state; the ladder reads
-        // it through the membership predicate (one view per iteration,
-        // re-created after each chosen pattern extends the set).
         let bound_view = |name: &str| bound.contains(name);
-        // The greedy candidate rule without the collected index `Vec`s
-        // this used to build per iteration: when a pattern is already
-        // chosen and some pending pattern connects to the bound set, the
-        // connected patterns are the candidates, otherwise every pending
-        // pattern is (the first choice is unmade or nothing connects).
-        let connected_exists = !chosen.is_empty()
-            && pending
+        let ready = ready_pending_indices(&pending, &bound_view);
+        let connected: Vec<usize> = if chosen.is_empty() {
+            Vec::new()
+        } else {
+            ready
                 .iter()
-                .any(|(_, path)| pattern_touches(path, &bound_view));
-        // The first (cost, written) minimum wins — `min_by_key` settles
-        // it over the filtered candidates without collecting them.
-        let (index, (reversed, _)) = pending
+                .copied()
+                .filter(|&idx| pending[idx].touches(&bound_view))
+                .collect()
+        };
+        let candidates = if connected.is_empty() {
+            &ready
+        } else {
+            &connected
+        };
+        let (index, (reversed, _)) = candidates
             .iter()
-            .enumerate()
-            .filter(|(_, (_, path))| !connected_exists || pattern_touches(path, &bound_view))
-            .map(|(index, (_, path))| {
+            .copied()
+            .map(|index| {
                 (
                     index,
-                    choose_orientation(path, &bound_view, &where_conjuncts, stats),
+                    choose_orientation(&pending[index].path, &bound_view, &where_conjuncts, stats),
                 )
             })
-            .min_by_key(|&(index, (_, cost))| (cost, pending[index].0))
+            .min_by_key(|&(index, (_, cost))| (cost, pending[index].written))
             .expect("candidate set is non-empty");
-        let (_, mut path) = pending.remove(index);
+        let mut path = pending.remove(index).path;
         if reversed {
             reverse_path(&mut path);
         }
