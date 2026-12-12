@@ -310,13 +310,16 @@ impl Connection {
         // admission below, never echoed through the CacheHit (the caller
         // already owned what the echo would return).
         let spellings = Arc::clone(&hit.spellings);
-        let CacheHit {
+        let Some(CacheHit {
             plan,
             stamp,
             effective,
             outcome,
             template,
-        } = self.admit_from_cache(hit.handles, hit.stage, &hit.values, params)?;
+        }) = self.admit_from_cache(hit.handles, hit.stage, &hit.values, params)?
+        else {
+            return Ok(None);
+        };
         if hit.stage != crate::PlanCacheOutcome::HitRawFastPath {
             crate::plan_cache::lock(&self.inner).note_raw(
                 &template,
@@ -387,14 +390,40 @@ impl Connection {
         clocks: AdmitClocks,
     ) -> Result<Admission> {
         let cache = tail.outcome();
+        let (unique_node_keys, safe_epoch) = if self.inner.resolved.safe_mode {
+            let read = self.inner.read_guard()?;
+            let epoch =
+                crate::plan_coherence::PlanStamps::read_under_guard(&self.inner, &read).epoch;
+            let keys: Vec<relate_front::validate::UniqueNodeKey> = self
+                .inner
+                .graph
+                .named_constraints()
+                .into_iter()
+                .filter(|c| !c.relationship && !c.properties.is_empty() && c.enforces_uniqueness())
+                .map(|c| relate_front::validate::UniqueNodeKey {
+                    label: c.label,
+                    properties: c.properties,
+                })
+                .collect();
+            (Arc::from(keys), Some(epoch))
+        } else {
+            (Arc::from([]), None)
+        };
         let policy = StatementPolicy {
             safe_mode: self.inner.resolved.safe_mode,
             max_traversal_depth: self.inner.resolved.max_traversal_depth,
+            unique_node_keys,
         };
         if let UncachedTail::SeededMiss(seed) = tail {
-            if let Some(admission) =
-                self.seeded_admission(cypher, preview, policy, params, seed, clocks)?
-            {
+            if let Some(admission) = self.seeded_admission(
+                cypher,
+                preview,
+                policy.clone(),
+                params,
+                seed,
+                clocks,
+                safe_epoch,
+            )? {
                 return Ok(admission);
             }
         }
@@ -429,6 +458,7 @@ impl Connection {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn seeded_admission(
         &self,
         cypher: &str,
@@ -437,6 +467,7 @@ impl Connection {
         params: &BTreeMap<String, Value>,
         seed: InsertSeed,
         clocks: AdmitClocks,
+        safe_epoch: Option<u64>,
     ) -> Result<Option<Admission>> {
         let Some(compiled) = self.compile_parameterized(
             cypher,
@@ -449,6 +480,12 @@ impl Connection {
         else {
             return Ok(None);
         };
+        // If a concurrent schema DDL advanced the epoch between snapshotting
+        // safe-mode constraints and planning, decline caching so a dropped
+        // uniqueness constraint can never be stamped as fresh.
+        if safe_epoch.is_some_and(|epoch| compiled.plan.coherence.stamps.epoch != epoch) {
+            return Ok(None);
+        }
         let plan_depends_on_params = compiled.plan_depends_on_params;
         let seed_spellings = Arc::clone(&compiled.pending.spellings);
         let admission = Admission {
