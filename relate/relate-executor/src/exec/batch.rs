@@ -75,15 +75,67 @@ use crate::eval::ValueScope;
 use crate::eval::{binary_pure, eval};
 use crate::metrics::WalkStart;
 use crate::overlay::ExecGraph;
-use crate::pattern_walk::{bind_node_stub, node_candidate_stream, node_candidates_for_want};
+use crate::pattern_walk::{
+    bind_node_stub, node_candidate_stream, node_candidates_for_want, pattern_match_props,
+};
 use crate::row::{Row, RowNames};
 
-use super::candidates::node_ok;
+use super::candidates::{node_labels_ok, node_props_ok};
 use super::chunk::{Chunk, Column, ColumnZone, CHUNK_ROWS};
 use super::ladder_facts::MatchClauseInputs;
 use super::parallel::BatchSource;
 use super::pushdown::flatten_and_owned;
 use super::scope::{carry_scope_bindings, seed_is_scope_only};
+
+/// A single-candidate batch (e.g. a unique index point read) skips columnar
+/// `Chunk` construction and evaluates predicates directly on the `NodeId`
+/// (eliminating `Vec<Vec<Value>>`, `Vec<Column>`, and `Vec<String>` scratch
+/// allocations), while multi-candidate batches keep `ColumnZone` zone-skipping.
+const SMALL_BATCH_LIMIT: usize = 1;
+
+/// Lazily evaluated scope-invariant `node.properties` entries for one batch run.
+/// Evaluated at most once on the first candidate that passes label/visibility
+/// checks, matching `node_ok`'s error timing on empty candidate sets.
+struct LazyNodeProps {
+    evaluated: std::cell::OnceCell<Vec<(NamedToken, Value)>>,
+}
+
+impl LazyNodeProps {
+    fn new() -> Self {
+        Self {
+            evaluated: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn admit(
+        &self,
+        graph: &ExecGraph<'_>,
+        id: NodeId,
+        np: &NodePattern,
+        seed: &Row,
+        params: &std::collections::BTreeMap<String, Value>,
+    ) -> Result<bool> {
+        if !node_labels_ok(graph, id, np, seed, params)? {
+            return Ok(false);
+        }
+        let want: &[(NamedToken, Value)] = match self.evaluated.get() {
+            Some(w) => w.as_slice(),
+            None if np.properties.is_none() => return Ok(true),
+            None => {
+                let w = pattern_match_props(
+                    graph,
+                    seed,
+                    np.properties.as_ref(),
+                    &np.prop_keys,
+                    params,
+                )?;
+                let _ = self.evaluated.set(w);
+                self.evaluated.get().map_or(&[][..], Vec::as_slice)
+            }
+        };
+        Ok(node_props_ok(graph, id, np, seed, want))
+    }
+}
 
 /// Filter one non-empty admitted batch of candidate [`NodeId`]s through `plan`
 /// into `surviving`, enforcing cancellation and test scan-accounting in one place.
@@ -100,11 +152,68 @@ fn filter_batch(
     batch_scanned(batch.len());
     if plan.preds.is_empty() {
         surviving.extend_from_slice(batch);
+    } else if batch.len() <= SMALL_BATCH_LIMIT {
+        filter_small_batch(ctx, seed, plan, batch, surviving)?;
     } else {
         let chunk = scan_chunk(ctx.graph, plan, batch);
         let indices = filter_chunk(ctx, seed, plan, &chunk, batch)?;
         surviving.extend(indices.into_iter().map(|idx| batch[idx]));
     }
+    Ok(())
+}
+
+/// Direct per-candidate filter for tiny batches (`batch.len() <= SMALL_BATCH_LIMIT`),
+/// avoiding `Chunk`/`Column`/`Vec<String>` scratch allocations on indexed point reads.
+fn filter_small_batch(
+    ctx: ExecCtx<'_>,
+    seed: &Row,
+    plan: &BatchPlan<'_>,
+    batch: &[NodeId],
+    surviving: &mut Vec<NodeId>,
+) -> Result<()> {
+    let ExecCtx { graph, params, .. } = ctx;
+    let mut active: Vec<usize> = (0..batch.len()).collect();
+    for pred in &plan.preds {
+        if active.is_empty() {
+            break;
+        }
+        match pred {
+            BatchPred::Null { slot, is_null } => {
+                let key = &plan.keys[*slot];
+                active.retain(|&idx| {
+                    let is_n = graph
+                        .node_prop_resolved(batch[idx], key)
+                        .is_none_or(|v| v.is_null());
+                    is_n == *is_null
+                });
+            }
+            BatchPred::Cmp { slot, op, bound } => {
+                let bound_value = eval(graph, seed, bound, params)?;
+                if bound_value.is_null() {
+                    active.clear();
+                    continue;
+                }
+                let key = &plan.keys[*slot];
+                let mut kept = Vec::with_capacity(active.len());
+                for idx in active {
+                    if let Some(val) = graph.node_prop_resolved(batch[idx], key) {
+                        if !val.is_null()
+                            && binary_pure(graph.cancel_token(), *op, val, bound_value.clone())?
+                                .truthy()
+                                == Some(true)
+                        {
+                            kept.push(idx);
+                        }
+                    }
+                }
+                active = kept;
+            }
+            BatchPred::Bytecode(code) => {
+                active = apply_bytecode(ctx, code, batch, active)?;
+            }
+        }
+    }
+    surviving.extend(active.into_iter().map(|idx| batch[idx]));
     Ok(())
 }
 
@@ -194,9 +303,12 @@ pub(super) fn try_scan_filter_batch_into(
     // so a differential can compare it against the unbounded chain.
     #[cfg(test)]
     let want = if pushdown_disabled() { None } else { want };
-    let candidates = node_candidates_for_want(graph, plan.node, seed, params, &conjuncts, want)?;
+    let seek_conjuncts = seek_conjuncts_for(plan.node, &conjuncts);
+    let candidates =
+        node_candidates_for_want(graph, plan.node, seed, params, &seek_conjuncts, want)?;
     let mut candidates = candidates.into_iter();
     let mut want = Want::new(want);
+    let props = LazyNodeProps::new();
     let mut batch: Vec<NodeId> = Vec::new();
     let mut surviving: Vec<NodeId> = Vec::new();
     let row_names = RowNames::new(std::slice::from_ref(&plan.var));
@@ -205,7 +317,7 @@ pub(super) fn try_scan_filter_batch_into(
         batch.clear();
         while batch.len() < size {
             let Some(id) = candidates.next() else { break };
-            if node_ok(graph, id, plan.node, seed, params)? {
+            if props.admit(graph, id, plan.node, seed, params)? {
                 batch.push(id);
             }
         }
@@ -271,6 +383,38 @@ pub(super) fn prepare_zero_hop_batch<'a>(
 }
 
 impl ZeroHopBatchPlan<'_> {
+    /// Bound variable name for this 0-hop node pattern.
+    pub(super) fn var(&self) -> &SmallName {
+        &self.plan.var_name
+    }
+
+    /// Run a single-candidate indexed point read without allocating chunk
+    /// scratch buffers.
+    fn run_single_candidate(
+        &self,
+        id: NodeId,
+        props: &LazyNodeProps,
+        on_survivors: &mut impl FnMut(&[NodeId]) -> Result<()>,
+    ) -> Result<()> {
+        let ExecCtx { graph, params, .. } = self.ctx;
+        if props.admit(graph, id, self.plan.node, self.seed, params)? {
+            let single = [id];
+            if self.plan.preds.is_empty() {
+                graph.cancel_tick()?;
+                #[cfg(test)]
+                batch_scanned(1);
+                on_survivors(&single)?;
+            } else {
+                let mut surviving = Vec::with_capacity(1);
+                filter_batch(self.ctx, self.seed, &self.plan, &single, &mut surviving)?;
+                if !surviving.is_empty() {
+                    on_survivors(&surviving)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Stream surviving [`NodeId`] batches into `on_survivors`, preserving
     /// `ColumnZone` zone-skipping and `cancel_tick` accounting.
     pub(super) fn run(self, mut on_survivors: impl FnMut(&[NodeId]) -> Result<()>) -> Result<()> {
@@ -279,8 +423,15 @@ impl ZeroHopBatchPlan<'_> {
         super::record_walk_start(WalkStart::seed_side_forward());
 
         let ExecCtx { graph, params, .. } = self.ctx;
+        let seek_conjuncts = seek_conjuncts_for(self.plan.node, self.conjuncts);
         let stream =
-            node_candidate_stream(graph, self.plan.node, self.seed, params, self.conjuncts)?;
+            node_candidate_stream(graph, self.plan.node, self.seed, params, &seek_conjuncts)?;
+        let props = LazyNodeProps::new();
+        if let crate::pattern_walk::CandidateStream::Ids(ids) = &stream {
+            if let [id] = ids.as_slice() {
+                return self.run_single_candidate(*id, &props, &mut on_survivors);
+            }
+        }
         let mut batch: Vec<NodeId> = Vec::with_capacity(CHUNK_ROWS);
         let mut surviving: Vec<NodeId> = Vec::with_capacity(CHUNK_ROWS);
 
@@ -298,7 +449,7 @@ impl ZeroHopBatchPlan<'_> {
 
         BatchSource::Serial(&stream).for_each_batch(graph, |raw| {
             for &id in raw {
-                if node_ok(graph, id, self.plan.node, self.seed, params)? {
+                if props.admit(graph, id, self.plan.node, self.seed, params)? {
                     batch.push(id);
                     if batch.len() == CHUNK_ROWS {
                         flush(&mut batch)?;
@@ -310,6 +461,85 @@ impl ZeroHopBatchPlan<'_> {
         flush(&mut batch)?;
         Ok(())
     }
+
+    /// Stream surviving [`NodeId`] batches bounded by a plain `SKIP + LIMIT`
+    /// `want` cap, stopping early as soon as `want` survivors have been
+    /// delivered. When `want` is `None`, delegates to the streaming [`Self::run`]
+    /// path so unbounded scans never materialize the full candidate id list.
+    pub(super) fn run_bounded(
+        self,
+        want: Option<usize>,
+        mut on_survivors: impl FnMut(&[NodeId]) -> Result<()>,
+    ) -> Result<()> {
+        #[cfg(test)]
+        let want = if pushdown_disabled() { None } else { want };
+        let Some(limit) = want else {
+            return self.run(on_survivors);
+        };
+        if limit == 0 {
+            return Ok(());
+        }
+        #[cfg(test)]
+        batch_engaged();
+        super::record_walk_start(WalkStart::seed_side_forward());
+
+        let ExecCtx { graph, params, .. } = self.ctx;
+        let seek_conjuncts = seek_conjuncts_for(self.plan.node, self.conjuncts);
+        let candidates = node_candidates_for_want(
+            graph,
+            self.plan.node,
+            self.seed,
+            params,
+            &seek_conjuncts,
+            Some(limit),
+        )?;
+        let props = LazyNodeProps::new();
+        if let [id] = candidates.as_slice() {
+            return self.run_single_candidate(*id, &props, &mut on_survivors);
+        }
+
+        let cap = candidates.len().min(CHUNK_ROWS);
+        let mut candidates = candidates.into_iter();
+        let mut want = Want::new(Some(limit));
+        let mut batch: Vec<NodeId> = Vec::with_capacity(cap);
+        let mut surviving: Vec<NodeId> = Vec::with_capacity(cap);
+        while !want.met() {
+            let size = self.plan.batch_size(want.remaining());
+            batch.clear();
+            while batch.len() < size {
+                let Some(id) = candidates.next() else { break };
+                if props.admit(graph, id, self.plan.node, self.seed, params)? {
+                    batch.push(id);
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            filter_batch(self.ctx, self.seed, &self.plan, &batch, &mut surviving)?;
+            let take = want.take(surviving.len());
+            if take > 0 {
+                on_survivors(&surviving[..take])?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Borrow `conjuncts` directly when the node has no inline `WHERE`, or combine
+/// both into an owned list when `node.where_clause` is present so candidate
+/// seeks see inline predicates too.
+fn seek_conjuncts_for<'a>(
+    node: &NodePattern,
+    conjuncts: &'a [Expr],
+) -> std::borrow::Cow<'a, [Expr]> {
+    match node.where_clause.as_ref() {
+        None => std::borrow::Cow::Borrowed(conjuncts),
+        Some(inline) => {
+            let mut out = conjuncts.to_vec();
+            out.extend(flatten_and_owned(inline));
+            std::borrow::Cow::Owned(out)
+        }
+    }
 }
 
 /// The compiled engagement: the scan's subject, the binding variable's
@@ -319,7 +549,9 @@ struct BatchPlan<'a> {
     /// The lone node pattern — the scan operator's subject (its label
     /// conjunction drives [`node_candidates_for_want`] and [`node_ok`]).
     node: &'a NodePattern,
-    /// The variable the pattern binds.
+    /// The variable the pattern binds (both `SmallName` for zero-alloc IR
+    /// comparisons and `String` for `RowNames`).
+    var_name: SmallName,
     var: String,
     /// Distinct properties read by [`BatchPred`] (indexed 0-based by each
     /// predicate's `slot`).
@@ -406,15 +638,27 @@ fn compile<'a>(
     if scope.binds(var) {
         return None;
     }
-    if node.properties.is_some() || node.where_clause.is_some() || !node.labels_serve_by_name() {
+    if !node.labels_serve_by_name() {
         return None;
+    }
+    if let Some(props) = node.properties.as_ref() {
+        if !scope.bound_invariant(props) {
+            return None;
+        }
     }
     let mut plan = BatchPlan {
         node,
+        var_name: var.clone(),
         var: var.to_string(),
         keys: Vec::new(),
         preds: Vec::new(),
     };
+    if let Some(inline) = node.where_clause.as_ref() {
+        for conjunct in flatten_and_owned(inline) {
+            plan.preds
+                .push(compile_pred(&conjunct, var, &mut plan.keys, scope)?);
+        }
+    }
     for conjunct in conjuncts {
         plan.preds
             .push(compile_pred(conjunct, var, &mut plan.keys, scope)?);
@@ -747,152 +991,6 @@ pub(crate) fn take_batch_engagements() -> u32 {
     BATCH_ENGAGED.with(|c| c.replace(0))
 }
 
-/// LABS-645's generated-batch contracts. The filter's conjunct step is
-/// exercised directly over generated columns — the private helpers the
-/// `filter_chunk` orchestration reads — because the differential's
-/// ground truth is the per-row evaluation itself (`binary` over every
-/// slot), which no query-level fixture can state row by row.
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use proptest::collection::vec;
-    use proptest::prelude::*;
-
-    use super::*;
-    use crate::test_support::config_with_floor;
-
-    /// The comparison vocabulary the zone can decide (LABS-645): the six
-    /// operators over the typed kinds.
-    fn pred_op() -> BoxedStrategy<BinaryOp> {
-        prop_oneof![
-            Just(BinaryOp::Eq),
-            Just(BinaryOp::Neq),
-            Just(BinaryOp::Lt),
-            Just(BinaryOp::Gt),
-            Just(BinaryOp::Lte),
-            Just(BinaryOp::Gte),
-        ]
-        .boxed()
-    }
-
-    /// A scalar bound from anywhere — matching kinds and mismatching
-    /// ones (the cross-kind rules), NaN included (the bound side's own
-    /// dead end: `binary` answers false or null for it, never true).
-    fn bound() -> BoxedStrategy<Value> {
-        prop_oneof![
-            4 => any::<i64>().prop_map(Value::Int),
-            3 => prop_oneof![
-                7 => any::<f64>().prop_filter("finite", |f| f.is_finite()),
-                1 => Just(f64::NAN),
-            ]
-            .prop_map(Value::Float),
-            3 => "[a-zäöü]{0,6}".prop_map(|s| Value::String(Arc::from(s))),
-            2 => any::<bool>().prop_map(Value::Bool),
-        ]
-        .boxed()
-    }
-
-    /// One generated typed column — a single kind's values with nulls
-    /// weighted, so the one encoder claims a typed buffer (the zone's
-    /// subject). Floats carry NaN sometimes: the bounds-voiding rule
-    /// must be generated, not just pinned.
-    fn typed_column() -> BoxedStrategy<Vec<Value>> {
-        prop_oneof![
-            4 => vec(
-                prop_oneof![
-                    1 => Just(Value::Null),
-                    6 => any::<i64>().prop_map(Value::Int),
-                ],
-                0..=48,
-            ),
-            3 => vec(
-                prop_oneof![
-                    1 => Just(Value::Null),
-                    6 => prop_oneof![
-                        7 => any::<f64>().prop_filter("finite", |f| f.is_finite()),
-                        1 => Just(f64::NAN),
-                    ]
-                    .prop_map(Value::Float),
-                ],
-                0..=48,
-            ),
-            3 => vec(
-                prop_oneof![
-                    1 => Just(Value::Null),
-                    6 => "[a-zäöü]{0,6}".prop_map(|s| Value::String(Arc::from(s))),
-                ],
-                0..=48,
-            ),
-            2 => vec(
-                prop_oneof![
-                    1 => Just(Value::Null),
-                    6 => any::<bool>().prop_map(Value::Bool),
-                ],
-                0..=48,
-            ),
-        ]
-        .boxed()
-    }
-
-    /// The ground truth: the full row-by-row filter — every non-null
-    /// slot through the shared `binary`, exactly what the per-row path
-    /// evaluates. The comparison operators cannot error (their `binary`
-    /// arms return values), so the expect states an invariant.
-    fn full_filter(values: &[Value], op: BinaryOp, bound: &Value) -> Vec<usize> {
-        values
-            .iter()
-            .enumerate()
-            .filter(|(_, value)| {
-                !(*value).is_null()
-                    && binary_pure(None, op, (*value).clone(), bound.clone())
-                        .expect("comparison operators cannot error")
-                        .truthy()
-                        == Some(true)
-            })
-            .map(|(row, _)| row)
-            .collect()
-    }
-
-    proptest! {
-        #![proptest_config(config_with_floor(1000))]
-
-        /// The no-false-negative contract, 1000+ random batches: random
-        /// data of every typed kind, random nulls, random comparison
-        /// predicates over matching and mismatching bounds — the
-        /// zone-skipped filter's output equals the full filter's,
-        /// exactly.
-        #[test]
-        fn zone_skipped_filtering_equals_full_filtering(
-            (values, op, bound) in (typed_column(), pred_op(), bound()),
-        ) {
-            let column = Column::from_values(&values);
-            let zoned = apply_cmp(None, &column, op, &bound, (0..values.len()).collect())
-                .expect("comparison operators cannot error");
-            prop_assert_eq!(zoned, full_filter(&values, op, &bound));
-        }
-    }
-
-    proptest! {
-        #![proptest_config(config_with_floor(1000))]
-
-        /// The null-presence fact's contract, 1000+ random batches:
-        /// `IS NULL` over a column with no null slot provably empties
-        /// the set, and every other case is the bitmap's own answer —
-        /// equality with the full per-row filter.
-        #[test]
-        fn zone_null_skips_equal_full_filtering(
-            (values, is_null) in (typed_column(), any::<bool>()),
-        ) {
-            let column = Column::from_values(&values);
-            let zoned = apply_null(&column, is_null, (0..values.len()).collect());
-            let full: Vec<usize> = values
-                .iter()
-                .enumerate()
-                .filter(|(_, value)| value.is_null() == is_null)
-                .map(|(row, _)| row)
-                .collect();
-            prop_assert_eq!(zoned, full);
-        }
-    }
-}
+#[path = "batch_zone_tests.rs"]
+mod tests;
