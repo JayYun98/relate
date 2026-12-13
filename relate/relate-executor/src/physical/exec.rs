@@ -21,11 +21,17 @@ pub(crate) fn execute_physical_read(
 ) -> Result<QueryResult> {
     debug_assert!(view.has_no_pending_writes());
     view.check_cancelled()?;
+    for name in plan.pattern_prop_params.iter() {
+        let val = params
+            .get(name.as_ref())
+            .ok_or_else(|| Error::parameters_missing([name.as_ref()]))?;
+        crate::props::check_property_value(val)?;
+    }
     let _clock = QueryClockGuard::within(view.transaction_clock());
     let _membership_index = MembershipIndexGuard::enter();
 
     if let Some(sink) = sink {
-        sink.columns(&plan.columns)?;
+        let mut columns_sent = false;
         let mut batch = Vec::new();
         let mut on_row = |row: Vec<Value>| -> Result<BatchFlow> {
             batch.push(row);
@@ -33,6 +39,10 @@ pub(crate) fn execute_physical_read(
                 view.check_cancelled()?;
                 let chunk = std::mem::take(&mut batch);
                 view.check_result_expansion(&chunk)?;
+                if !columns_sent {
+                    sink.columns(&plan.columns)?;
+                    columns_sent = true;
+                }
                 if matches!(sink.batch(chunk)?, BatchFlow::Stop) {
                     return Err(Error::cancelled());
                 }
@@ -40,6 +50,9 @@ pub(crate) fn execute_physical_read(
             Ok(BatchFlow::Continue)
         };
         emit_rows(&plan.root, view, params, &mut on_row)?;
+        if !columns_sent {
+            sink.columns(&plan.columns)?;
+        }
         if !batch.is_empty() {
             view.check_cancelled()?;
             view.check_result_expansion(&batch)?;
@@ -51,7 +64,9 @@ pub(crate) fn execute_physical_read(
         crate::exec::finish_statement(result, view, false)
     } else {
         let mut rows = Vec::new();
+        let mut retained = view.retain_bytes(0)?;
         let mut on_row = |row: Vec<Value>| -> Result<BatchFlow> {
+            retained.add_row(view, &row)?;
             rows.push(row);
             Ok(BatchFlow::Continue)
         };
@@ -98,6 +113,9 @@ fn emit_rows(
             }
         }
         PhysicalOp::Limit { input, skip, limit } => {
+            if *limit == Some(0) {
+                return Ok(BatchFlow::Stop);
+            }
             let mut skipped = 0;
             let mut taken = 0;
             let mut on_inner = |row: Vec<Value>| -> Result<BatchFlow> {
@@ -105,17 +123,10 @@ fn emit_rows(
                     skipped += 1;
                     return Ok(BatchFlow::Continue);
                 }
-                if let Some(lim) = limit {
-                    if taken >= *lim {
-                        return Ok(BatchFlow::Stop);
-                    }
-                }
                 taken += 1;
                 let flow = on_row(row)?;
-                if let Some(lim) = limit {
-                    if taken >= *lim {
-                        return Ok(BatchFlow::Stop);
-                    }
+                if limit.is_some_and(|lim| taken >= lim) {
+                    return Ok(BatchFlow::Stop);
                 }
                 Ok(flow)
             };
@@ -136,22 +147,7 @@ fn emit_slots(
 ) -> Result<BatchFlow> {
     match op {
         PhysicalOp::NodeScan { label, out_slot } => {
-            let node_ids = match label {
-                Some(lbl) => view
-                    .base()
-                    .node_ids_with_label_at(lbl.as_ref(), view.snapshot_ts()),
-                None => view.all_node_ids(),
-            };
-            for (idx, id) in node_ids.into_iter().enumerate() {
-                if idx & 0x3ff == 0 {
-                    view.check_cancelled()?;
-                }
-                frame[*out_slot as usize] = SlotValue::Node(id);
-                if matches!(on_slot(frame)?, BatchFlow::Stop) {
-                    return Ok(BatchFlow::Stop);
-                }
-            }
-            Ok(BatchFlow::Continue)
+            scan_nodes(view, label.as_deref(), *out_slot, frame, on_slot)
         }
         PhysicalOp::NodeIndexSeek {
             label,
@@ -170,10 +166,8 @@ fn emit_slots(
                 &val,
                 view.snapshot_ts(),
             );
-            for (idx, id) in node_ids.into_iter().enumerate() {
-                if idx & 0x3ff == 0 {
-                    view.check_cancelled()?;
-                }
+            for id in node_ids {
+                view.cancel_tick()?;
                 frame[*out_slot as usize] = SlotValue::Node(id);
                 if matches!(on_slot(frame)?, BatchFlow::Stop) {
                     return Ok(BatchFlow::Stop);
@@ -204,4 +198,41 @@ fn emit_slots(
             "physical slot execution unexpected input operator",
         )),
     }
+}
+
+fn scan_nodes(
+    view: &ExecGraph<'_>,
+    label: Option<&str>,
+    out_slot: u16,
+    frame: &mut [SlotValue],
+    on_slot: &mut dyn FnMut(&[SlotValue]) -> Result<BatchFlow>,
+) -> Result<BatchFlow> {
+    use std::ops::ControlFlow;
+    let mut flow = BatchFlow::Continue;
+    let mut emit_chunk = |chunk: &[relate_core::NodeId]| -> Result<ControlFlow<()>> {
+        crate::ctx::count_node_reads(chunk.len() as u64);
+        for &id in chunk {
+            frame[out_slot as usize] = SlotValue::Node(id);
+            if matches!(on_slot(frame)?, BatchFlow::Stop) {
+                flow = BatchFlow::Stop;
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    };
+    match label {
+        Some(lbl) => {
+            let lid = view.base().label_id(lbl);
+            let range = crate::graph::LabelIdRange {
+                min: None,
+                max: None,
+                direction: crate::graph::Extremum::Min,
+            };
+            view.for_each_label_chunk_in_bounds(lid, lbl, range, BATCH_ROWS, &mut emit_chunk)?;
+        }
+        None => {
+            view.for_each_node_chunk(BATCH_ROWS, &mut emit_chunk)?;
+        }
+    }
+    Ok(flow)
 }
