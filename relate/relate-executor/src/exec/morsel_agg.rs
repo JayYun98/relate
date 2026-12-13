@@ -747,12 +747,40 @@ pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRetu
         return Ok(None);
     }
 
-    if patterns.iter().any(|p| {
+    // Unroll fixed-length quantified (`[:T*k]` / `->{k}` / `(()-[:T]->()){k}`)
+    // before varlen/GPM diversion; leave `DISTINCT` aggregates over quantified
+    // hops to `FrontierNfa` (O(V+E) BFS over `(node, state)` cells).
+    let single_pattern = match patterns {
+        [p] => {
+            let has_distinct = output
+                .items
+                .iter()
+                .any(|i| matches!(i.expr, relate_ir::Expr::Function { distinct: true, .. }));
+            let quantified = p
+                .elements
+                .iter()
+                .any(|e| matches!(e, relate_ir::PatternElement::Quantified(_)));
+            if quantified && (has_distinct || super::kernels::kernels_stood_down(graph.base())) {
+                None
+            } else {
+                matcher::chain_spelling(patterns).first().cloned()
+            }
+        }
+        [_, _] => super::kernels::matcher::merge_two_one_hop_patterns(patterns),
+        _ => None,
+    };
+
+    let has_unexpanded_varlen = |p: &PathPattern| {
         p.rels.iter().any(|r| r.var_length)
             || p.elements
                 .iter()
                 .any(|e| matches!(e, relate_ir::PatternElement::Quantified(_)))
-    }) {
+    };
+    let still_varlen = match &single_pattern {
+        Some(p) => has_unexpanded_varlen(p),
+        None => patterns.iter().any(has_unexpanded_varlen),
+    };
+    if still_varlen {
         if let Some(folded) = super::gpm::try_fold_gpm_parallel_count(
             graph,
             rows,
@@ -783,23 +811,11 @@ pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedRetu
         );
     }
 
-    let (hop_count, is_comma) = match patterns.len() {
-        1 => (patterns[0].rels.len(), false),
-        2 => (2, true),
-        _ => return Ok(None),
-    };
-
-    let single_pattern: Option<PathPattern> = match patterns.len() {
-        1 => {
-            let unrolled = matcher::chain_spelling(patterns);
-            unrolled.first().cloned()
-        }
-        2 => super::kernels::matcher::merge_two_one_hop_patterns(patterns),
-        _ => None,
-    };
     let Some(path) = single_pattern else {
         return Ok(None);
     };
+    let is_comma = patterns.len() == 2;
+    let hop_count = path.rels.len();
 
     let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
     if hop_count == 0 {
