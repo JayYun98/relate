@@ -260,6 +260,19 @@ use relate_core::ListedNamespace;
 /// [`Database::apply_replicated`]'s argument, so it needs the public path a
 /// public signature requires.
 pub use relate_engine_api::RedoOp;
+/// Opaque revision of a native follower's published view.
+///
+/// Compare for equality only with revisions from the same open
+/// [`Database`] handle. See [`Database::follower_revision`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FollowerRevision(u64);
+
+impl std::fmt::Debug for FollowerRevision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FollowerRevision").finish_non_exhaustive()
+    }
+}
+
 /// Open handle to a Relate database.
 pub struct Database {
     inner: Arc<Shared>,
@@ -824,6 +837,33 @@ impl Database {
     /// `ReadOnly` open can never become writable.
     pub fn is_follower(&self) -> bool {
         self.inner.resolved.mode.follows()
+    }
+
+    /// Return the current published view's revision on a native
+    /// [`OpenMode::Follow`] handle, or `Ok(None)` for any other open mode.
+    ///
+    /// Compare revisions only on the same open handle. A change is a hint
+    /// to rerun a fresh query. A batch of commits can share one revision,
+    /// and replacing the graph on reload changes the revision. A handle
+    /// opened in Follow mode keeps reporting revisions after promotion,
+    /// including for its own published writes.
+    ///
+    /// Acquiring the publication read guard can wait behind an active apply
+    /// or reload. This call does not wait for a particular future commit.
+    ///
+    /// This call does not pin a snapshot. Existing transactions keep their
+    /// own view, and a later query can see a newer view than the one polled.
+    /// A revision is not a bookmark or WAL position.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same health errors as a new read, including the retryable
+    /// [`Error::FOLLOW_GAP`] for a yielded follower.
+    pub fn follower_revision(&self) -> Result<Option<FollowerRevision>> {
+        if !self.is_follower() {
+            return Ok(None);
+        }
+        self.inner.read_follower_revision().map(Some)
     }
 
     /// Whether this handle was opened in safe mode (LABS-680, ADR-0477):

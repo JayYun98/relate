@@ -509,3 +509,15 @@ Plan trees from `EXPLAIN` and `PROFILE` describe a seek-started `MATCH` as a pip
 An async host runs the synchronous `Connection` on a blocking task (a thread,
 or `tokio::task::spawn_blocking`) and awaits the answer; the crate adds no
 async API. See the spec's `Connection` section and its runnable example.
+
+## Refresh an embedded follower view
+
+Use `Database::follower_revision()` to decide when to refresh a view backed
+by a native follower. Poll it on the same handle, and run a fresh query when
+two revisions differ. A writer's commit can return before the follower
+publishes the change. A revision can cover several commits, and reloading a
+checkpoint publishes a new revision. The poll leaves existing transactions
+on their own snapshots. A fresh query chooses its snapshot at admission, so
+it can see changes published after the poll too.
+
+See the [follower revision example](examples/follower_revision.md).

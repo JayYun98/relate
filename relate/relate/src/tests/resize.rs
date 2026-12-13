@@ -44,6 +44,7 @@ fn a_writable_open_demotes_and_promotes_again() {
     writer.checkpoint().unwrap();
     writer.demote().unwrap();
     assert!(writer.is_read_only());
+    assert_eq!(writer.follower_revision().unwrap(), None);
 
     let follower = Database::open_with(uri, following()).unwrap();
     wait_count(&follower, "Seed", 1);
@@ -101,13 +102,19 @@ fn promoted_follower_accepts_writes_and_a_fully_demoted_follower_refuses_them() 
 
     let follower = Database::open_with(uri, following()).unwrap();
     wait_count(&follower, "Seed", 1);
+    let before = follower.follower_revision().unwrap();
+    assert!(before.is_some());
     follower.promote().unwrap();
+    assert_eq!(follower.follower_revision().unwrap(), before);
     follower
         .connect()
         .unwrap()
         .execute("CREATE (:FromPromoted)")
         .unwrap();
     assert_eq!(count(&follower, "FromPromoted"), 1);
+    let after = follower.follower_revision().unwrap();
+    assert!(after.is_some());
+    assert_ne!(after, before);
 
     // No write races the drain in this single-threaded test, so by the
     // time `demote` returns it has already fully completed: a later write
@@ -115,6 +122,7 @@ fn promoted_follower_accepts_writes_and_a_fully_demoted_follower_refuses_them() 
     // draining one `ensure_writable_refuses_retryably_only_while_draining`
     // covers directly.
     follower.demote().unwrap();
+    assert_eq!(follower.follower_revision().unwrap(), after);
     let err = follower
         .connect()
         .unwrap()

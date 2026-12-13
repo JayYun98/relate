@@ -19,7 +19,7 @@ use crate::engines::{self, LiveQuery, LiveWrite};
 use crate::follow;
 use crate::plan_cache;
 use crate::token_changes;
-use crate::{ontology, Error, Result};
+use crate::{ontology, Error, FollowerRevision, Result};
 
 /// The publication guard `Shared::read_guard` hands out — named so a
 /// caller can take it as a parameter (the ADR-0137 guard-or-live-pin
@@ -148,6 +148,9 @@ pub(crate) struct Shared {
     pub(crate) poisoned: AtomicBool,
     pub(crate) safe_lsn: AtomicU64,
     pub(crate) safe_ts: AtomicU64,
+    /// Follow opens only. Read and advanced under the publication lock, so
+    /// relaxed ordering suffices. Plan invalidation does not advance it.
+    follower_revision: AtomicU64,
     #[cfg(test)]
     pub(crate) fail_after_append: AtomicBool,
     #[cfg(test)]
@@ -327,6 +330,7 @@ impl Shared {
             poisoned: AtomicBool::new(false),
             safe_lsn: AtomicU64::new(safe_lsn),
             safe_ts: AtomicU64::new(safe_ts),
+            follower_revision: AtomicU64::new(0),
             #[cfg(test)]
             fail_after_append: AtomicBool::new(false),
             #[cfg(test)]
@@ -393,7 +397,7 @@ impl Shared {
 
         let due = checkpoint::rotate_if_due(&mut wal, self.resolved.durability_mode)
             .map_err(|cause| self.poison(&cause))?;
-        self.publish_data_state(wal.lsn, commit_ts);
+        self.publish_data_state(&publication, wal.lsn, commit_ts);
         drop(wal);
         drop(publication);
         // The checkpoint freezes its own cut; this commit only says one is
@@ -404,7 +408,12 @@ impl Shared {
         Ok(())
     }
 
-    pub(crate) fn publish_data_state(&self, lsn: u64, ts: u64) {
+    pub(crate) fn publish_data_state(
+        &self,
+        _publication: &checkpoint::Publication<'_>,
+        lsn: u64,
+        ts: u64,
+    ) {
         self.safe_lsn.store(lsn, Ordering::Release);
         self.safe_ts.store(ts, Ordering::Release);
         // ADR-0503: a published data state is a new one, so the generation
@@ -424,6 +433,9 @@ impl Shared {
         self.lock_token_changes()
             .record(&changes, self.stats_generation.current());
         self.has_pending_key_stats.store(true, Ordering::Release);
+        if self.resolved.mode.follows() {
+            self.follower_revision.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Lock the store's per-token change table (ADR-0687), recovering from a
@@ -502,14 +514,14 @@ impl Shared {
     /// the reload caller hands over the pair it opened and `Shared` alone
     /// decides how the surviving `system` slot and the replacement bundle
     /// meet (ADR-0116 §10, ADR-0276).
-    /// `_publication` is the exclusive publication lock the swap needs: the
+    /// `publication` is the exclusive publication lock the swap needs: the
     /// `GraphCell` write and the `system` bundle mutation are safe only
     /// while it is held, so taking it as a parameter makes the compiler
     /// enforce that at every call site (the dynamic `snapshot_pinned() ==
     /// false` half of the contract stays the caller's loop).
     pub(crate) fn install_reloaded(
         &self,
-        _publication: &checkpoint::Publication<'_>,
+        publication: &checkpoint::Publication<'_>,
         mut graph: Graph,
         mut wal: Wal,
         ontology: Option<String>,
@@ -547,7 +559,7 @@ impl Shared {
         self.next_rel_id.store(next_rel_id, Ordering::Relaxed);
         self.next_txn_id
             .store(commit_ts.saturating_add(1), Ordering::Relaxed);
-        self.publish_data_state(lsn, commit_ts);
+        self.publish_data_state(publication, lsn, commit_ts);
         // ADR-0687: the replacement graph's interner ids are unrelated to
         // the installed graph's, so no footprint check may cross the swap —
         // the epoch moves past every entry and the table starts empty. The
@@ -559,6 +571,13 @@ impl Shared {
         drop(self.graph.take_applied_token_changes());
         *slot = wal;
         Ok(())
+    }
+
+    pub(crate) fn read_follower_revision(&self) -> Result<FollowerRevision> {
+        let _guard = self.read_guard()?;
+        Ok(FollowerRevision(
+            self.follower_revision.load(Ordering::Relaxed),
+        ))
     }
 
     pub(crate) fn read_guard(&self) -> Result<ReadGuard<'_>> {

@@ -75,6 +75,10 @@ const BUNDLE_FILES: &[(&str, &str)] = &[
         include_str!("skill/bundle/references/client-python.md"),
     ),
     (
+        "references/client-rust.md",
+        include_str!("skill/bundle/references/client-rust.md"),
+    ),
+    (
         "references/client-c.md",
         include_str!("skill/bundle/references/client-c.md"),
     ),

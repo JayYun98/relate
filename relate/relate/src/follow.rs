@@ -189,7 +189,7 @@ fn catch_up(shared: &Shared) -> Result<CatchUp> {
             wal.commit_follow_cursor(cursor);
             let lsn = wal.lsn;
             drop(wal);
-            shared.publish_data_state(lsn, shared.graph.commit_ts());
+            shared.publish_data_state(&publication, lsn, shared.graph.commit_ts());
             drop(publication);
             Ok(CatchUp::Applied)
         }

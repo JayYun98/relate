@@ -48,6 +48,7 @@ it:
 | Browser/WASM client: `@relate/relate-wasm` init, OPFS, traps | [client-wasm](references/client-wasm.md) |
 | iOS/macOS Swift client: SwiftPM `Relate`, XCFramework, concurrency traps | [client-swift](references/client-swift.md) |
 | Python client: `relate-db` errors, bookmarks, `Duration`/`Vector`, element ids | [client-python](references/client-python.md) |
+| Native Rust: embedded queries and polling a follower's published view | [client-rust](references/client-rust.md) |
 | C ABI: `librelate_ffi` v2 build/link, walker, params builder, error channel | [client-c](references/client-c.md) |
 
 ## Installation

@@ -5,33 +5,51 @@ use std::io::Read;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::test_opts::{count, following, latest_wal_segment, wait_count, writable};
+use crate::test_opts::{count, following, latest_wal_segment, read_only, wait_count, writable};
 use crate::{Database, Error, FollowGapPolicy, OpenOptions, Value};
 
 #[test]
 fn follow_applies_commits_and_keeps_an_open_snapshot() {
+    const PAYLOAD: &str = "MATCH (n:Seed) RETURN n.payload";
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     let uri = path.to_str().unwrap();
     let writer = Database::open_with(uri, writable()).unwrap();
-    writer.connect().unwrap().execute("CREATE (:Seed)").unwrap();
+    let mut write = writer.connect().unwrap();
+    write.execute("CREATE (:Seed {payload: 0})").unwrap();
     writer.checkpoint().unwrap();
 
+    let frozen = Database::open_with(uri, read_only()).unwrap();
+    assert_eq!(frozen.follower_revision().unwrap(), None);
+    assert_eq!(writer.follower_revision().unwrap(), None);
+
     let follower = Database::open_with(uri, following()).unwrap();
-    assert_eq!(count(&follower, "Seed"), 1);
+    let before = follower.follower_revision().unwrap();
+    assert!(before.is_some());
     let mut held = follower.connect().unwrap();
     held.begin().unwrap();
+    let mut fresh = follower.connect().unwrap();
+    assert_eq!(fresh.query(PAYLOAD).unwrap().rows[0][0], Value::Int(0));
+    assert_eq!(follower.follower_revision().unwrap(), before);
 
-    writer
-        .connect()
-        .unwrap()
-        .execute("CREATE (:Later)")
-        .unwrap();
-    wait_count(&follower, "Later", 1);
-    assert_eq!(
-        held.query("MATCH (n:Later) RETURN count(n)").unwrap().rows[0][0],
-        Value::Int(0)
-    );
+    follower.park_follow();
+    write.execute("MATCH (n:Seed) SET n.payload = 1").unwrap();
+    let before_apply = follower.follower_revision();
+    let stale = fresh.query(PAYLOAD);
+    follower.resume_follow();
+    assert_eq!(before_apply.unwrap(), before);
+    assert_eq!(stale.unwrap().rows[0][0], Value::Int(0));
+
+    let start = Instant::now();
+    while follower.follower_revision().unwrap() == before {
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "follower did not publish the write"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fresh.query(PAYLOAD).unwrap().rows[0][0], Value::Int(1));
+    assert_eq!(held.query(PAYLOAD).unwrap().rows[0][0], Value::Int(0));
     held.rollback().unwrap();
 }
 
@@ -47,9 +65,11 @@ fn follow_caught_up_through_checkpoint_does_not_reload() {
     writer.connect().unwrap().execute("CREATE (:Next)").unwrap();
     wait_count(&follower, "Next", 1);
     let reloads = follower.follow_reloads();
+    let revision = follower.follower_revision().unwrap();
     writer.checkpoint().unwrap();
     thread::sleep(Duration::from_millis(200));
     assert_eq!(follower.follow_reloads(), reloads);
+    assert_eq!(follower.follower_revision().unwrap(), revision);
     assert_eq!(count(&follower, "Next"), 1);
 }
 
@@ -162,6 +182,14 @@ fn follow_gap_yield_does_not_reload_and_refuses_queries() {
         } => {}
         other => panic!("expected retryable follow-gap, got {other}"),
     }
+    assert!(matches!(
+        follower.follower_revision(),
+        Err(Error::ResourceLimit {
+            name: Error::FOLLOW_GAP,
+            retryable: true,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -301,6 +329,8 @@ fn follow_pinned_snapshot_reports_reload_stall_then_catches_up() {
     writer.checkpoint().unwrap();
     let mut pinned = follower.connect().unwrap();
     pinned.begin().unwrap();
+    let before = follower.follower_revision().unwrap();
+    assert!(before.is_some());
     follower.resume_follow();
 
     let start = Instant::now();
@@ -320,6 +350,11 @@ fn follow_pinned_snapshot_reports_reload_stall_then_catches_up() {
         message.contains("snapshot pin"),
         "stall was not reported: {message}"
     );
+    assert!(follower
+        .follower_revision()
+        .unwrap_err()
+        .to_string()
+        .contains("snapshot pin"));
     pinned.rollback().unwrap();
     let start = Instant::now();
     while follower.connect().is_err() {
@@ -329,6 +364,7 @@ fn follow_pinned_snapshot_reports_reload_stall_then_catches_up() {
         thread::sleep(Duration::from_millis(20));
     }
     wait_count(&follower, "Missed", 1);
+    assert_ne!(follower.follower_revision().unwrap(), before);
 }
 
 #[test]
@@ -339,9 +375,17 @@ fn follow_trimmed_tail_reloads_instead_of_applying_regrowth() {
     let writer = Database::open_with(uri, writable()).unwrap();
     writer.connect().unwrap().execute("CREATE (:Seed)").unwrap();
     writer.checkpoint().unwrap();
-    writer.connect().unwrap().execute("CREATE (:Tail)").unwrap();
+    let tail_bookmark = writer
+        .connect()
+        .unwrap()
+        .query("CREATE (:Tail)")
+        .unwrap()
+        .bookmark
+        .unwrap();
     let follower = Database::open_with(uri, following()).unwrap();
     wait_count(&follower, "Tail", 1);
+    let before = follower.follower_revision().unwrap();
+    assert!(before.is_some());
     follower.park_follow();
     writer.leak_without_checkpoint();
 
@@ -358,11 +402,14 @@ fn follow_trimmed_tail_reloads_instead_of_applying_regrowth() {
         magic as u64,
         "recovery must leave the trimmed segment at the intact prefix"
     );
-    writer
+    let after_bookmark = writer
         .connect()
         .unwrap()
-        .execute("CREATE (:After)")
+        .query("CREATE (:After)")
+        .unwrap()
+        .bookmark
         .unwrap();
+    assert_eq!(tail_bookmark, after_bookmark);
     assert_eq!(
         fs::metadata(&segment).unwrap().len(),
         magic as u64,
@@ -373,6 +420,7 @@ fn follow_trimmed_tail_reloads_instead_of_applying_regrowth() {
     wait_count(&follower, "After", 1);
     assert_eq!(count(&follower, "Tail"), 0);
     assert!(follower.follow_reloads() >= 1);
+    assert_ne!(follower.follower_revision().unwrap(), before);
 }
 
 #[test]
