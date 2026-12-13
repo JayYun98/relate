@@ -579,6 +579,7 @@ pub(crate) fn walk_var_length(
         neighbors: first_neighbors,
         cursor: 0,
     }];
+    let mut budget = super::TrailWalkBudget::default();
 
     while let Some(frame) = stack.last_mut() {
         if frame.cursor >= frame.neighbors.len() {
@@ -592,6 +593,7 @@ pub(crate) fn walk_var_length(
         frame.cursor += 1;
         let cur = frame.current;
 
+        budget.charge()?;
         graph.cancel_tick()?;
         let Some(next) = admit(&row, &used, &trail, cur, rid)? else {
             continue;

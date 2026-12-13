@@ -299,6 +299,10 @@ pub(super) struct WalkMachine<'a, 'sink> {
     /// The pattern's sink: every complete top-level state (the
     /// [`Seq::Top`] end) is delivered here, in enumeration order.
     sink: &'sink mut StateSink<'sink>,
+    /// Per-start-state edge-visit budget shared with `pattern_walk::WALK_BUDGET`.
+    /// Reset in [`WalkMachine::run`] so each start state gets the full budget
+    /// while a cyclic explosion fails promptly with `WalkBudgetExceeded`.
+    budget: crate::pattern_walk::TrailWalkBudget,
 }
 
 impl<'a> WalkMachine<'a, '_> {
@@ -315,6 +319,7 @@ impl<'a> WalkMachine<'a, '_> {
             filters,
             frames: Vec::new(),
             sink,
+            budget: crate::pattern_walk::TrailWalkBudget::default(),
         }
     }
 
@@ -325,6 +330,7 @@ impl<'a> WalkMachine<'a, '_> {
     /// every frame, and the halt exit clears the rest — a halted run's
     /// dead frames never leak into the next start state's walk.
     pub(super) fn run(&mut self, index: usize, state: GpmState) -> Result<()> {
+        self.budget.reset();
         self.frames.push(Frame::Step {
             seq: Seq::Top,
             index,
@@ -373,6 +379,7 @@ impl<'a> WalkMachine<'a, '_> {
             filters,
             frames,
             sink,
+            ..
         } = self;
         let gctx = *gctx;
         let (seq, index) = step_head(frames);
@@ -432,7 +439,12 @@ impl<'a> WalkMachine<'a, '_> {
     /// moved into it. One candidate per dispatch — the loop holds no sink
     /// call, so nothing can suspend it mid-candidate.
     fn rel(&mut self, phase: RelPhase) -> Result<()> {
-        let WalkMachine { gctx, frames, .. } = self;
+        let WalkMachine {
+            gctx,
+            frames,
+            budget,
+            ..
+        } = self;
         let gctx = *gctx;
         let GpmCtx { graph, params, .. } = *gctx;
         match phase {
@@ -545,6 +557,7 @@ impl<'a> WalkMachine<'a, '_> {
                         .as_mut()
                         .expect("the loop holds the state between candidates");
                     graph.cancel_tick()?;
+                    budget.charge()?;
                     // One admission verdict — a candidate that may not be
                     // taken (already consumed under the uniqueness gate,
                     // or refused by the admission pipeline) — one
