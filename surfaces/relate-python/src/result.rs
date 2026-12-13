@@ -5,9 +5,114 @@
 //! only arranges its output on the result object.
 
 use super::convert::{engine_value_to_py, json_to_py, notifications_to_py};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyDict, PyList, PyString, PyType};
+use pyo3::PyTypeInfo;
 use relate::query_stats_to_wire;
+
+pub(crate) struct RecordFactory {
+    cls: Py<PyType>,
+    dict_new: Py<PyAny>,
+}
+
+impl RecordFactory {
+    pub(crate) fn new(py: Python<'_>, cls: Bound<'_, PyType>) -> PyResult<Self> {
+        if !cls.is_subclass_of::<PyDict>()? {
+            return Err(PyTypeError::new_err("record class must be a dict subclass"));
+        }
+        let dict_new = PyDict::type_object(py).getattr("__new__")?.unbind();
+        Ok(Self {
+            cls: cls.unbind(),
+            dict_new,
+        })
+    }
+}
+
+static RECORD_FACTORY: PyOnceLock<RecordFactory> = PyOnceLock::new();
+
+/// Register the Python `Record` class used by [`QueryResult`] to construct rows
+/// directly without Python-side post-processing. Idempotent when re-registered
+/// with the same class; raises `RuntimeError` if a different class is passed.
+#[pyfunction]
+pub(crate) fn _register_record_class(py: Python<'_>, cls: Bound<'_, PyType>) -> PyResult<()> {
+    let registered = RECORD_FACTORY.get_or_try_init(py, || RecordFactory::new(py, cls.clone()))?;
+    if !registered.cls.bind(py).is(&cls) {
+        return Err(PyRuntimeError::new_err(
+            "a different record class is already registered",
+        ));
+    }
+    Ok(())
+}
+
+enum RowCtor<'py> {
+    Record {
+        factory: &'py RecordFactory,
+        cols: Bound<'py, PyList>,
+        col_attr: Bound<'py, PyString>,
+    },
+    Dict,
+}
+
+impl<'py> RowCtor<'py> {
+    fn new(
+        py: Python<'py>,
+        py_cols: &[Bound<'py, PyString>],
+        factory: Option<&'py RecordFactory>,
+    ) -> PyResult<Self> {
+        match factory {
+            Some(factory) => Ok(Self::Record {
+                factory,
+                cols: PyList::new(py, py_cols)?,
+                col_attr: pyo3::intern!(py, "_columns").clone(),
+            }),
+            None => Ok(Self::Dict),
+        }
+    }
+
+    fn build(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match self {
+            Self::Record {
+                factory,
+                cols,
+                col_attr,
+            } => {
+                let obj = factory.dict_new.bind(py).call1((&factory.cls,))?;
+                obj.setattr(col_attr, cols)?;
+                Ok(obj)
+            }
+            Self::Dict => Ok(PyDict::new(py).into_any()),
+        }
+    }
+}
+
+/// Assemble engine rows into a `PyList` of `Record` (when `factory` is `Some`)
+/// or plain `PyDict` (when `factory` is `None`, e.g. Rust-only unit tests).
+pub(crate) fn build_rows(
+    py: Python<'_>,
+    columns: &[String],
+    rows: &[Vec<relate::Value>],
+    ns: relate::Namespace,
+    factory: Option<&RecordFactory>,
+) -> PyResult<Py<PyList>> {
+    if rows.is_empty() {
+        return Ok(PyList::empty(py).unbind());
+    }
+    let py_cols: Vec<Bound<'_, PyString>> = columns.iter().map(|c| PyString::new(py, c)).collect();
+    let ctor = RowCtor::new(py, &py_cols, factory)?;
+
+    let mut out: Vec<Py<PyAny>> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let row_obj = ctor.build(py)?;
+        let dict = row_obj.cast::<PyDict>()?;
+        for (col, val) in py_cols.iter().zip(row) {
+            dict.set_item(col, engine_value_to_py(py, val, ns)?)?;
+        }
+        out.push(row_obj.unbind());
+    }
+    Ok(PyList::new(py, &out)?.unbind())
+}
 
 /// A Relate query result.
 ///
@@ -23,8 +128,11 @@ use relate::query_stats_to_wire;
 pub(super) struct QueryResult {
     #[pyo3(get)]
     pub(super) columns: Vec<String>,
+    /// Result rows as a Python list of `Record` (`dict` subclass) instances
+    /// once `relate.connection` registers `Record`, or plain `dict`s in
+    /// Rust-only unit tests.
     #[pyo3(get)]
-    pub(super) data: Vec<Py<PyDict>>,
+    pub(super) data: Py<PyList>,
     stats: relate::QueryStats,
     #[pyo3(get)]
     pub(super) namespace: &'static str,
@@ -83,22 +191,13 @@ impl QueryResult {
         // Element ids are spelled in the statement's resolved namespace —
         // the namespace `elementId()` reads (ADR-0116 §7).
         let ns = result.header.namespace;
-        let mut data: Vec<Py<PyDict>> = Vec::with_capacity(result.rows.len());
-        if !result.rows.is_empty() {
-            let py_cols: Vec<Bound<'_, PyString>> = result
-                .header
-                .columns
-                .iter()
-                .map(|c| PyString::new(py, c))
-                .collect();
-            for row in &result.rows {
-                let dict = PyDict::new(py);
-                for (col, val) in py_cols.iter().zip(row) {
-                    dict.set_item(col, engine_value_to_py(py, val, ns)?)?;
-                }
-                data.push(dict.unbind());
-            }
-        }
+        let data = build_rows(
+            py,
+            &result.header.columns,
+            &result.rows,
+            ns,
+            RECORD_FACTORY.get(py),
+        )?;
 
         let namespace = result.header.namespace.as_str();
         let query_type = result.header.query_type.as_str();
@@ -144,6 +243,11 @@ impl QueryResult {
 #[pymethods]
 impl QueryResult {
     #[getter]
+    pub(super) fn has_columns(&self) -> bool {
+        !self.columns.is_empty()
+    }
+
+    #[getter]
     pub(super) fn stats(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
         let stats = query_stats_to_wire(&self.stats);
         let dict = PyDict::new(py);
@@ -161,11 +265,11 @@ impl QueryResult {
         Ok(dict.unbind())
     }
 
-    fn __repr__(&self) -> String {
+    pub(super) fn __repr__(&self, py: Python<'_>) -> String {
         format!(
             "QueryResult(columns={:?}, rows={})",
             self.columns,
-            self.data.len()
+            self.data.bind(py).len()
         )
     }
 }

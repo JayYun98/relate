@@ -12,6 +12,15 @@ if TYPE_CHECKING:
     from relate.connection import Connection
 
 
+def _pad_column_types(
+    column_types: List[Optional[str]], count: int
+) -> List[Optional[str]]:
+    """Pad a short ``column_types`` list with ``None`` to match ``count``."""
+    if len(column_types) == count:
+        return column_types
+    return column_types + [None] * (count - len(column_types))
+
+
 class Cursor:
     """A database cursor (PEP 249).
 
@@ -22,6 +31,18 @@ class Cursor:
     / ``fetchall`` and iteration, which advance a shared fetch position.
     """
 
+    __slots__ = (
+        "_connection",
+        "_stats",
+        "_columns",
+        "_column_types",
+        "_rows",
+        "_summary",
+        "_native_result",
+        "_position",
+        "arraysize",
+    )
+
     def __init__(
         self,
         connection: Optional["Connection"] = None,
@@ -31,12 +52,10 @@ class Cursor:
     ):
         self._connection = connection
         self._stats = dict(stats) if stats else {}  # pre-filled path only
-        # _apply_result is the single write site for _columns/_column_types/
-        # _rows/_summary/_native_result/_position; None summary = no statement ran.
         self._apply_result(
-            list(columns) if columns else [],
+            columns or [],
             [],
-            list(rows) if rows else [],
+            rows or [],
             None,
             native_result=None,
         )
@@ -44,26 +63,29 @@ class Cursor:
         self.arraysize = 1
 
     @classmethod
-    def _from_raw(
+    def _from_native(
         cls,
         connection: "Connection",
-        columns: List[str],
-        column_types: List[str],
-        rows: List[Dict[str, Any]],
         native_result: Any,
     ) -> "Cursor":
-        """Construct a bound Cursor directly from raw execution results without
-        the overhead of checking closed connection or initial empty state allocation."""
+        """Construct a bound Cursor directly from a native QueryResult."""
         cur = cls.__new__(cls)
         cur._connection = connection
         cur._stats = {}
         cur.arraysize = 1
-        cur._apply_result(
-            columns, column_types, rows, None, native_result=native_result
-        )
+        cur._apply_native_result(native_result)
         return cur
 
     # --- Execution (bound cursors) ---------------------------------------
+
+    def _apply_native_result(self, native_result: Any) -> None:
+        """Install a native QueryResult lazily (rows are already ``Record``s)."""
+        self._native_result = native_result
+        self._summary = None
+        self._rows = native_result.data
+        self._columns = None
+        self._column_types = None
+        self._position = 0
 
     def _apply_result(
         self,
@@ -73,25 +95,53 @@ class Cursor:
         summary: Optional[ResultSummary],
         native_result: Any = None,
     ) -> None:
-        """Install one execution's result state — the single write site for
-        ``_columns`` / ``_column_types`` / ``_rows`` / ``_summary`` /
-        ``_native_result`` / the fetch position. A short ``column_types`` (the
-        pre-filled path passes none) is padded with ``None`` here so
-        ``_columns`` and ``_column_types`` are always the same length."""
-        self._columns = columns
-        self._column_types = (
-            column_types
-            if len(column_types) == len(columns)
-            else list(column_types) + [None] * (len(columns) - len(column_types))
-        )
-        self._rows = rows
+        """Install a pre-filled or empty result set; rows are normalized to
+        :class:`~relate.Record` once here so every fetch method reads a uniform
+        ``List[Record]``."""
+        cols = list(columns)
+        self._columns = cols
+        self._column_types = _pad_column_types(list(column_types), len(cols))
+        self._rows = [
+            r if isinstance(r, Record) else Record._wrap(cols, r) for r in rows
+        ]
         self._summary = summary
         self._native_result = native_result
         self._position = 0
 
+    def _has_result_columns(self) -> bool:
+        """Whether the statement produced result columns without materializing them."""
+        return (
+            self._native_result.has_columns
+            if self._columns is None
+            else bool(self._columns)
+        )
+
+    def _get_columns(self) -> List[str]:
+        """Return the column names, lazily pulling from native_result on first access."""
+        if self._columns is None:
+            if self._native_result is not None:
+                self._columns = list(self._native_result.columns)
+            else:
+                self._columns = []
+        return self._columns
+
+    def _get_column_types(self) -> List[Optional[str]]:
+        """Return the column types, lazily pulling from native_result on first access."""
+        if self._column_types is None:
+            cols = self._get_columns()
+            raw_types = (
+                list(self._native_result.column_types)
+                if self._native_result is not None
+                else []
+            )
+            self._column_types = _pad_column_types(raw_types, len(cols))
+        return self._column_types
+
     def _ensure_summary(self) -> Optional[ResultSummary]:
         """Lazily materialize ResultSummary from the native result snapshot."""
         if self._summary is None and self._native_result is not None:
+            self._get_columns()
+            self._get_column_types()
             self._summary = _summary_of(self._native_result)
             self._native_result = None
         return self._summary
@@ -118,12 +168,10 @@ class Cursor:
             raise ProgrammingError(
                 "cursor is not bound to a connection; use connection.cursor()"
             )
-        columns, column_types, rows, native_result = self._connection._raw_execute(
+        result = self._connection._raw_execute(
             query, params, read_only=read_only
         )
-        self._apply_result(
-            columns, column_types, rows, None, native_result=native_result
-        )
+        self._apply_native_result(result)
         return self
 
     def executemany(
@@ -144,7 +192,7 @@ class Cursor:
     @property
     def columns(self) -> List[str]:
         """Column names from the RETURN clause."""
-        return list(self._columns)
+        return list(self._get_columns())
 
     @property
     def description(self) -> Optional[List[tuple]]:
@@ -160,21 +208,20 @@ class Cursor:
         (graph, spatial, list/map, duration types and ``ANY``, the empty or
         Null stamp) has no DB-API counterpart and reports ``None``.
         """
-        if not self._columns:
+        if not self._has_result_columns():
             return None
-        # _column_types is padded to _columns' length at the write site
-        # (_apply_result); a pre-filled cursor's None pads report no
-        # DB-API type code.
+        # _column_types is padded to _columns' length by _pad_column_types;
+        # a pre-filled cursor's None pads report no DB-API type code.
         return [
             (col, engine_type_code(engine_type), None, None, None, None, None)
-            for col, engine_type in zip(self._columns, self._column_types)
+            for col, engine_type in zip(self._get_columns(), self._get_column_types())
         ]
 
     @property
     def rowcount(self) -> int:
         """Number of rows returned by a read query, or ``-1`` for a write query
         (whose effect is reported via :attr:`stats`) per the DB-API."""
-        if self._columns:
+        if self._has_result_columns():
             return len(self._rows)
         return -1
 
@@ -188,17 +235,13 @@ class Cursor:
 
     # --- Fetching --------------------------------------------------------
 
-    def _wrap(self, row: Dict[str, Any]) -> Record:
-        """One engine row as a :class:`~relate.Record` (dict subclass)."""
-        return Record._wrap(self._columns, row)
-
     def fetchone(self) -> Optional[Record]:
         """Fetch the next row, or ``None`` if exhausted."""
         if self._position >= len(self._rows):
             return None
         row = self._rows[self._position]
         self._position += 1
-        return self._wrap(row)
+        return row
 
     def fetchmany(self, size: Optional[int] = None) -> List[Record]:
         """Fetch up to ``size`` rows (default :attr:`arraysize`)."""
@@ -207,13 +250,13 @@ class Cursor:
         end = min(self._position + size, len(self._rows))
         rows = self._rows[self._position : end]
         self._position = end
-        return [self._wrap(r) for r in rows]
+        return rows
 
     def fetchall(self) -> List[Record]:
         """Fetch all remaining rows."""
-        rows = self._rows if self._position == 0 else self._rows[self._position :]
+        rows = self._rows[self._position :]
         self._position = len(self._rows)
-        return [self._wrap(r) for r in rows]
+        return rows
 
     # --- Driver-style conveniences (ADR-0213) ---------------------------
 
@@ -230,7 +273,7 @@ class Cursor:
         """The next row without advancing the fetch position, or ``None``."""
         if self._position >= len(self._rows):
             return None
-        return self._wrap(self._rows[self._position])
+        return self._rows[self._position]
 
     def single(self) -> Record:
         """The one remaining row; raises :class:`~relate.ResultNotSingleError`
@@ -238,7 +281,7 @@ class Cursor:
         if self._position + 1 == len(self._rows):
             row = self._rows[self._position]
             self._position += 1
-            return self._wrap(row)
+            return row
         raise ResultNotSingleError(
             f"expected exactly one row, got {len(self._rows) - self._position}"
         )
@@ -297,7 +340,9 @@ class Cursor:
                 "to_df() needs pandas: pip install 'relate-db[pandas]'"
             ) from None
         rows = self.fetchall()
-        return pd.DataFrame([r.data() for r in rows], columns=self._columns, **kwargs)
+        return pd.DataFrame(
+            [r.data() for r in rows], columns=self._get_columns(), **kwargs
+        )
 
     def to_arrow(self, **kwargs):
         """The remaining rows as a ``pyarrow.Table`` (consumes them).
@@ -315,13 +360,14 @@ class Cursor:
             ) from None
         rows = self.fetchall()
         data = [r.data() for r in rows]
+        cols = self._get_columns()
         if data:
             return pa.Table.from_pylist(data, **kwargs)
         # No rows: keep the column shape with a null-typed column each, so
         # .to_pandas() / pl.from_arrow() still see the right column names.
-        schema = pa.schema([(name, pa.null()) for name in self._columns])
+        schema = pa.schema([(name, pa.null()) for name in cols])
         return pa.Table.from_arrays(
-            [pa.array([], type=pa.null()) for _ in self._columns], schema=schema
+            [pa.array([], type=pa.null()) for _ in cols], schema=schema
         )
 
     # --- Iteration (DB-API: advances the fetch position) -----------------
