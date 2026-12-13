@@ -3806,6 +3806,7 @@ version = "1.6.1"
 dependencies = [
  "relate",
  "relate-auth",
+ "relate-core",
  "relate-http",
  "relate-model",
  "relate-serve",
@@ -3842,6 +3843,7 @@ dependencies = [
  "indexmap",
  "ontology-graph-spec",
  "relate-core",
+ "relate-model",
  "relate-names",
  "relate-parser",
  "saphyr",

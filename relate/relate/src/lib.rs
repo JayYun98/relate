@@ -207,6 +207,9 @@ pub use relate_executor::sol;
 #[cfg(feature = "research")]
 #[doc(hidden)]
 pub use relate_executor::HeapCensus;
+// Pre-open preview resolution for CLI preflight gates (`serve --tools`).
+#[doc(hidden)]
+pub use open_config::preflight_preview_features;
 // The ADR-0463 default per-allocation expression cap, for the surfaces that
 // render or calibrate against it (`serve --help`, the budget fixtures).
 pub use open_config::{
@@ -230,6 +233,9 @@ pub use relate_executor::EXPRESSION_BUDGET_BYTES;
 // single-sourced denominator, never re-spelled by a consumer).
 #[doc(hidden)]
 pub use relate_executor::REARRIVAL_WORK_BUDGET;
+pub use relate_model::mcp_tools::{
+    is_reserved_product_mcp_tool_name, RESERVED_PRODUCT_MCP_TOOL_NAMES,
+};
 /// The query-notification record and vocabulary (ADR-0363), with the three
 /// wire serializers re-exported beside it so a consumer imports one crate:
 /// [`notification_to_wire_json`], [`notifications_to_wire_json`] and
@@ -240,6 +246,11 @@ pub use relate_model::wire::{
     error_envelope, notification_to_neo4j_json, notification_to_wire_json,
     notifications_to_wire_json, EstimateProvenance, Notification, NotificationCategory,
     NotificationKind, NotificationSeverity,
+};
+pub use relate_ontology::{
+    parse_tool_type, CatalogWarning, NameAdjustment, OntologyToolCatalog, ParseToolScopeError,
+    ParseToolTypeError, ReservedNameCollision, ReservedToolNameError, ResolvedTool, ToolArgError,
+    ToolParameter, ToolParameterType, ToolScope, ToolScopeKind, ToolSearchQuery, ToolType,
 };
 pub use relate_planner::QueryType;
 // LABS-1120: the plan-cache outcome rides the result header — the one
@@ -833,6 +844,27 @@ impl Database {
     /// `--safe` / `RELATE_SAFE_MODE=1`) asked for it.
     pub fn is_safe_mode(&self) -> bool {
         self.inner.resolved.safe_mode
+    }
+
+    /// Preview features enabled on this database handle (resolved once at open
+    /// as the union of `RELATE_PREVIEW`, `relate.yaml`, and
+    /// `OpenOptions::preview`).
+    ///
+    /// ```
+    /// use relate::{Database, OpenOptions, PreviewFeature, PreviewFeatures};
+    ///
+    /// let db = Database::open_with(
+    ///     ":memory:",
+    ///     OpenOptions {
+    ///         preview: PreviewFeatures::none().with_feature(PreviewFeature::Ontology),
+    ///         ..Default::default()
+    ///     },
+    /// )
+    /// .unwrap();
+    /// assert!(db.preview_features().enabled(PreviewFeature::Ontology));
+    /// ```
+    pub fn preview_features(&self) -> PreviewFeatures {
+        self.inner.system.preview()
     }
 
     /// Whether a [`FollowGapPolicy::Yield`] follower has hit a gap or a torn
