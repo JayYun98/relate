@@ -107,9 +107,9 @@ def _resolve_version() -> str:
         try:
             return version("relate")
         except PackageNotFoundError:
-            return "1.7.0"
+            return "1.7.1"
     except Exception:
-        return "1.7.0"
+        return "1.7.1"
 
 
 __version__ = _resolve_version()
