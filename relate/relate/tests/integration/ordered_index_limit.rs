@@ -74,6 +74,26 @@ fn check(c: &mut relate::Connection, template: &str, reads_wanted: Reads) {
     }
 }
 
+#[test]
+fn ordered_distinct_uses_one_representative_per_live_key() {
+    let mut c = seeded();
+    for label in ["Ranked", "Plain"] {
+        run(&mut c, &format!("MATCH (n:{label}) WHERE n.k = 1 DELETE n"));
+        run(
+            &mut c,
+            &format!("MATCH (n:{label}) WHERE n.k = 2 SET n.k = 3"),
+        );
+    }
+    for template in [
+        "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN DISTINCT n.k AS v ORDER BY v LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN DISTINCT n.k AS v ORDER BY v DESC SKIP 3 LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN DISTINCT n.k ORDER BY n.k LIMIT 5",
+    ] {
+        check(&mut c, template, Reads::AtMost(8));
+    }
+    check(&mut c,"MATCH (n:LABEL) WHERE n.k IS NOT NULL AND n.j > 390 RETURN DISTINCT n.k AS v ORDER BY v LIMIT 5",Reads::Any);
+}
+
 /// A page past the last row reads every posted node and answers nothing.
 #[test]
 fn a_page_past_the_end_walks_the_whole_index() {

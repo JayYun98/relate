@@ -101,6 +101,27 @@ pub(crate) fn run_match_operator_ladder(
         rows.retain(|row| !binds_a_null_in_any(patterns, row));
     }
 
+    if let ([row], false, None, None, Some(projection), [Clause::Return { distinct: true, .. }]) = (
+        rows.as_slice(),
+        optional,
+        cap.as_ref(),
+        fold,
+        projection,
+        suffix,
+    ) {
+        if let Some(rows) =
+            ordered_source::distinct_page(ctx, row, patterns, where_clause, projection)?
+        {
+            return Ok(LadderRun {
+                rows,
+                facts: LadderFacts {
+                    operator: MatchOperator::Rung(KernelRung::Walker),
+                    frontier_decline: None,
+                },
+            });
+        }
+    }
+
     // ADR-0737 / ADR-0749: partition join candidates once from the planner's strategy
     // into pre-frontier (when cost-based selection chose a join/WCOJ ahead of
     // FrontierNfa/kernels) and post-kernel fallback.

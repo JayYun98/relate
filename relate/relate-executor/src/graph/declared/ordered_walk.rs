@@ -90,6 +90,16 @@ enum WalkCursor {
     Inclusive(OrderKey),
 }
 
+impl WalkCursor {
+    fn bound(&self) -> (Option<&OrderKey>, bool) {
+        match self {
+            Self::Open => (None, false),
+            Self::Exclusive(k) => (Some(k), false),
+            Self::Inclusive(k) => (Some(k), true),
+        }
+    }
+}
+
 /// A position in one range index's key order at a snapshot.
 pub(crate) struct OrderedPostedWalk {
     pair: (relate_names::LabelId, relate_names::PropKeyId),
@@ -101,7 +111,7 @@ pub(crate) struct OrderedPostedWalk {
 
 /// What one step of an [`OrderedPostedWalk`] found.
 pub(crate) enum WalkStep {
-    /// The live ids of the next non-empty bucket, ascending by id.
+    /// Live ids in ascending order. A DISTINCT probe may return an empty stale bucket.
     Bucket(Vec<NodeId>),
     /// The key order is exhausted: every posted node was offered.
     Exhausted,
@@ -186,6 +196,47 @@ impl Graph {
         })
     }
 
+    /// Probe a single posting outside the index guard. If it is stale,
+    /// recheck only that key's members, not the next key's entire bucket.
+    pub(crate) fn next_distinct_bucket_at(&self, walk: &mut OrderedPostedWalk) -> WalkStep {
+        let (key, id) = {
+            let Some(st) = self.indexes.range_pairs.get(&walk.pair) else {
+                return WalkStep::Gone;
+            };
+            let (from, inclusive) = walk.cursor.bound();
+            let Some((key, postings)) = st.step_from_bound(from, inclusive, walk.direction) else {
+                return WalkStep::Exhausted;
+            };
+            let id = postings
+                .each(std::ops::ControlFlow::Break)
+                .break_value()
+                .expect("a posted key has at least one member");
+            (key.clone(), id)
+        };
+        let live = |id| {
+            self.labeled_prop_at(id, walk.pair, walk.ts, |v| {
+                order_key(v).as_ref() == Some(&key)
+            })
+            .is_some()
+        };
+        let representative = if live(id) {
+            Some(id)
+        } else {
+            let members = {
+                let Some(st) = self.indexes.range_pairs.get(&walk.pair) else {
+                    return WalkStep::Gone;
+                };
+                st.order.get(&key).map(|postings| postings.copy_ids())
+            };
+            members
+                .into_iter()
+                .flatten()
+                .find(|&other| other != id && live(other))
+        };
+        walk.cursor = WalkCursor::Exclusive(key);
+        WalkStep::Bucket(representative.into_iter().collect())
+    }
+
     /// The next non-empty bucket, its live ids ascending by id — the order a
     /// stable sort over the id-ordered scan gives ties — and the walk moved
     /// past it. A bucket whose every id is stale at `ts` steps to its
@@ -199,11 +250,7 @@ impl Graph {
                 let Some(st) = pairs.get(&walk.pair) else {
                     return WalkStep::Gone;
                 };
-                let (from, inclusive) = match &walk.cursor {
-                    WalkCursor::Open => (None, false),
-                    WalkCursor::Exclusive(k) => (Some(k), false),
-                    WalkCursor::Inclusive(k) => (Some(k), true),
-                };
+                let (from, inclusive) = walk.cursor.bound();
                 let Some((key, postings)) = st.step_from_bound(from, inclusive, walk.direction)
                 else {
                     return WalkStep::Exhausted;

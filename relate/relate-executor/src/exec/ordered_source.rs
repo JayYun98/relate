@@ -560,3 +560,87 @@ pub(crate) fn is_ordered_node_scan(
         }
     }
 }
+
+/// One terminal DISTINCT key, ordered by that same key. The only filter
+/// excludes nulls, so every visible bucket contributes exactly one value.
+pub(super) fn distinct_page(
+    ctx: crate::ctx::ExecCtx<'_>,
+    row: &Row,
+    patterns: &[PathPattern],
+    predicate: Option<&Expr>,
+    projection: &super::sink::SinkProjection<'_>,
+) -> Result<Option<Vec<Row>>> {
+    let fields = projection.fields();
+    let (
+        [path],
+        [item],
+        [_],
+        Some(basis @ OrderBasis::Property { var, key, .. }),
+        Some(
+            guard @ Expr::Unary {
+                op: relate_ir::UnaryOp::IsNotNull,
+                expr,
+            },
+        ),
+    ) = (
+        patterns,
+        fields.items,
+        fields.order,
+        projection.basis(),
+        predicate,
+    )
+    else {
+        return Ok(None);
+    };
+    let Some(node) = super::one_path::single_node_classic_shape(path) else {
+        return Ok(None);
+    };
+    if relate_ir::var_prop(&item.expr) != Some((var, key))
+        || relate_ir::var_prop(expr) != Some((var, key))
+        || ctx.graph.has_property_defaults()
+        || fields.limit.is_none()
+        || !crate::eval::page_bounds_are_row_invariant(fields.skip, fields.limit)
+    {
+        return Ok(None);
+    }
+    let Some(mut walk) = ordered_arm(
+        ctx.graph,
+        node,
+        row,
+        std::slice::from_ref(guard),
+        ctx.params,
+        basis,
+    ) else {
+        return Ok(None);
+    };
+    let bounds =
+        super::order::resolve_page_bounds(ctx.graph, ctx.params, fields.skip, fields.limit)?;
+    let Some(want) = super::order::window_capacity(bounds.skip, bounds.limit) else {
+        return Ok(None);
+    };
+    let mut rows = Vec::new();
+    let mut retained = ctx.graph.retain_bytes(0)?;
+    while rows.len() < want {
+        ctx.graph.cancel_tick()?;
+        let bucket = match ctx.graph.base().next_distinct_bucket_at(&mut walk) {
+            WalkStep::Bucket(ids) => ids,
+            WalkStep::Exhausted => break,
+            WalkStep::Gone => {
+                return Err(relate_core::Error::internal(
+                    "the range index an ordered walk was reading no longer exists",
+                ))
+            }
+        };
+        crate::ctx::count_node_reads(bucket.len() as u64);
+        let Some(&id) = bucket.first() else { continue };
+        let mut bound = row.clone();
+        bound.insert(
+            var.to_string(),
+            crate::pattern_walk::bind_node_stub(ctx.graph, id),
+        );
+        let result = super::sink::finish_match_row(ctx.graph, &bound, projection, ctx.params)?;
+        retained.add_row(ctx.graph, result.values())?;
+        rows.push(result);
+    }
+    Ok(Some(rows))
+}
