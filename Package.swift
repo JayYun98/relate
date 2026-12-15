@@ -10,7 +10,7 @@ import PackageDescription
 // GitHub release. Never edit by hand. Between releases they name the previous
 // release.
 let releaseTag = "v1.7.0"
-let releaseChecksum = "f246d172d2ff08e46c21465803546b6bdd1b48b4a78bed5c3e2be2094da46a60"
+let releaseChecksum = "946fa9322de5e6dfb5f04e43cd3a6083e14f49ecdc821e0aa99a457ab53dd8ab"
 
 // RELATE_LOCAL_XCFRAMEWORK=1 links the locally built binary
 // (scripts/build-xcframework.sh) instead: a checkout that builds from source
