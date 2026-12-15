@@ -97,6 +97,7 @@ pub(crate) struct OrderedPostedWalk {
     direction: Extremum,
     /// Where the next step begins; advances to `Exclusive(key)` after each bucket.
     cursor: WalkCursor,
+    stop: WalkCursor,
 }
 
 /// What one step of an [`OrderedPostedWalk`] found.
@@ -142,7 +143,13 @@ impl Graph {
         direction: Extremum,
         ts: u64,
     ) -> Option<OrderedPostedWalk> {
-        self.ordered_posted_walk_from(label, key, direction, ts, OrderedWalkStart::Open)
+        self.ordered_posted_walk_from(
+            label,
+            key,
+            direction,
+            ts,
+            (OrderedWalkStart::Open, OrderedWalkStart::Open),
+        )
     }
 
     /// A walk over `(label, key)`'s declared range index starting from `start`
@@ -154,35 +161,28 @@ impl Graph {
         key: &str,
         direction: Extremum,
         ts: u64,
-        start: OrderedWalkStart,
+        (start, stop): (OrderedWalkStart, OrderedWalkStart),
     ) -> Option<OrderedPostedWalk> {
         let pair = self.ordered_posted_pair(label, key)?;
-        let cursor = match start {
-            OrderedWalkStart::Open => WalkCursor::Open,
-            OrderedWalkStart::Exclusive(v) => {
-                let matched_key = order_key(&v).filter(|k| {
-                    self.indexes
-                        .range_pairs
-                        .get(&pair)
-                        .is_some_and(|st| st.cursor_matches_variant(k))
-                });
-                matched_key.map_or(WalkCursor::Open, WalkCursor::Exclusive)
-            }
-            OrderedWalkStart::Inclusive(v) => {
-                let matched_key = order_key(&v).filter(|k| {
-                    self.indexes
-                        .range_pairs
-                        .get(&pair)
-                        .is_some_and(|st| st.cursor_matches_variant(k))
-                });
-                matched_key.map_or(WalkCursor::Open, WalkCursor::Inclusive)
+        let index = self.indexes.range_pairs.get(&pair)?;
+        let cursor = |bound| {
+            let key = |v: &Value| order_key(v).filter(|k| index.cursor_matches_variant(k));
+            match bound {
+                OrderedWalkStart::Open => WalkCursor::Open,
+                OrderedWalkStart::Exclusive(v) => {
+                    key(&v).map_or(WalkCursor::Open, WalkCursor::Exclusive)
+                }
+                OrderedWalkStart::Inclusive(v) => {
+                    key(&v).map_or(WalkCursor::Open, WalkCursor::Inclusive)
+                }
             }
         };
         Some(OrderedPostedWalk {
             pair,
             ts,
             direction,
-            cursor,
+            cursor: cursor(start),
+            stop: cursor(stop),
         })
     }
 
@@ -208,6 +208,18 @@ impl Graph {
                 else {
                     return WalkStep::Exhausted;
                 };
+                let beyond = |end: &OrderKey| match walk.direction {
+                    Extremum::Min => key > end,
+                    Extremum::Max => key < end,
+                };
+                let done = match &walk.stop {
+                    WalkCursor::Open => false,
+                    WalkCursor::Inclusive(end) => beyond(end),
+                    WalkCursor::Exclusive(end) => key == end || beyond(end),
+                };
+                if done {
+                    return WalkStep::Exhausted;
+                }
                 (key.clone(), postings.copy_ids())
             };
             let mut live: Vec<NodeId> = ids

@@ -565,3 +565,16 @@ fn string_range_index_supports_deep_cursor_pages() {
         None,
     );
 }
+
+#[test]
+fn an_underfilled_window_stops_at_its_far_bound() {
+    let mut c = seeded();
+    for template in [
+        "MATCH (n:LABEL) WHERE n.k >= 7 AND n.k < 9 RETURN n.j ORDER BY n.k LIMIT 30",
+        "MATCH (n:LABEL) WHERE 42 >= n.k AND 40 < n.k RETURN n.j ORDER BY n.k DESC LIMIT 30",
+        "MATCH (n:LABEL) WHERE n.k > 5 AND n.k < 6 RETURN n.j ORDER BY n.k LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k <= 1 RETURN n.j ORDER BY n.k LIMIT 30",
+    ] {
+        check(&mut c, template, SMALL);
+    }
+}

@@ -46,16 +46,19 @@ pub(crate) fn ordered_arm(
     basis: &OrderBasis,
 ) -> Option<OrderedPostedWalk> {
     with_ordered_target(graph, np, row, conjuncts, basis, |label, key, direction| {
-        let start = ordered_property_cursor(
-            basis.var(),
-            basis_property_key(basis)?,
+        let property = basis_property_key(basis)?;
+        let cursor = |dir| ordered_property_cursor(basis.var(), property, dir, conjuncts, params);
+        let opposite = match direction {
+            Extremum::Min => Extremum::Max,
+            Extremum::Max => Extremum::Min,
+        };
+        graph.base().ordered_posted_walk_from(
+            label,
+            key,
             direction,
-            conjuncts,
-            params,
-        );
-        graph
-            .base()
-            .ordered_posted_walk_from(label, key, direction, graph.snapshot_ts(), start)
+            graph.snapshot_ts(),
+            (cursor(direction), cursor(opposite)),
+        )
     })
 }
 
