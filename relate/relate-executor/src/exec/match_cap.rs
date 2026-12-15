@@ -2,13 +2,14 @@
 
 use std::collections::BTreeMap;
 
-use relate_core::{Result, Value};
+use relate_core::{NodeId, RelId, Result, Value};
 use relate_ir::{Clause, Direction, Expr, OrderItem, PathPattern, Projection};
 use relate_names::SmallName;
 
 use crate::distinct_set::DistinctSet;
 use crate::eval::{eval, is_agg_expr, var_prop};
 use crate::overlay::ExecGraph;
+use crate::pattern_walk::{node_candidates_capped, Capped};
 use crate::row::Row;
 
 use super::order::resolve_page_bounds;
@@ -190,9 +191,16 @@ impl RowLimitCap {
     }
 }
 
+/// The adjacency copy checked before arming the cap. The walker must use
+/// this anchor and this order even if a writer subsequently moves a hop.
+pub(crate) struct OrderedHops {
+    pub(super) anchor: NodeId,
+    pub(super) ids: Vec<RelId>,
+}
+
 pub(crate) enum MatchCap<'a> {
     Distinct(DistinctLimitCap<'a>),
-    Ordered(RowLimitCap),
+    Ordered(RowLimitCap, OrderedHops),
     Plain(RowLimitCap),
 }
 
@@ -200,7 +208,7 @@ impl MatchCap<'_> {
     pub(crate) fn full(&self) -> bool {
         match self {
             MatchCap::Distinct(c) => c.full(),
-            MatchCap::Ordered(c) | MatchCap::Plain(c) => c.full(),
+            MatchCap::Ordered(c, _) | MatchCap::Plain(c) => c.full(),
         }
     }
 
@@ -217,14 +225,14 @@ impl MatchCap<'_> {
     pub(crate) fn plain_want(&self) -> Option<usize> {
         match self {
             MatchCap::Plain(c) => Some(c.want),
-            MatchCap::Ordered(_) | MatchCap::Distinct(_) => None,
+            MatchCap::Ordered(..) | MatchCap::Distinct(_) => None,
         }
     }
 
     pub(crate) fn offer(&mut self, graph: &ExecGraph<'_>, row: &Row) -> Result<()> {
         match self {
             MatchCap::Distinct(c) => c.offer(graph, row),
-            MatchCap::Ordered(c) | MatchCap::Plain(c) => {
+            MatchCap::Ordered(c, _) | MatchCap::Plain(c) => {
                 if !c.full() {
                     c.produced += 1;
                 }
@@ -248,32 +256,25 @@ pub(crate) fn order_rel_ts_desc_var<'a>(
     if order.len() != 1 || item.ascending {
         return None;
     }
-    if let Some(v) = rel_var_of_ts(&item.expr) {
-        return Some(v);
-    }
-    if let Expr::Variable(name) = &item.expr {
-        for (i, p) in items.iter().enumerate() {
-            if name == p.output_name(i).as_str() {
-                return rel_var_of_ts(&p.expr);
-            }
-        }
-    }
-    None
+    rel_var_of_ts(super::order_basis::resolve_projected_order_expr(
+        &item.expr, items,
+    )?)
 }
 
-pub(crate) fn ordered_expand_pattern(patterns: &[PathPattern], rel_var: &SmallName) -> bool {
-    if patterns.len() != 1 {
+fn ordered_expand_pattern(patterns: &[PathPattern], rel_var: &SmallName) -> bool {
+    let [path] = patterns else { return false };
+    let ([start, end], [rp]) = (path.nodes.as_slice(), path.rels.as_slice()) else {
         return false;
-    }
-    let p = &patterns[0];
-    if p.rels.len() != 1 {
-        return false;
-    }
-    let rp = &p.rels[0];
-    !rp.var_length
+    };
+    !path.needs_gpm()
+        && rp.is_single_fixed_hop()
         && rp.types.len() == 1
+        && rp.type_expr_is_single_static_type()
         && rp.direction != Direction::Both
         && rp.variable.as_ref() == Some(rel_var)
+        && rp.properties.is_none()
+        && end.is_unconstrained()
+        && (start.variable.is_none() || start.variable != end.variable)
 }
 
 /// The decline vocabulary and the want-to-counter tail both row-limit
@@ -307,9 +308,8 @@ pub(crate) fn ordered_limit_cap(
     patterns: &[PathPattern],
     graph: &ExecGraph<'_>,
     params: &BTreeMap<String, Value>,
-    input_rows: usize,
 ) -> Result<Option<RowLimitCap>> {
-    if input_rows != 1 || graph.has_write_overlay() {
+    if graph.has_write_overlay() || graph.has_property_defaults() {
         return Ok(None);
     }
     let Some(clause) = suffix.first() else {
@@ -324,7 +324,68 @@ pub(crate) fn ordered_limit_cap(
     if !ordered_expand_pattern(patterns, rel_var) {
         return Ok(None);
     }
+    let path = &patterns[0];
+    let mut extra = Vec::new();
+    let safe_projection = s
+        .items
+        .iter()
+        .all(|p| super::expr_safety::collect_safe_element_vars(&p.expr, rel_var, &mut extra))
+        && extra.iter().all(|name| {
+            path.nodes
+                .iter()
+                .any(|node| node.variable.as_ref() == Some(name))
+        });
+    let constant_start = match &path.nodes[0].properties {
+        None => true,
+        Some(Expr::Map(entries)) => entries.iter().all(|(_, v)| v.seek_value(params).is_some()),
+        _ => false,
+    };
+    if !safe_projection || !constant_start {
+        return Ok(None);
+    }
     row_limit_cap(&s, graph, params)
+}
+
+/// A single input row is not a single expansion. Ask the actual start
+/// funnel for at most one candidate and keep its id for the walk.
+fn ordered_hops(
+    graph: &ExecGraph<'_>,
+    path: &PathPattern,
+    row: &Row,
+    params: &BTreeMap<String, Value>,
+    want: usize,
+) -> Result<Option<OrderedHops>> {
+    let rp = &path.rels[0];
+    let epoch = graph.base().write_epoch_snapshot();
+    if !graph.sees_exact_base_stats()
+        || [rp.variable.as_ref(), path.nodes[1].variable.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|v| row.get_name(v).is_some())
+    {
+        return Ok(None);
+    }
+    let Some(Capped::Within(ids)) =
+        node_candidates_capped(graph, &path.nodes[0], row, params, &[], 1)?
+    else {
+        return Ok(None);
+    };
+    let [anchor] = ids.as_slice() else {
+        return Ok(None);
+    };
+    let types = graph.rel_types_of(rp);
+    let Some(tid) = types.ids().and_then(|mut ids| ids.next()) else {
+        return Ok(None);
+    };
+    let ids = graph
+        .base()
+        .integer_ts_hops(*anchor, rp.direction, tid, graph.snapshot_ts(), want);
+    Ok(ids
+        .filter(|_| graph.exact_degree_still_valid(epoch))
+        .map(|ids| OrderedHops {
+            anchor: *anchor,
+            ids,
+        }))
 }
 
 /// Stop MATCH once an un-ordered `RETURN/WITH … [SKIP s] LIMIT n` has
@@ -377,31 +438,37 @@ pub(crate) fn sink_filters_clause(
     projection.is_some() || (cap.is_some() && where_clause.is_some())
 }
 
-/// The one cap-arming entry the dispatcher reads, and the one place the
-/// MATCH clause's own `WHERE` policy is stated (LABS-853): a
-/// `WHERE`-bearing MATCH arms only the plain cap. The plain cap's count
-/// stays exact because `match_clause` runs the clause filter in the
-/// walk's sink whenever a cap rides a `WHERE` (a filter-only reduce), so
-/// only kept rows are offered. The ordered cap's
-/// walk-order-equals-sort-order contract (ADR-0035) and the distinct
-/// cap's key count have not been verified over a filtered walk, so a
-/// `WHERE` declines both.
+/// Order-independent caps. A clause filter runs ahead of the plain
+/// counter in the sink; distinct still declines a filtered walk.
 pub(crate) fn match_limit_cap<'a>(
+    suffix: &'a [Clause],
+    where_clause: Option<&Expr>,
+    graph: &ExecGraph<'_>,
+    params: &'a BTreeMap<String, Value>,
+) -> Result<Option<MatchCap<'a>>> {
+    if let Some(p) = plain_limit_cap(suffix, graph, params)? {
+        return Ok(Some(MatchCap::Plain(p)));
+    }
+    if where_clause.is_some() {
+        return Ok(None);
+    }
+    Ok(distinct_limit_cap(suffix, graph, params)?.map(MatchCap::Distinct))
+}
+
+pub(super) fn expansion_cap<'a>(
     suffix: &'a [Clause],
     patterns: &[PathPattern],
     where_clause: Option<&Expr>,
     graph: &ExecGraph<'_>,
     params: &'a BTreeMap<String, Value>,
-    input_rows: usize,
+    rows: &[Row],
 ) -> Result<Option<MatchCap<'a>>> {
-    if where_clause.is_some() {
-        return Ok(plain_limit_cap(suffix, graph, params)?.map(MatchCap::Plain));
+    if let ([row], [path], None) = (rows, patterns, where_clause) {
+        if let Some(cap) = ordered_limit_cap(suffix, patterns, graph, params)? {
+            if let Some(hops) = ordered_hops(graph, path, row, params, cap.want)? {
+                return Ok(Some(MatchCap::Ordered(cap, hops)));
+            }
+        }
     }
-    if let Some(o) = ordered_limit_cap(suffix, patterns, graph, params, input_rows)? {
-        return Ok(Some(MatchCap::Ordered(o)));
-    }
-    if let Some(p) = plain_limit_cap(suffix, graph, params)? {
-        return Ok(Some(MatchCap::Plain(p)));
-    }
-    Ok(distinct_limit_cap(suffix, graph, params)?.map(MatchCap::Distinct))
+    match_limit_cap(suffix, where_clause, graph, params)
 }

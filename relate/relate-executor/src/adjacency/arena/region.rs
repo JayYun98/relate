@@ -15,6 +15,27 @@ impl ArenaReadGuard<'_> {
         self.0.chunk_len(node, type_id)
     }
 
+    /// The ordered reader only needs the prefix consumed by the page.
+    pub(crate) fn integer_hops(
+        &self,
+        node: NodeId,
+        type_id: RelTypeId,
+        ts: u64,
+    ) -> Option<impl Iterator<Item = Hop> + '_> {
+        let store = &self.0;
+        let entry = store.entry_index(node, type_id);
+        let (bytes, count) = match entry.map(|i| store.entries[i]) {
+            Some(e) if e.has_stream() => (&store.bytes[e.off as usize..], e.hops as usize),
+            _ => (&[][..], 0),
+        };
+        let tombstones = entry.map(|i| &store.tombstones[i]);
+        Some(codec::integer_hops(bytes, count)?.filter(move |h| {
+            tombstones
+                .and_then(|t| t.get(&h.id))
+                .is_none_or(|t| t.xmax > ts)
+        }))
+    }
+
     /// Decoded visible hops of `node`'s `type_id` sealed chunk at `ts`.
     #[inline]
     pub(crate) fn visible_hops(&self, node: NodeId, type_id: RelTypeId, ts: u64) -> Vec<Hop> {

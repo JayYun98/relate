@@ -567,6 +567,14 @@ impl TypedAdj {
         self.chunks.iter().find(|c| c.type_id == type_id)
     }
 
+    /// The entire chunk must have integer timestamps, even before a seek.
+    pub(crate) fn integer_hops(&self, type_id: RelTypeId) -> Option<&[AdjHop]> {
+        match self.chunk_ref(type_id) {
+            Some(c) => (c.absent_len() == 0).then_some(&c.hops),
+            None => Some(&[]),
+        }
+    }
+
     /// Delta hops of `type_id` without consulting the sealed tier.
     #[inline]
     pub(crate) fn delta_len(&self, type_id: RelTypeId) -> usize {

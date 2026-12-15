@@ -548,6 +548,7 @@ pub(crate) fn walk_var_length(
     start: NodeId,
     state: PathRow,
     vw: VarWalk,
+    ordered: Option<Vec<RelId>>,
     admit: &dyn Fn(&Row, &UsedRels, &[RelId], NodeId, RelId) -> Result<Option<NodeId>>,
     descend: &mut dyn FnMut(Row, UsedRels, NodeId, u32) -> Result<bool>,
 ) -> Result<bool> {
@@ -583,7 +584,10 @@ pub(crate) fn walk_var_length(
         return Ok(false);
     }
 
-    let first_neighbors = collect_neighbors(graph, start, rp.direction, types)?;
+    let first_neighbors = match ordered {
+        Some(ids) => ids,
+        None => collect_neighbors(graph, start, rp.direction, types)?,
+    };
     if first_neighbors.is_empty() {
         return Ok(false);
     }

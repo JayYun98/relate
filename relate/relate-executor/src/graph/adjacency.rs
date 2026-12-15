@@ -561,6 +561,36 @@ impl Graph {
         sealed.region(node).map_or(0, |region| region.chunk_count())
     }
 
+    /// Missing integer keys also represent floats and other Cypher values.
+    /// Never use a prefix of such a chunk as a sorted result.
+    pub(crate) fn integer_ts_hops(
+        &self,
+        node: NodeId,
+        dir: relate_ir::Direction,
+        tid: RelTypeId,
+        ts: u64,
+        want: usize,
+    ) -> Option<Vec<RelId>> {
+        let side = match dir {
+            relate_ir::Direction::Outgoing => self.out_side(),
+            relate_ir::Direction::Incoming => self.in_side(),
+            relate_ir::Direction::Both => return None,
+        };
+        // Canonical guard order. Only the bounded id copy escapes the guards.
+        let adj = side.delta().get(&node)?;
+        let arena = side.sealed().read_guard();
+        let delta = adj.integer_hops(tid)?;
+        let sealed = arena.integer_hops(node, tid, ts)?;
+        let rels = self.rels_read_guard();
+        let delta = (0..delta.len()).map(|i| crate::adjacency::resolve(delta, 0, i));
+        let ids = crate::adjacency::merged_hops(delta, sealed)
+            .filter(|h| rels.rel_ends_at(h.id, ts).is_some())
+            .take(want)
+            .map(|h| h.id)
+            .collect();
+        Some(ids)
+    }
+
     pub fn degree_out(&self, id: NodeId) -> Vec<RelId> {
         self.out_side().flatten(id)
     }

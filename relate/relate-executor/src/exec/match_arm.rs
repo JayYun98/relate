@@ -25,7 +25,7 @@ use super::match_folds::try_match_folds;
 use super::pattern_policies::{MatchReduce, ReduceSink};
 use super::profile_tick::{record_fused_clauses, StreamedClause};
 use super::project::RowSource;
-use super::pushdown::{live_from, match_limit_cap, trim_rows};
+use super::pushdown::{live_from, trim_rows};
 use super::scope::Scope;
 use super::search::search_match_clause;
 use super::sink::sinkable_projection;
@@ -285,7 +285,7 @@ pub(super) fn exec_match_arm<'a>(
                     optional,
                     patterns,
                     where_clause.as_ref(),
-                    rows.len(),
+                    &rows,
                     slots,
                     scope,
                     profile,
@@ -366,7 +366,7 @@ fn open_match_tail<'a>(
     optional: bool,
     patterns: &'a [relate_ir::PathPattern],
     where_clause: Option<&'a relate_ir::Expr>,
-    entering_len: usize,
+    rows: &[Row],
     slots: &'a ClassSlots<'a>,
     scope: Scope<'_>,
     profile: Option<PlanMetricsSite<'a>>,
@@ -376,13 +376,20 @@ fn open_match_tail<'a>(
     let cap = if optional {
         None
     } else {
-        match_limit_cap(
+        let classic = matches!(
+            clauses[last_idx],
+            Clause::Match {
+                match_mode: relate_ir::MatchMode::DifferentRelationships,
+                ..
+            }
+        );
+        super::match_cap::expansion_cap(
             tail_clauses,
-            patterns,
+            if classic { patterns } else { &[] },
             where_clause,
             graph,
             params,
-            entering_len,
+            rows,
         )?
     };
     let consumer = if cap.is_none() {
@@ -507,7 +514,7 @@ fn try_fused_wcoj_arm<'a>(
         false,
         &[],
         run.where_clauses.first().copied(),
-        rows.len(),
+        rows,
         slots,
         scope,
         profile,

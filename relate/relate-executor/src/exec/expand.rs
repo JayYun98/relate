@@ -223,15 +223,22 @@ pub(crate) fn match_resolved_path(
     // gate, and the cheapest-start fallback — in one place
     // (exec/pivot.rs, beside the two selections it orchestrates):
     // `None` is the index-0 forward walk.
-    let selection = choose_start(
-        graph,
-        path,
-        &row,
-        params,
-        residual.conjuncts,
-        &seek,
-        Some(plans),
-    );
+    let (forced, selection) = if let Some(hops) = sink.ordered_hops() {
+        (Some(hops.anchor), None)
+    } else {
+        (
+            forced,
+            choose_start(
+                graph,
+                path,
+                &row,
+                params,
+                residual.conjuncts,
+                &seek,
+                Some(plans),
+            ),
+        )
+    };
     // LABS-369: record the start this walk chose (the clause's first walk
     // wins; `pivot::walk_start` owns the metric-vocabulary mapping).
     super::record_walk_start(pivot::walk_start(selection.as_ref(), &seek));
@@ -895,6 +902,9 @@ fn walk(
             pm.tallies,
         )
     };
+    let ordered = sink
+        .ordered_hops()
+        .map(|hops| std::mem::take(&mut hops.ids));
     let mut descend = |row: Row, used: UsedRels, current: NodeId, hops: u32| {
         match_node(
             pm,
@@ -916,6 +926,7 @@ fn walk(
         current,
         state,
         vw,
+        ordered,
         &admit,
         &mut descend,
     )?;

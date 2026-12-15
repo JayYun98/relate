@@ -436,6 +436,70 @@ fn ts_col(r: &QueryResult) -> Vec<i64> {
 }
 
 #[test]
+fn order_by_rel_ts_global_window_over_duplicate_anchors() {
+    let g = Graph::default();
+    super::test_support::exec_autocommit(
+        &g,
+        "CREATE (:A {id:0})-[:E {ts:1}]->(), (:A {id:0})-[:E {ts:10}]->()",
+    )
+    .unwrap();
+    for pattern in [
+        "(a:A)-[r:E]->(b)",
+        "(a:A {id:0})-[r:E]->(b)",
+        "(b)<-[r:E]-(a:A)",
+    ] {
+        let q = format!("MATCH {pattern} RETURN r.ts AS ts ORDER BY ts DESC");
+        assert_eq!(ts_col(&exec_cypher(&g, &q)), [10, 1]);
+        assert_eq!(
+            ts_col(&exec_cypher(&g, &format!("{q} LIMIT 1"))),
+            [10],
+            "{q}"
+        );
+    }
+}
+
+#[test]
+fn order_by_rel_ts_non_integer_is_not_null() {
+    let g = Graph::default();
+    super::test_support::exec_autocommit(
+        &g,
+        "CREATE (a:A)-[:E {ts:5}]->(), (a)-[:E {ts:4}]->(), (a)-[:E {ts:2.0}]->()",
+    )
+    .unwrap();
+    let q = "MATCH (a:A)-[r:E]->(b) RETURN r.ts AS ts ORDER BY r.ts DESC";
+    let full = exec_cypher(&g, q);
+    assert_eq!(full.rows[0][0], Value::Int(5));
+    for (skip, limit) in [(0, 1), (0, 2), (1, 1)] {
+        let page = exec_cypher(&g, &format!("{q} SKIP {skip} LIMIT {limit}"));
+        assert_eq!(page.rows, full.rows[skip..skip + limit]);
+    }
+}
+
+#[test]
+fn order_by_rel_ts_type_changes_and_ties_match_the_full_sort() {
+    use super::test_support::{exec_autocommit, profiled, served};
+    let g = hub_ts_out(80);
+    g.gc_versions();
+    let q = "MATCH (a:A {id:0})-[r:E]->(b) RETURN r.ts AS ts, b.k AS k ORDER BY ts DESC";
+    let page = format!("{q} SKIP 1 LIMIT 2");
+    for update in [
+        "SET r.ts = 79",
+        "SET r.ts = 0.5",
+        "SET r.ts = 'old'",
+        "REMOVE r.ts",
+        "SET r.ts = 100",
+    ] {
+        exec_autocommit(&g, &format!("MATCH (:A)-[r:E]->(:B {{k:0}}) {update}")).unwrap();
+        let full = exec_cypher(&g, q);
+        assert_eq!(exec_cypher(&g, &page).rows, full.rows[1..3], "{update}");
+        if update == "REMOVE r.ts" {
+            assert_eq!(full.rows[0][0], Value::Null);
+        }
+    }
+    assert_eq!(served(&profiled(&g, &page)).reads.neighbor_walks, 3);
+}
+
+#[test]
 fn order_by_rel_ts_desc_limit_stops_neighbor_walk() {
     let g = hub_ts_out(80);
     take_neighbor_walks();

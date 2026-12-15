@@ -99,7 +99,10 @@ fn is_shadowed(name: &str, items: &[Projection]) -> bool {
 /// - A bare variable matching multiple aliases is ambiguous and returns `None`.
 /// - Any other expression is accepted only if none of its referenced variables
 ///   are shadowed by the projection (so it reads the incoming row directly).
-fn resolve_projected_order_expr<'a>(expr: &'a Expr, items: &'a [Projection]) -> Option<&'a Expr> {
+pub(super) fn resolve_projected_order_expr<'a>(
+    expr: &'a Expr,
+    items: &'a [Projection],
+) -> Option<&'a Expr> {
     if let Expr::Variable(name) = expr {
         let mut matched: Option<&'a Expr> = None;
         for item in items {

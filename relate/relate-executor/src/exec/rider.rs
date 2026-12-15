@@ -26,7 +26,7 @@ use crate::overlay::ExecGraph;
 use crate::pattern_walk::UsedRels;
 use crate::row::Row;
 
-use super::match_cap::MatchCap;
+use super::match_cap::{MatchCap, OrderedHops};
 use super::pattern_policies::{MatchTail, Matched, RowFold};
 use super::pushdown::{residual_ok, Residual};
 
@@ -63,6 +63,10 @@ impl ScanCaps<'_> {
 pub(crate) trait BindingSink {
     fn offer(&mut self, graph: &ExecGraph<'_>, row: Row, used: &UsedRels) -> Result<()>;
     fn halted(&self) -> bool;
+
+    fn ordered_hops(&mut self) -> Option<&mut OrderedHops> {
+        None
+    }
 
     /// Cheap fold and plain-cap handle for per-candidate stop checks.
     fn scan_caps(&self) -> ScanCaps<'_> {
@@ -342,6 +346,16 @@ impl BindingSink for PathSink<'_, '_, '_, '_> {
             PathSink::Probe(probe) => probe.halted(),
             PathSink::Collect(sink) => sink.halted(),
             PathSink::Stream { halt, .. } => *halt,
+        }
+    }
+
+    fn ordered_hops(&mut self) -> Option<&mut OrderedHops> {
+        let PathSink::Collect(sink) = self else {
+            return None;
+        };
+        match sink.cap.as_deref_mut()? {
+            MatchCap::Ordered(_, hops) => Some(hops),
+            _ => None,
         }
     }
 

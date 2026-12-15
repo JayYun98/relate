@@ -107,29 +107,28 @@ pub(crate) fn fresh_sealed_chunk_floor_bytes(tombstone_count: usize) -> u64 {
 /// inside, so each hop resolves through [`resolve`] and the pair never
 /// travels split — and a decoded sealed chunk in `cmp_ts_desc` order. Both
 /// inputs are already sorted; on a tie the delta hop goes first.
-pub(crate) fn merge_chunk(delta: Option<&DeltaChunk>, sealed: &[Hop], mut f: impl FnMut(Hop)) {
+pub(crate) fn merge_chunk(delta: Option<&DeltaChunk>, sealed: &[Hop], f: impl FnMut(Hop)) {
     // A missing delta chunk (a type whose hops all sealed away) is the
     // empty hop slice: the sealed stream still reads, merged against
     // nothing.
     let (delta, delta_absent): (&[AdjHop], u32) =
         delta.map_or((&[], 0), |c| (&c.hops, c.absent_len()));
-    let (mut i, mut j) = (0, 0);
-    while i < delta.len() && j < sealed.len() {
-        if cmp_ts_desc(&sealed[j], &resolve(delta, delta_absent, i)) == Ordering::Less {
-            f(sealed[j]);
-            j += 1;
-        } else {
-            f(resolve(delta, delta_absent, i));
-            i += 1;
-        }
-    }
-    while i < delta.len() {
-        f(resolve(delta, delta_absent, i));
-        i += 1;
-    }
-    for hop in &sealed[j..] {
-        f(*hop);
-    }
+    let delta = (0..delta.len()).map(|i| resolve(delta, delta_absent, i));
+    merged_hops(delta, sealed.iter().copied()).for_each(f);
+}
+
+/// Both full traversal and bounded reads use the same delta-first merge.
+pub(crate) fn merged_hops(
+    delta: impl Iterator<Item = Hop>,
+    sealed: impl Iterator<Item = Hop>,
+) -> impl Iterator<Item = Hop> {
+    let mut delta = delta.peekable();
+    let mut sealed = sealed.peekable();
+    std::iter::from_fn(move || match (delta.peek(), sealed.peek()) {
+        (None, _) => sealed.next(),
+        (Some(d), Some(s)) if cmp_ts_desc(s, d) == Ordering::Less => sealed.next(),
+        _ => delta.next(),
+    })
 }
 
 /// Drop the hops whose tombstone stamp is at or below `horizon`, from the

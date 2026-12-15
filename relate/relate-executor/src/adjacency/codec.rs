@@ -217,14 +217,71 @@ fn walk_section<'a>(
     let mut remaining = count;
     while remaining > 0 {
         let take = remaining.min(block);
-        let (width, skip) = widths.take(rest);
-        let packed_len = (take * width as usize).div_ceil(8);
-        visit(width, &rest[skip..skip + packed_len], take);
-        consumed += skip + packed_len;
-        *rest = &rest[skip + packed_len..];
+        let before = rest.len();
+        let (width, packed) = take_block(rest, take, widths);
+        visit(width, packed, take);
+        consumed += before - rest.len();
         remaining -= take;
     }
     consumed
+}
+
+fn take_block<'a>(
+    rest: &mut &'a [u8],
+    count: usize,
+    widths: &mut impl WidthReader,
+) -> (u32, &'a [u8]) {
+    let (width, skip) = widths.take(rest);
+    let (packed, tail) = rest[skip..].split_at((count * width as usize).div_ceil(8));
+    *rest = tail;
+    (width, packed)
+}
+
+/// Pull one inline section without allocating its decoded tail.
+fn section_values(
+    mut bytes: &[u8],
+    count: usize,
+    block: usize,
+    step: fn(i64, u64) -> i64,
+) -> impl Iterator<Item = i64> + '_ {
+    let mut prev = 0;
+    let mut reader = BitReader::new(&[]);
+    let mut width = 0;
+    (0..count).map(move |i| {
+        if i == 0 {
+            let (head, tail) = bytes
+                .split_first_chunk::<8>()
+                .expect("codec: truncated section head");
+            bytes = tail;
+            prev = i64::from_le_bytes(*head);
+        } else {
+            if (i - 1).is_multiple_of(block) {
+                let (bits, packed) = take_block(&mut bytes, (count - i).min(block), &mut Inline);
+                reader = BitReader::new(packed);
+                width = bits;
+            }
+            prev = step(prev, reader.read(width));
+        }
+        prev
+    })
+}
+
+/// Missing keys form a prefix. One bit proves every timestamp present;
+/// only the timestamp block headers are needed to locate the id stream.
+pub(super) fn integer_hops(bytes: &[u8], n: usize) -> Option<impl Iterator<Item = Hop> + '_> {
+    if n != 0 && bytes[0] & 1 == 0 {
+        return None;
+    }
+    let timestamps = &bytes[n.div_ceil(8)..];
+    let mut ids = timestamps;
+    section_len(&mut ids, n, TS_BLOCK, &mut Inline);
+    let times = section_values(timestamps, n, TS_BLOCK, ts_from_gap);
+    let ids = section_values(ids, n, ID_BLOCK, id_from_delta);
+    Some(times.zip(ids).map(|(ts, id)| Hop { ts: Some(ts), id }))
+}
+
+fn id_from_delta(prev: i64, delta: u64) -> i64 {
+    prev.wrapping_add(unzigzag(delta))
 }
 
 /// Decode one framed section of `count` values — the raw 8-byte head, then
@@ -272,9 +329,7 @@ pub(crate) fn decode_stream(bytes: &[u8], n: usize, widths: &mut impl WidthReade
 
     // (a) ts stream, (b) id stream.
     let tss = decode_section(&mut rest, present, TS_BLOCK, widths, ts_from_gap);
-    let ids = decode_section(&mut rest, n, ID_BLOCK, widths, |prev, v| {
-        prev.wrapping_add(unzigzag(v))
-    });
+    let ids = decode_section(&mut rest, n, ID_BLOCK, widths, id_from_delta);
 
     // Zip the parallel streams back into hops, original order.
     let mut next_ts = tss.into_iter();
@@ -291,6 +346,26 @@ pub(crate) fn decode_stream(bytes: &[u8], n: usize, widths: &mut impl WidthReade
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_reader_checks_presence_and_crosses_both_block_sizes() {
+        let mut hops: Vec<_> = (0..400)
+            .map(|i| Hop {
+                id: if i % 2 == 0 { i } else { 1000 - i },
+                ts: Some(i64::MAX - i / 2),
+            })
+            .collect();
+        hops.push(Hop {
+            id: 1001,
+            ts: Some(i64::MIN),
+        });
+        let bytes = encode_chunk(&hops);
+        assert!(integer_hops(&bytes, hops.len())
+            .unwrap()
+            .eq(hops.iter().copied()));
+        hops[0].ts = None;
+        assert!(integer_hops(&encode_chunk(&hops), hops.len()).is_none());
+    }
 
     fn roundtrip(hops: &[Hop]) {
         let bytes = encode_chunk(hops);

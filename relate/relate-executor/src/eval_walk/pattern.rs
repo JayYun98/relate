@@ -530,6 +530,7 @@ fn walk_rel(
         current,
         state,
         vw,
+        None,
         &admit,
         &mut descend,
     )?;
