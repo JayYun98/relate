@@ -123,7 +123,7 @@ pub(crate) fn builtin_procedure_rows(
             signature.name
         ))
     })?;
-    producer.produce(graph, principal, args)
+    producer.produce(graph, signature.name, principal, args)
 }
 
 impl crate::procedure_registry::RowProducer {
@@ -131,6 +131,7 @@ impl crate::procedure_registry::RowProducer {
     fn produce(
         self,
         graph: &ExecGraph<'_>,
+        name: &str,
         principal: Option<&str>,
         args: &BTreeMap<String, Value>,
     ) -> Result<Vec<BTreeMap<String, Value>>> {
@@ -138,7 +139,7 @@ impl crate::procedure_registry::RowProducer {
         // single trailing `Ok` wraps them. A per-arm `Ok` would hide which
         // arms are the fallible ones.
         let rows = match self {
-            Self::ApocAlgoDijkstra => dijkstra::dijkstra_rows(graph, args)?,
+            Self::WeightedPaths => dijkstra::weighted_rows(graph, name, args)?,
             Self::TxGetMetaData => tx_get_metadata_rows(graph),
             Self::TxSetMetaData => tx_set_metadata(graph, args)?,
             Self::DbmsComponents => dbms::dbms_components_rows(),

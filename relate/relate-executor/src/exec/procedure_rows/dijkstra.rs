@@ -1,18 +1,20 @@
-//! Weighted shortest-path procedure (`apoc.algo.dijkstra`) over live CSR
+//! Weighted shortest-path procedures over live CSR
 //! adjacency slices, respecting MVCC snapshot visibility, write-scratch
 //! overlays, `CancelToken`, and `WorkspaceCharge` memory accounting.
 
 use std::cmp::Ordering as CmpOrdering;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
+use std::mem::size_of;
 
 use relate_core::tokens::{workspace_accounting, WorkspaceCharge};
 use relate_core::{Error, NodeId, Path, RelId, Result, Value};
 use relate_ir::Direction;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::overlay::ExecGraph;
 use crate::store::RelTypes;
+use crate::workspace::{buffer_bytes_saturating, owned_heap};
 
 /// Total-ordered finite non-negative `f64` wrapper for binary-heap Dijkstra.
 #[derive(Clone, Copy, Debug)]
@@ -89,15 +91,15 @@ fn parse_rel_filters(graph: &ExecGraph<'_>, spec: &str) -> Vec<HopFilter> {
     filters
 }
 
-fn parse_optional_default_weight(val: Option<&Value>) -> Result<Option<f64>> {
+fn parse_optional_default_weight(name: &str, val: Option<&Value>) -> Result<Option<f64>> {
     match val {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Int(i)) => {
             let w = *i as f64;
             if w < 0.0 {
-                return Err(Error::argument_error(
-                    "apoc.algo.dijkstra: defaultWeight must be non-negative",
-                ));
+                return Err(Error::argument_error(format!(
+                    "{name}: defaultWeight must be non-negative"
+                )));
             }
             Ok(Some(w))
         }
@@ -107,19 +109,20 @@ fn parse_optional_default_weight(val: Option<&Value>) -> Result<Option<f64>> {
                 return Ok(None);
             }
             if !f.is_finite() || *f < 0.0 {
-                return Err(Error::argument_error(
-                    "apoc.algo.dijkstra: defaultWeight must be a finite non-negative number",
-                ));
+                return Err(Error::argument_error(format!(
+                    "{name}: defaultWeight must be a finite non-negative number"
+                )));
             }
             Ok(Some(*f))
         }
-        Some(_) => Err(Error::argument_error(
-            "apoc.algo.dijkstra: defaultWeight must be a number or null",
-        )),
+        Some(_) => Err(Error::argument_error(format!(
+            "{name}: defaultWeight must be a number or null"
+        ))),
     }
 }
 
 fn edge_weight(
+    name: &str,
     graph: &ExecGraph<'_>,
     rid: RelId,
     weight_prop: &str,
@@ -136,7 +139,7 @@ fn edge_weight(
             let w = i as f64;
             if w < 0.0 {
                 return Err(Error::argument_error(format!(
-                    "apoc.algo.dijkstra: negative edge weight {w} on property '{weight_prop}'"
+                    "{name}: negative edge weight {w} on property '{weight_prop}'"
                 )));
             }
             Ok(Some(w))
@@ -144,13 +147,13 @@ fn edge_weight(
         Some(Value::Float(f)) => {
             if !f.is_finite() || f < 0.0 {
                 return Err(Error::argument_error(format!(
-                    "apoc.algo.dijkstra: invalid edge weight {f} on property '{weight_prop}' (must be finite and non-negative)"
+                    "{name}: invalid edge weight {f} on property '{weight_prop}' (must be finite and non-negative)"
                 )));
             }
             Ok(Some(f))
         }
         Some(_) => Err(Error::argument_error(format!(
-            "apoc.algo.dijkstra: edge property '{weight_prop}' must be numeric"
+            "{name}: edge property '{weight_prop}' must be numeric"
         ))),
     }
 }
@@ -162,27 +165,36 @@ fn state_bytes(dist_len: usize, prev_len: usize, heap_len: usize) -> u64 {
     dist_b.saturating_add(prev_b).saturating_add(heap_b)
 }
 
-/// Produce rows for `CALL apoc.algo.dijkstra(startNode, endNode, relTypesAndDirections, weightPropertyName [, defaultWeight]) YIELD path, weight`.
-pub(super) fn dijkstra_rows(
+pub(super) fn weighted_rows(
     graph: &ExecGraph<'_>,
+    name: &str,
     args: &BTreeMap<String, Value>,
 ) -> Result<Vec<BTreeMap<String, Value>>> {
+    let k = match args.get("k") {
+        None => None,
+        Some(Value::Int(k @ 1..=64)) => Some(*k as usize),
+        _ => {
+            return Err(Error::argument_error(format!(
+                "{name}: k must be an integer from 1 to 64"
+            )))
+        }
+    };
     let start_id = match args.get("startNode") {
         Some(Value::Node(n)) => n.id,
         Some(Value::Null) | None => return Ok(Vec::new()),
         Some(_) => {
-            return Err(Error::argument_error(
-                "apoc.algo.dijkstra: startNode must be a NODE",
-            ))
+            return Err(Error::argument_error(format!(
+                "{name}: startNode must be a NODE"
+            )))
         }
     };
     let end_id = match args.get("endNode") {
         Some(Value::Node(n)) => n.id,
         Some(Value::Null) | None => return Ok(Vec::new()),
         Some(_) => {
-            return Err(Error::argument_error(
-                "apoc.algo.dijkstra: endNode must be a NODE",
-            ))
+            return Err(Error::argument_error(format!(
+                "{name}: endNode must be a NODE"
+            )))
         }
     };
     if !graph.node_exists(start_id) || !graph.node_exists(end_id) {
@@ -193,161 +205,290 @@ pub(super) fn dijkstra_rows(
         Some(Value::String(s)) => s.as_ref(),
         Some(Value::Null) | None => "",
         Some(_) => {
-            return Err(Error::argument_error(
-                "apoc.algo.dijkstra: relTypesAndDirections must be a STRING",
-            ))
+            return Err(Error::argument_error(format!(
+                "{name}: relTypesAndDirections must be a STRING"
+            )))
         }
     };
     let weight_prop = match args.get("weightPropertyName") {
         Some(Value::String(s)) => s.as_ref(),
         Some(Value::Null) | None => "",
         Some(_) => {
-            return Err(Error::argument_error(
-                "apoc.algo.dijkstra: weightPropertyName must be a STRING",
-            ))
+            return Err(Error::argument_error(format!(
+                "{name}: weightPropertyName must be a STRING"
+            )))
         }
     };
-    let default_weight = parse_optional_default_weight(args.get("defaultWeight"))?;
+    let default_weight = parse_optional_default_weight(name, args.get("defaultWeight"))?;
 
-    if start_id == end_id {
-        let Some(node) = graph.node(start_id) else {
-            return Ok(Vec::new());
-        };
-        let path = Value::from_path(Path {
-            nodes: vec![node],
-            rels: Vec::new(),
-        });
-        return Ok(vec![BTreeMap::from([
-            ("path".into(), path),
-            ("weight".into(), Value::Float(0.0)),
-        ])]);
-    }
-
-    let filters = parse_rel_filters(graph, rel_spec);
-    let account = workspace_accounting();
-    let mut charge = WorkspaceCharge::empty();
-
-    let mut dist: FxHashMap<NodeId, f64> = FxHashMap::default();
-    let mut prev: FxHashMap<NodeId, (NodeId, RelId)> = FxHashMap::default();
-    let mut heap: BinaryHeap<Reverse<(OrderedCost, NodeId)>> = BinaryHeap::new();
-
-    dist.insert(start_id, 0.0);
-    heap.push(Reverse((OrderedCost(0.0), start_id)));
-    if account {
-        charge.resize(state_bytes(dist.len(), prev.len(), heap.len()))?;
-    }
-
-    let mut found_cost: Option<f64> = None;
-    let mut expansions: usize = 0;
-    let mut insertions: usize = 0;
-
-    while let Some(Reverse((OrderedCost(cost), u))) = heap.pop() {
-        graph.cancel_tick()?;
-        if let Some(&best) = dist.get(&u) {
-            if cost > best {
-                continue;
-            }
-        }
-        if u == end_id {
-            found_cost = Some(cost);
-            break;
-        }
-        for filter in &filters {
-            graph.try_for_each_neighbor_resolved(u, filter.dir, &filter.types, |rid| {
-                expansions += 1;
-                if (expansions & 0xff) == 0 {
-                    graph.cancel_tick()?;
-                }
-                let Some((src, dst)) = graph.rel_ends(rid) else {
-                    return Ok(());
-                };
-                let peer = if src == u { dst } else { src };
-                if peer == u {
-                    return Ok(());
-                }
-                let Some(w) = edge_weight(graph, rid, weight_prop, default_weight)? else {
-                    return Ok(());
-                };
-                let next_cost = cost + w;
-                if !next_cost.is_finite() {
-                    return Err(Error::argument_error(
-                        "apoc.algo.dijkstra: path weight overflowed f64",
-                    ));
-                }
-                let improved = match dist.get(&peer) {
-                    Some(&cur) => next_cost < cur,
-                    None => true,
-                };
-                if improved {
-                    dist.insert(peer, next_cost);
-                    prev.insert(peer, (u, rid));
-                    heap.push(Reverse((OrderedCost(next_cost), peer)));
-                    insertions += 1;
-                    if account && (insertions & 0x3f) == 0 {
-                        charge.resize(state_bytes(dist.len(), prev.len(), heap.len()))?;
-                    }
-                }
-                Ok(())
-            })?;
-        }
-    }
-    if account {
-        charge.resize(state_bytes(dist.len(), prev.len(), heap.len()))?;
-    }
-
-    let Some(total_weight) = found_cost else {
+    let search = Search {
+        graph,
+        name,
+        end: end_id,
+        filters: parse_rel_filters(graph, rel_spec),
+        weight_prop,
+        default_weight,
+    };
+    let Some(first) = search.shortest(start_id, 0.0, &[], &Exclusions::default(), k.is_some())?
+    else {
         return Ok(Vec::new());
     };
-
-    // Reconstruct path from end_id back to start_id.
-    let mut node_ids = Vec::new();
-    let mut rel_ids = Vec::new();
-    let mut cur = end_id;
-    node_ids.push(cur);
-    while cur != start_id {
-        let Some(&(p_node, p_rel)) = prev.get(&cur) else {
-            return Err(Error::internal(
-                "apoc.algo.dijkstra: missing predecessor during path reconstruction",
-            ));
-        };
-        rel_ids.push(p_rel);
-        node_ids.push(p_node);
-        cur = p_node;
+    let mut routes = vec![first];
+    if let Some(limit) = k {
+        search.alternatives(&mut routes, limit)?;
     }
-    node_ids.reverse();
-    rel_ids.reverse();
+    let mut output = WorkspaceCharge::empty();
+    routes
+        .into_iter()
+        .map(|route| search.row(route, &mut output))
+        .collect()
+}
 
-    let mut nodes = Vec::with_capacity(node_ids.len());
-    for nid in node_ids {
-        let Some(node) = graph.node(nid) else {
-            return Err(Error::internal(
-                "apoc.algo.dijkstra: reached node missing from graph snapshot",
-            ));
+struct Search<'a, 'g> {
+    graph: &'a ExecGraph<'g>,
+    name: &'a str,
+    end: NodeId,
+    filters: Vec<HopFilter>,
+    weight_prop: &'a str,
+    default_weight: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+struct Step {
+    from: NodeId,
+    rel: RelId,
+    cost_before: f64,
+}
+
+struct Route {
+    steps: Vec<Step>,
+    weight: f64,
+    _charge: WorkspaceCharge,
+}
+
+#[derive(Default)]
+struct Exclusions {
+    nodes: FxHashSet<NodeId>,
+    edges: FxHashSet<RelId>,
+}
+
+impl Search<'_, '_> {
+    fn shortest(
+        &self,
+        start_id: NodeId,
+        initial: f64,
+        prefix: &[Step],
+        excluded: &Exclusions,
+        validate_reachable_weights: bool,
+    ) -> Result<Option<Route>> {
+        let graph = self.graph;
+        let name = self.name;
+        let account = workspace_accounting();
+        let mut charge = WorkspaceCharge::empty();
+
+        let mut dist: FxHashMap<NodeId, f64> = FxHashMap::default();
+        let mut prev: FxHashMap<NodeId, (NodeId, RelId)> = FxHashMap::default();
+        let mut heap: BinaryHeap<Reverse<(OrderedCost, NodeId)>> = BinaryHeap::new();
+
+        dist.insert(start_id, initial);
+        heap.push(Reverse((OrderedCost(initial), start_id)));
+        if account {
+            charge.resize(state_bytes(dist.len(), prev.len(), heap.capacity()))?;
+        }
+
+        let mut found_cost: Option<f64> = None;
+
+        while let Some(Reverse((OrderedCost(cost), u))) = heap.pop() {
+            graph.cancel_tick()?;
+            if let Some(&best) = dist.get(&u) {
+                if cost > best {
+                    continue;
+                }
+            }
+            if u == self.end {
+                found_cost = Some(cost);
+                if validate_reachable_weights && start_id != self.end {
+                    continue;
+                }
+                break;
+            }
+            for filter in &self.filters {
+                graph.cancel_tick()?;
+                graph.try_for_each_hop_resolved(u, filter.dir, &filter.types, |rid, peer| {
+                    graph.cancel_tick()?;
+                    if peer == u || excluded.nodes.contains(&peer) || excluded.edges.contains(&rid)
+                    {
+                        return Ok(());
+                    }
+                    let Some(w) =
+                        edge_weight(name, graph, rid, self.weight_prop, self.default_weight)?
+                    else {
+                        return Ok(());
+                    };
+                    let next_cost = cost + w;
+                    if !next_cost.is_finite() {
+                        return Err(Error::argument_error(format!(
+                            "{name}: path weight overflowed f64"
+                        )));
+                    }
+                    let improved = match dist.get(&peer) {
+                        Some(&cur) => next_cost < cur,
+                        None => true,
+                    };
+                    if improved {
+                        dist.insert(peer, next_cost);
+                        prev.insert(peer, (u, rid));
+                        heap.push(Reverse((OrderedCost(next_cost), peer)));
+                        if account {
+                            charge.resize(state_bytes(dist.len(), prev.len(), heap.capacity()))?;
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        let Some(weight) = found_cost else {
+            return Ok(None);
         };
-        nodes.push(node);
-    }
-    let mut relationships = Vec::with_capacity(rel_ids.len());
-    for rid in rel_ids {
-        let Some(rel) = graph.rel(rid) else {
-            return Err(Error::internal(
-                "apoc.algo.dijkstra: reached relationship missing from graph snapshot",
-            ));
+        let mut cur = self.end;
+        let route_bytes = |len| {
+            buffer_bytes_saturating(len, size_of::<Step>() as u64)
+                .saturating_add(size_of::<f64>() as u64)
         };
-        relationships.push(rel);
+        let mut charge = WorkspaceCharge::retain_with(|| route_bytes(prefix.len() + 1))?;
+        let mut steps = Vec::with_capacity(crate::memory::reserved_len(prefix.len() + 1));
+        steps.extend_from_slice(prefix);
+        while cur != start_id {
+            graph.cancel_tick()?;
+            let &(from, rel) = prev.get(&cur).ok_or_else(|| {
+                Error::internal(format!(
+                    "{name}: missing predecessor during path reconstruction"
+                ))
+            })?;
+            if account && steps.len() == steps.capacity() {
+                charge.resize(route_bytes(steps.len() + 1))?;
+            }
+            steps.push(Step {
+                from,
+                rel,
+                cost_before: dist[&from],
+            });
+            cur = from;
+        }
+        steps[prefix.len()..].reverse();
+        Ok(Some(Route {
+            steps,
+            weight,
+            _charge: charge,
+        }))
     }
 
-    let path = Value::from_path(Path {
-        nodes,
-        rels: relationships,
-    });
-    Ok(vec![BTreeMap::from([
-        ("path".into(), path),
-        ("weight".into(), Value::Float(total_weight)),
-    ])])
+    fn alternatives(&self, accepted: &mut Vec<Route>, limit: usize) -> Result<()> {
+        let mut candidates: Vec<Route> = Vec::new();
+        while accepted.len() < limit {
+            let last = accepted
+                .last()
+                .expect("the first route starts Yen's search");
+            let mut matching_prefix: Vec<_> = accepted.iter().collect();
+            let mut excluded = Exclusions::default();
+            let mut charge = WorkspaceCharge::empty();
+            for (i, step) in last.steps.iter().enumerate() {
+                self.graph.cancel_tick()?;
+                excluded.edges.clear();
+                matching_prefix.retain(|route| {
+                    let rel = route.steps[i].rel;
+                    excluded.edges.insert(rel);
+                    rel == step.rel
+                });
+                charge.resize_with(|| {
+                    (matching_prefix.capacity() * size_of::<&Route>()
+                        + excluded.nodes.capacity() * (size_of::<NodeId>() + 1)
+                        + excluded.edges.capacity() * (size_of::<RelId>() + 1))
+                        as u64
+                })?;
+                let next = self.shortest(
+                    step.from,
+                    step.cost_before,
+                    &last.steps[..i],
+                    &excluded,
+                    false,
+                )?;
+                excluded.nodes.insert(step.from);
+                let Some(route) = next else {
+                    continue;
+                };
+                let pos = candidates.partition_point(|other| other.weight <= route.weight);
+                let remaining = limit - accepted.len();
+                if pos >= remaining {
+                    continue;
+                }
+                let mut duplicate = false;
+                for other in &candidates[..pos] {
+                    if other.weight == route.weight && other.steps.len() == route.steps.len() {
+                        self.graph.cancel_ticks_n(route.steps.len())?;
+                        if other
+                            .steps
+                            .iter()
+                            .map(|s| s.rel)
+                            .eq(route.steps.iter().map(|s| s.rel))
+                        {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                }
+                if !duplicate {
+                    candidates.insert(pos, route);
+                    candidates.truncate(remaining);
+                }
+            }
+            if candidates.is_empty() {
+                break;
+            }
+            accepted.push(candidates.remove(0));
+        }
+        Ok(())
+    }
+
+    fn row(&self, route: Route, output: &mut WorkspaceCharge) -> Result<BTreeMap<String, Value>> {
+        let mut nodes = Vec::with_capacity(route.steps.len() + 1);
+        let mut rels = Vec::with_capacity(route.steps.len());
+        for id in route.steps.iter().map(|s| s.from).chain([self.end]) {
+            self.graph.cancel_tick()?;
+            let node = self.graph.node(id).ok_or_else(|| {
+                Error::internal(format!(
+                    "{}: reached node missing from graph snapshot",
+                    self.name
+                ))
+            })?;
+            nodes.push(node);
+        }
+        for step in route.steps {
+            self.graph.cancel_tick()?;
+            let rel = self.graph.rel(step.rel).ok_or_else(|| {
+                Error::internal(format!(
+                    "{}: reached relationship missing from graph snapshot",
+                    self.name
+                ))
+            })?;
+            rels.push(rel);
+        }
+        let path = Value::from_path(Path { nodes, rels });
+        if workspace_accounting() {
+            output.grow(owned_heap(&path))?;
+        }
+        Ok(BTreeMap::from([
+            ("path".into(), path),
+            ("weight".into(), Value::Float(route.weight)),
+        ]))
+    }
 }
 
 #[cfg(test)]
-mod tests {
+mod tests;
+
+#[cfg(test)]
+mod single_path_tests {
     use std::sync::Arc;
 
     use relate_core::Value;

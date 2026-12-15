@@ -31,7 +31,7 @@ use crate::catalog_meta::{DeprecatedBy, ProcArgMeta};
 /// `args`/`returns`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum RowProducer {
-    ApocAlgoDijkstra,
+    WeightedPaths,
     TxGetMetaData,
     /// A void signature's producer: runs per bound row for its effect.
     TxSetMetaData,

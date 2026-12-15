@@ -68,6 +68,32 @@ const AWAIT_INDEX_TIMEOUT: ProcArgMeta = ProcArgMeta::with_default(
     "300",
 );
 
+const WEIGHTED_START: ProcArgMeta = ProcArgMeta::described(
+    "startNode",
+    "The source node of the weighted shortest path.",
+    "NODE",
+);
+const WEIGHTED_END: ProcArgMeta = ProcArgMeta::described(
+    "endNode",
+    "The target node of the weighted shortest path.",
+    "NODE",
+);
+const REL_FILTERS: ProcArgMeta = ProcArgMeta::described("relTypesAndDirections",
+    "Pipe-separated relationship type and direction filters (e.g. 'ROAD>', '<RAIL', 'KNOWS', or '' for any).",
+    "STRING",
+);
+const WEIGHT_PROPERTY: ProcArgMeta = ProcArgMeta::described(
+    "weightPropertyName",
+    "Relationship property holding the non-negative numeric edge weight.",
+    "STRING",
+);
+const DEFAULT_WEIGHT: ProcArgMeta = ProcArgMeta::with_default(
+    "defaultWeight",
+    "Optional fallback weight when weightPropertyName is absent; null or NaN skips unweighted edges.",
+    "FLOAT",
+    "null",
+);
+
 /// The canonical built-in procedure table, in name order — the order
 /// `SHOW PROCEDURES` lists the `listed` rows in (ADR-0497 §6).
 ///
@@ -78,6 +104,28 @@ const AWAIT_INDEX_TIMEOUT: ProcArgMeta = ProcArgMeta::with_default(
 /// `catalog-only` entries below are inventory rows the corpus lists but
 /// never calls — listed, with no engine operation behind them.
 pub static BUILTIN_PROCEDURE_SIGNATURES: &[ProcSignature] = &[
+    ProcSignature::read("apoc.algo.dijkstra")
+        .described("Computes the weighted shortest path between startNode and endNode over relationships matching relTypesAndDirections using non-negative numeric edge weights from weightPropertyName (with optional defaultWeight when the property is missing).")
+        .args(&[
+            WEIGHTED_START, WEIGHTED_END, REL_FILTERS, WEIGHT_PROPERTY, DEFAULT_WEIGHT,
+        ])
+        .returns(&[
+            ProcArgMeta::described("path", "The minimum-weight path from startNode to endNode.", "PATH"),
+            ProcArgMeta::described("weight", "The total accumulated weight along path.", "FLOAT"),
+        ])
+        .rows(RowProducer::WeightedPaths),
+    ProcSignature::read("apoc.algo.kShortestPaths")
+        .described("Returns up to k loopless paths in increasing weight order. Parallel relationships count separately. Ties follow discovery order.")
+        .args(&[
+            WEIGHTED_START, WEIGHTED_END, REL_FILTERS, WEIGHT_PROPERTY,
+            ProcArgMeta::described("k", "Maximum number of paths, from 1 to 64.", "INTEGER"),
+            DEFAULT_WEIGHT,
+        ])
+        .returns(&[
+            ProcArgMeta::described("path", "A path with no repeated nodes.", "PATH"),
+            ProcArgMeta::described("weight", "The total accumulated weight along path.", "FLOAT"),
+        ])
+        .rows(RowProducer::WeightedPaths),
     // The compat-callables rows (ADR-0699): foreign procedure names
     // re-implemented as Cypher bodies by the query front-end (`relate_front::
     // compat_callables`) — the CALL is rewritten away before lowering, so
@@ -87,33 +135,6 @@ pub static BUILTIN_PROCEDURE_SIGNATURES: &[ProcSignature] = &[
     // test in `procedure_registry`'s tests; engine classification
     // (`writes`, `executable`, `listed`) lives in these rows alone. The
     // seed set answers neo4j-graphrag's writer (relatedb/relate#862).
-    ProcSignature::read("apoc.algo.dijkstra")
-        .described("Computes the weighted shortest path between startNode and endNode over relationships matching relTypesAndDirections using non-negative numeric edge weights from weightPropertyName (with optional defaultWeight when the property is missing).")
-        .args(&[
-            ProcArgMeta::described("startNode", "The source node of the weighted shortest path.", "NODE"),
-            ProcArgMeta::described("endNode", "The target node of the weighted shortest path.", "NODE"),
-            ProcArgMeta::described(
-                "relTypesAndDirections",
-                "Pipe-separated relationship type and direction filters (e.g. 'ROAD>', '<RAIL', 'KNOWS', or '' for any).",
-                "STRING",
-            ),
-            ProcArgMeta::described(
-                "weightPropertyName",
-                "Relationship property holding the non-negative numeric edge weight.",
-                "STRING",
-            ),
-            ProcArgMeta::with_default(
-                "defaultWeight",
-                "Optional fallback weight when weightPropertyName is absent; null or NaN skips unweighted edges.",
-                "FLOAT",
-                "null",
-            ),
-        ])
-        .returns(&[
-            ProcArgMeta::described("path", "The minimum-weight path from startNode to endNode.", "PATH"),
-            ProcArgMeta::described("weight", "The total accumulated weight along path.", "FLOAT"),
-        ])
-        .rows(RowProducer::ApocAlgoDijkstra),
     ProcSignature::write("apoc.create.addLabels")
         .described("Compatibility (ADR-0699): adds the labels through Cypher's dynamic labels — `SET nodes:$(labels)`.")
         .writes()
