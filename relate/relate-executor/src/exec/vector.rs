@@ -341,13 +341,40 @@ fn value_window(
             // window would keep. The population is enumerated once and handed
             // to the one exact-scan body, which the pool or the serial
             // fallback drives (ADR-0879).
-            let ids = node_population_ids(graph, detail);
+            let ids = sparse_identity_population(graph, detail, filters)
+                .unwrap_or_else(|| node_population_ids(graph, detail));
             Ok((
                 exact_pool::node_window(ctx, &ids, scan, limit, filters)?,
                 false,
             ))
         }
     }
+}
+
+/// Restrict the exact sweep itself, without engaging the property pre-filter.
+/// A sole identity predicate cannot raise while excluding other candidates.
+/// Preserve the population's ascending order for equal scores.
+fn sparse_identity_population(
+    graph: &ExecGraph<'_>,
+    detail: &crate::redo::IndexDetailSpec,
+    filters: &[PreparedSearchFilter<'_>],
+) -> Option<Vec<i64>> {
+    let [PreparedSearchFilter::Ids { ids }] = filters else {
+        return None;
+    };
+    let label = single_label_exact_view(graph, detail)?;
+    // Bound random visibility probes and sorting; prefer the sequential
+    // population walk when the list is large or covers much of the label.
+    if ids.len() > 256 || ids.len() as u64 * 4 > graph.base().label_count(label) {
+        return None;
+    }
+    let mut live: Vec<_> = ids
+        .iter()
+        .copied()
+        .filter(|&id| id >= 0 && graph.node_has_label(id, label) == Some(true))
+        .collect();
+    live.sort_unstable();
+    Some(live)
 }
 
 /// The filter gate of an enumerated node: `true` with no filters (no

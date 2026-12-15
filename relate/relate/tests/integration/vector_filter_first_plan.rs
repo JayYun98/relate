@@ -244,3 +244,48 @@ fn profile_reports_the_declines() {
         "a decline names the zero, the group's every-path rule"
     );
 }
+
+#[test]
+fn sparse_identity_search_preserves_visibility_and_tied_scores() {
+    let label = "SparseIdentity";
+    let mut c = store(label);
+    let ids = c
+        .query("MATCH (n:SparseIdentity) WHERE n.id IN [1, 16, 3] RETURN id(n) ORDER BY n.id")
+        .unwrap();
+    let other = c
+        .query("CREATE (n:Other {id:99, emb:vector([1.0,0.5,0.0,0.25],4,FLOAT32)}) RETURN id(n)")
+        .unwrap();
+    c.query("MATCH (n:SparseIdentity {id:3}) DELETE n").unwrap();
+    let expected = c
+        .query_with_params(
+            &statement("", label, " WHERE n.id IN [1,16]"),
+            query_params(),
+        )
+        .unwrap();
+    assert_eq!(expected.rows.len(), 2);
+    let mut p = query_params();
+    p.insert(
+        "ids".into(),
+        Value::List(
+            vec![
+                ids.rows[2][0].clone(),
+                ids.rows[0][0].clone(),
+                ids.rows[1][0].clone(),
+                ids.rows[0][0].clone(),
+                other.rows[0][0].clone(),
+            ]
+            .into(),
+        ),
+    );
+    let got = c
+        .query_with_params(&statement("PROFILE", label, " WHERE id(n) IN $ids"), p)
+        .unwrap();
+    assert_eq!(got.rows, expected.rows);
+    assert_eq!(
+        common::plan::vector_scans(&got),
+        relate::VectorScanCounters {
+            value_scan: 1,
+            ..Default::default()
+        }
+    );
+}
