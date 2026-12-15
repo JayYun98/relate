@@ -53,3 +53,44 @@ fn a_payload_wrapped_by_many_fresh_containers_is_measured_once() {
     let one = payload.logical_bytes();
     assert_eq!(total, 20_000 * (16 + one + 8));
 }
+
+/// Uniquely-owned `Arc` containers (`Arc::strong_count == 1`) cannot recur
+/// anywhere in the walk, so the memo neither hashes nor retains them.
+#[test]
+fn uniquely_owned_containers_are_not_inserted_into_the_memo() {
+    let unique_rows: Vec<Value> = (0..100)
+        .map(|i| Value::List(Arc::new(vec![Value::String(format!("L{i}").into())])))
+        .collect();
+    let mut memo = ExpansionMemo::new();
+    let measured = logical_bytes_within_memo(unique_rows.iter(), u64::MAX, &mut memo)
+        .expect("the memoized walk completes under u64::MAX");
+    let plain = logical_bytes_within(unique_rows.iter(), u64::MAX)
+        .expect("the plain walk completes under u64::MAX");
+    assert_eq!(measured, plain);
+    assert_eq!(
+        memo.remembered(),
+        0,
+        "uniquely-owned containers must not populate ExpansionMemo"
+    );
+}
+
+/// Fresh outer containers wrapping a shared inner payload leave the outer
+/// wrappers uncached while memoizing the shared inner payload once.
+#[test]
+fn shared_inner_payload_is_memoized_without_retaining_fresh_wrappers() {
+    let shared_inner = shared(10);
+    let wrapped: Vec<Value> = (0..50)
+        .map(|i| Value::List(Arc::new(vec![shared_inner.clone(), Value::Int(i)])))
+        .collect();
+    let mut memo = ExpansionMemo::new();
+    let measured = logical_bytes_within_memo(wrapped.iter(), u64::MAX, &mut memo)
+        .expect("the memoized walk completes under u64::MAX");
+    let plain = logical_bytes_within(wrapped.iter(), u64::MAX)
+        .expect("the plain walk completes under u64::MAX");
+    assert_eq!(measured, plain);
+    assert_eq!(
+        memo.remembered(),
+        1,
+        "only the shared inner payload should be memoized"
+    );
+}
