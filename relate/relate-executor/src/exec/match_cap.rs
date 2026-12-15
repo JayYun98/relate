@@ -1,6 +1,7 @@
 //! DISTINCT and row-limit caps for MATCH expansion.
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 
 use relate_core::{NodeId, RelId, Result, Value};
 use relate_ir::{Clause, Direction, Expr, OrderItem, PathPattern, Projection};
@@ -303,12 +304,39 @@ fn row_limit_cap(
     Ok(Some(RowLimitCap { want, produced: 0 }))
 }
 
+/// Only a single comparison on the sort key can be satisfied by seeking
+/// the two streams. The original predicate still runs in the MATCH sink.
+fn timestamp_ceiling(
+    predicate: &Expr,
+    var: &SmallName,
+    params: &BTreeMap<String, Value>,
+) -> Option<Bound<i64>> {
+    let Expr::Binary { op, left, right } = predicate else {
+        return None;
+    };
+    let (_, rhs, op) = relate_ir::orient(
+        |e| (rel_var_of_ts(e) == Some(var)).then_some(()),
+        left,
+        right,
+        *op,
+    )?;
+    let Value::Int(ts) = rhs.seek_value(params)? else {
+        return None;
+    };
+    match op {
+        relate_ir::BinaryOp::Lt => Some(Bound::Excluded(ts)),
+        relate_ir::BinaryOp::Lte => Some(Bound::Included(ts)),
+        _ => None,
+    }
+}
+
 pub(crate) fn ordered_limit_cap(
     suffix: &[Clause],
     patterns: &[PathPattern],
+    where_clause: Option<&Expr>,
     graph: &ExecGraph<'_>,
     params: &BTreeMap<String, Value>,
-) -> Result<Option<RowLimitCap>> {
+) -> Result<Option<(RowLimitCap, Bound<i64>)>> {
     if graph.has_write_overlay() || graph.has_property_defaults() {
         return Ok(None);
     }
@@ -343,7 +371,16 @@ pub(crate) fn ordered_limit_cap(
     if !safe_projection || !constant_start {
         return Ok(None);
     }
-    row_limit_cap(&s, graph, params)
+    let ceiling = match where_clause {
+        None => Bound::Unbounded,
+        Some(predicate) => {
+            let Some(bound) = timestamp_ceiling(predicate, rel_var, params) else {
+                return Ok(None);
+            };
+            bound
+        }
+    };
+    Ok(row_limit_cap(&s, graph, params)?.map(|cap| (cap, ceiling)))
 }
 
 /// A single input row is not a single expansion. Ask the actual start
@@ -354,6 +391,7 @@ fn ordered_hops(
     row: &Row,
     params: &BTreeMap<String, Value>,
     want: usize,
+    ceiling: Bound<i64>,
 ) -> Result<Option<OrderedHops>> {
     let rp = &path.rels[0];
     let epoch = graph.base().write_epoch_snapshot();
@@ -377,9 +415,14 @@ fn ordered_hops(
     let Some(tid) = types.ids().and_then(|mut ids| ids.next()) else {
         return Ok(None);
     };
-    let ids = graph
-        .base()
-        .integer_ts_hops(*anchor, rp.direction, tid, graph.snapshot_ts(), want);
+    let ids = graph.base().integer_ts_hops(
+        *anchor,
+        rp.direction,
+        tid,
+        graph.snapshot_ts(),
+        want,
+        ceiling,
+    );
     Ok(ids
         .filter(|_| graph.exact_degree_still_valid(epoch))
         .map(|ids| OrderedHops {
@@ -463,9 +506,11 @@ pub(super) fn expansion_cap<'a>(
     params: &'a BTreeMap<String, Value>,
     rows: &[Row],
 ) -> Result<Option<MatchCap<'a>>> {
-    if let ([row], [path], None) = (rows, patterns, where_clause) {
-        if let Some(cap) = ordered_limit_cap(suffix, patterns, graph, params)? {
-            if let Some(hops) = ordered_hops(graph, path, row, params, cap.want)? {
+    if let ([row], [path]) = (rows, patterns) {
+        if let Some((cap, ceiling)) =
+            ordered_limit_cap(suffix, patterns, where_clause, graph, params)?
+        {
+            if let Some(hops) = ordered_hops(graph, path, row, params, cap.want, ceiling)? {
                 return Ok(Some(MatchCap::Ordered(cap, hops)));
             }
         }

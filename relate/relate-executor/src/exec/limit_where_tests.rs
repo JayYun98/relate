@@ -159,11 +159,11 @@ fn gpm_path_with_match_where_stops_the_walk() {
     assert!(walks < 80, "the capped walk must stop early, walks={walks}");
 }
 
-/// The ordered cap still declines a MATCH-level WHERE (its
+/// The ordered cap declines a predicate on the destination node (its
 /// walk-order-equals-sort-order contract keeps its own arming, ADR-0035):
 /// the walk enumerates every hop and the projection truncates.
 #[test]
-fn ordered_limit_with_match_where_still_walks_all() {
+fn ordered_limit_with_destination_where_still_walks_all() {
     let g = hub_ts_out(80);
     take_neighbor_walks();
     let limited = exec_cypher(
@@ -179,7 +179,7 @@ fn ordered_limit_with_match_where_still_walks_all() {
     );
     assert_eq!(full.rows.len(), 10);
     assert_prefix(&limited, &full, 5);
-    assert_eq!(walks, 80, "the ordered cap declines a MATCH WHERE");
+    assert_eq!(walks, 80, "destination filters require a full walk");
 }
 
 /// A `WHERE` on the clause after the MATCH (a `WITH … WHERE`) still
@@ -223,4 +223,149 @@ fn match_where_runs_once_per_offered_row() {
     assert_eq!(limited.rows.len(), 3);
     assert_eq!(walks, 30, "walks={walks}");
     assert_eq!(evaluations, 3, "evaluations={evaluations}");
+}
+
+#[test]
+fn timestamp_cursor_profiles_both_ends_of_a_restored_feed() {
+    use super::test_support::{profiled, served};
+    use crate::graph::Graph;
+    use crate::metrics::KernelRung;
+    use relate_core::{Node, PropertyMap, Relationship};
+
+    let g = Graph::default();
+    let props =
+        |name: &str, i| PropertyMap::share(BTreeMap::from([(name.to_owned(), Value::Int(i))]));
+    g.load_checkpoint_node(Node::new(0, vec!["User".into()].into(), props("uid", 7)))
+        .unwrap();
+    for base in (0..100_000).step_by(1000) {
+        let page = base + 1..=base + 1000;
+        let nodes: Vec<_> = page
+            .clone()
+            .map(|i| Node::new(i, vec!["Entry".into()].into(), props("i", i)))
+            .collect();
+        let rels: Vec<_> = page
+            .map(|i| Relationship::new(i, 0, i, "POSTED".into(), props("ts", i)))
+            .collect();
+        g.load_checkpoint_nodes(&nodes).unwrap();
+        g.load_checkpoint_rels(&rels).unwrap();
+    }
+    g.set_commit_ts(1);
+    g.finish_restore();
+    g.rebuild_indexes();
+
+    for (predicate, top) in [
+        ("", 100000),
+        ("WHERE r.ts < 100000", 99999),
+        ("WHERE r.ts < 10", 9),
+    ] {
+        let query = format!("MATCH (u:User {{uid:7}})-[r:POSTED]->(e) {predicate} RETURN r.ts AS ts ORDER BY r.ts DESC LIMIT 5");
+        let result = exec_cypher(&g, &query);
+        assert_eq!(
+            column(&result, "ts", int_cell),
+            (top - 4..=top).rev().collect::<Vec<_>>()
+        );
+        let records = profiled(&g, &query);
+        let expand = served(&records);
+        assert_eq!(expand.kernel, Some(KernelRung::Walker));
+        assert_eq!(expand.reads.node_reads, 1);
+        assert_eq!(expand.reads.neighbor_walks, 5, "{query}");
+    }
+}
+
+#[test]
+fn timestamp_cursor_merges_ties_and_counts_after_visibility() {
+    use super::test_support::{exec_autocommit, profiled_params, served, try_exec_cypher_params};
+    let g = hub_ts_out(80);
+    g.gc_versions();
+    exec_autocommit(
+        &g,
+        "MATCH (a:A) CREATE (a)-[:E {ts:7}]->(:B {k:100}), (a)-[:E {ts:7}]->(:B {k:101})",
+    )
+    .unwrap();
+    exec_autocommit(&g, "MATCH (:A)-[r:E]->(b) WHERE b.k IN [6,8,100] DELETE r").unwrap();
+    let params = BTreeMap::from([("cut".into(), Value::Int(7))]);
+    for (predicate, keys) in [
+        ("r.ts <= $cut", vec![101, 7, 5, 4]),
+        ("$cut >= r.ts", vec![101, 7, 5, 4]),
+        ("9 > r.ts", vec![101, 7, 5, 4]),
+        ("r.ts < $cut", vec![5, 4, 3, 2]),
+        ("r.ts < 2", vec![1, 0]),
+        ("r.ts < 0", vec![]),
+    ] {
+        let q = format!("MATCH (a:A {{id:0}})-[r:E]->(b) WHERE {predicate} RETURN r.ts AS ts, b.k AS k ORDER BY ts DESC");
+        let run = |q: &str| try_exec_cypher_params(&g, q, &params).unwrap();
+        let full = run(&q);
+        let page = format!("{q} SKIP 1 LIMIT 3");
+        let result = run(&page);
+        assert_eq!(
+            column(&full, "k", int_cell)
+                .into_iter()
+                .take(4)
+                .collect::<Vec<_>>(),
+            keys,
+            "{q}"
+        );
+        assert_eq!(
+            result.rows,
+            full.rows
+                .iter()
+                .skip(1)
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            served(&profiled_params(&g, &page, &params))
+                .reads
+                .neighbor_walks,
+            keys.len() as u64,
+            "{q}"
+        );
+    }
+}
+
+#[test]
+fn timestamp_cursor_declines_unsafe_filters_projections_and_views() {
+    use super::test_support::{
+        exec_autocommit, exec_cypher_on, exec_write, try_exec_cypher, write_scratch,
+    };
+    let g = hub_ts_out(40);
+    let prefix = "MATCH (a:A {id:0})-[r:E]->(b) WHERE r.ts < 20";
+    let q = format!("{prefix} RETURN r.ts AS ts ORDER BY ts DESC LIMIT 2");
+    for query in [
+        format!("{prefix} AND 1 / b.k > 0 RETURN r.ts ORDER BY r.ts DESC LIMIT 1"),
+        format!("{prefix} RETURN 1 / b.k AS v ORDER BY r.ts DESC LIMIT 1"),
+    ] {
+        assert!(try_exec_cypher(&g, &query).is_err(), "{query}");
+    }
+    let scratch = write_scratch(&g);
+    exec_write(&g, &scratch, "MATCH (:A)-[r:E]->(:B {k:19}) SET r.ts = 0").unwrap();
+    assert_eq!(
+        column(&exec_write(&g, &scratch, &q).unwrap(), "ts", int_cell),
+        [18, 17]
+    );
+    let pin = g.pin_now().unwrap();
+    exec_autocommit(&g, "MATCH (:A)-[r:E]->(:B {k:19}) SET r.ts = 0.5").unwrap();
+    let old = crate::overlay::ExecGraph::read_at(&g, pin.ts());
+    assert_eq!(column(&exec_cypher_on(&old, &q), "ts", int_cell), [19, 18]);
+    assert_eq!(column(&exec_cypher(&g, &q), "ts", int_cell), [18, 17]);
+    exec_autocommit(&g, "MATCH (:A)-[r:E]->(:B {k:19}) SET r.ts = 19.5").unwrap();
+    g.gc_versions();
+    assert_eq!(exec_cypher(&g, &q).rows[0][0], Value::Float(19.5));
+}
+
+#[test]
+fn timestamp_cursor_incoming_and_duplicate_anchors() {
+    use super::test_support::{exec_autocommit, profiled, served};
+    let g = crate::graph::Graph::default();
+    exec_autocommit(
+        &g,
+        "CREATE ()-[:E {ts:1}]->(a:A {id:0}), ()-[:E {ts:5}]->(a), ()-[:E {ts:10}]->(a)",
+    )
+    .unwrap();
+    let q = "MATCH (a:A {id:0})<-[r:E]-(b) WHERE r.ts < 10 RETURN r.ts AS ts ORDER BY r.ts DESC LIMIT 1";
+    assert_eq!(column(&exec_cypher(&g, q), "ts", int_cell), [5]);
+    assert_eq!(served(&profiled(&g, q)).reads.neighbor_walks, 1);
+    exec_autocommit(&g, "CREATE ()-[:E {ts:9}]->(:A {id:0})").unwrap();
+    assert_eq!(column(&exec_cypher(&g, q), "ts", int_cell), [9]);
 }

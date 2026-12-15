@@ -570,7 +570,9 @@ impl Graph {
         tid: RelTypeId,
         ts: u64,
         want: usize,
+        ceiling: std::ops::Bound<i64>,
     ) -> Option<Vec<RelId>> {
+        use std::ops::{Bound, RangeBounds};
         let side = match dir {
             relate_ir::Direction::Outgoing => self.out_side(),
             relate_ir::Direction::Incoming => self.in_side(),
@@ -581,6 +583,11 @@ impl Graph {
         let arena = side.sealed().read_guard();
         let delta = adj.integer_hops(tid)?;
         let sealed = arena.integer_hops(node, tid, ts)?;
+        // Check both presence prefixes before skipping anything. The sealed
+        // stream has no restart offsets, so advance it without buffering.
+        let range = (Bound::Unbounded, ceiling);
+        let delta = &delta[delta.partition_point(|h| !range.contains(&h.ts))..];
+        let sealed = sealed.skip_while(|h| !range.contains(&h.ts.expect("integer-only stream")));
         let rels = self.rels_read_guard();
         let delta = (0..delta.len()).map(|i| crate::adjacency::resolve(delta, 0, i));
         let ids = crate::adjacency::merged_hops(delta, sealed)

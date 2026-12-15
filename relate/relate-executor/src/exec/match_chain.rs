@@ -274,14 +274,14 @@ fn stage_transform<'a>(
                 // The widest cap arming (one entering row) is the conservative
                 // question.
                 if match_limit_cap(&clauses[1..], where_clause.as_ref(), graph, params)?.is_some()
-                    || (where_clause.is_none()
-                        && super::match_cap::ordered_limit_cap(
-                            &clauses[1..],
-                            patterns,
-                            graph,
-                            params,
-                        )?
-                        .is_some())
+                    || super::match_cap::ordered_limit_cap(
+                        &clauses[1..],
+                        patterns,
+                        where_clause.as_ref(),
+                        graph,
+                        params,
+                    )?
+                    .is_some()
                 {
                     return Ok(None);
                 }
