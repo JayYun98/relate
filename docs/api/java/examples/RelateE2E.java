@@ -1,5 +1,5 @@
 ///usr/bin/env jbang "$0" "$@" ; exit $?
-//DEPS ai.relatedb:relate:1.6.1
+//DEPS ai.relatedb:relate:1.7.0
 //SOURCES HydratedValues.java
 package ai.relatedb.examples;
 

@@ -7,6 +7,1468 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] — 2026-12-15
+
+### Added
+
+- Markdown vaults' `relate.yaml` gains `markdown.exclude`: a list of
+  vault-root-relative glob patterns (`*` within a segment, `?` one
+  character, a whole `**` segment zero or more; a pattern matching a
+  path or any ancestor directory excludes the subtree) keeping
+  untrusted raw drops — clipped articles, templates, exports — out of
+  the vault walk. Excluded paths are never parsed (a
+  malformed-frontmatter drop no longer refuses the open), guarded,
+  journaled, rendered into, pruned or counted; the checkpoint refuses
+  a plan that would write into one; and `SHOW SETTINGS` reports the
+  resolved list as `relate.markdown.exclude` (a JSON array, one row
+  while non-empty) on the markdown store that declared it.
+- GQL `VALUE` definitions (`VALUE x = <expr> [, ...]`) at the head of statement
+  blocks and nested procedure specifications behind the `gql-value` preview flag
+  (`RELATE_PREVIEW=gql-value`, `--preview gql-value`, `OpenOptions.preview`, or
+  `relate.yaml`), exposing query-scoped constant bindings across `WITH`, `NEXT`,
+  `UNION`, `WHEN`, and aggregations without grouping or `RETURN *` expansion
+  (ADR-0811).
+- `Database::open_bundle_bytes(bytes, opts)` opens the store a `.rl`
+  bundle's bytes carry as an ephemeral read-only view (ADR-0835): no host
+  file, no lock, no filesystem touch — the snapshot loads, any in-bundle
+  WAL past the checkpoint replays, writes are refused exactly like a
+  read-only open, and the bytes are released once the load completes.
+- `Database::clone_from_bytes(bytes, dest, opts)` clones those bytes into
+  a new store with `Database::clone`'s exact destination contract
+  (suffix-inferred format, exclusive create, kept or transcoded codec,
+  failure cleanup).
+- Python: `relate.Database.open_bytes(data)` opens the store a `.rl`
+  bundle's bytes carry as an ephemeral read-only view (ADR-0835) —
+  `bytes`/`bytearray`, no host file, no lock, no filesystem touch; the
+  in-bundle WAL replays, writes refuse exactly like a read-only open,
+  and `reset()` raises `NotSupportedError` because the bytes are
+  released once the store is loaded. A malformed bundle raises the
+  engine's storage error, never an empty database.
+- Python: `relate.Database.clone_from_bytes(data, dest,
+  to_snapshot_format=None)` clones those bytes into a new store
+  (exclusive create, suffix-inferred format, kept or transcoded codec),
+  opened writable afterwards with `relate.connect(dest)`.
+- `relate_database_open_bytes(ptr, len, out, error_json)` on the C ABI
+  (ADR-0835): the store a `.rl` bundle's bytes carry, opened as a
+  read-only view — no host file, no lock, no filesystem touch on the
+  source side; writes and checkpoints fail with the engine's read-only refusal
+  (kind `WriteOnReadOnlyAccessDatabase`).
+- `relate_database_clone_from_bytes(ptr, len, dest, error_json)`: the
+  same bytes published into a new writable store at `dest`
+  (suffix-inferred format, exclusive create, failure cleanup).
+- `relate.OpenBytes(bundle)` in the Go client opens the store a `.rl`
+  bundle's bytes carry as an ephemeral read-only view (ADR-0835): no
+  host file, no lock, no filesystem touch — the snapshot loads, any
+  in-bundle WAL past the checkpoint replays, writes and checkpoints are
+  refused exactly like a read-only open, and the bytes are the caller's
+  again once the open returns.
+- `relate.CloneFromBytes(bundle, dest)` publishes the same bytes into a
+  new writable store at `dest` (suffix-inferred format, exclusive
+  create, failure cleanup; a refused source never creates the
+  destination).
+- `Database.openBytes(byte[] bundle)` on the Java client (ADR-0835): the
+  store a `.rl` bundle's bytes carry, opened as a read-only view — no
+  host file, no lock, no filesystem touch on the source side; writes and
+  checkpoints fail with the engine's read-only refusal (kind
+  `WriteOnReadOnlyAccessDatabase`).
+- `Database.cloneFromBytes(byte[] bundle, String dest)`: the same bytes
+  published into a new writable store at `dest` (suffix-inferred format,
+  exclusive create, failure cleanup; a refused source never creates the
+  destination).
+- `Database.openBytes(bytes)` on the JavaScript client (ADR-0835): the
+  store a `.rl` bundle's bytes carry — a `Uint8Array`, a `Buffer` is one —
+  opened as an ephemeral read-only view with no host file, no lock and no
+  filesystem touch on the source side; writes and checkpoints fail
+  with the engine's read-only refusal (kind `WriteOnReadOnlyAccessDatabase`).
+- `Database.cloneFromBytes(bytes, dest)`: the same bytes published into a
+  new writable store at `dest` (suffix-inferred format, exclusive create,
+  failure cleanup) — returns no handle; `Database.open(dest)` afterwards.
+- `Database(bundleBytes:)` in the Swift client (ADR-0835), taking `Data`
+  or `[UInt8]`: the exact contents of a `.rl` bundle — a downloaded file,
+  an attachment, an in-process buffer — opened as a read-only view with
+  no host file, no lock and no filesystem touch on the source side. The
+  in-bundle WAL replays, writes and checkpoints refuse like a read-only
+  path open, and malformed bytes are a typed error, never an empty
+  database.
+- `Database.clone(bundleBytes:to:)`: the same bytes published as a new
+  writable store at `path` (suffix-inferred format, exclusive create,
+  failure cleanup; a refused source never creates the destination).
+- `RelateDatabase.OpenBytes(bytes)` on the .NET client (ADR-0835): the
+  store a `.rl` bundle's bytes carry, opened as a read-only view — no
+  host file, no lock, no filesystem touch on the source side; writes and
+  checkpoints fail like a read-only open. Accepts `ReadOnlySpan<byte>` and
+  `byte[]` forms (`ReadOnlyMemory<byte>` on the async twins).
+- `RelateDatabase.CloneFromBytes(bytes, destination)`: the same bytes
+  published into a new writable store (suffix-inferred format, exclusive
+  create, failure cleanup); open the destination with `Open`.
+- WASM: `RelateDb.openBundle(bytes)` opens a `.rl` bundle's bytes as an
+  ephemeral read-only view (ADR-0836) — the host owns the `fetch()`, the
+  engine parses the container in memory with no OPFS pool; writes and
+  `reset` refuse with the read-only refusal, and commits past the
+  bundle's last checkpoint replay.
+- WASM: `await RelateDb.cloneBundle(bytes, "opfs://name")` clones the
+  bytes into a writable OPFS store and returns its handle, opened in the
+  codec the clone published; the destination pool must be empty (the
+  exclusive create), and a failed publish or open empties it back.
+- Rust: `Database::clone_from_bytes_into_vfs(bytes, dest, opts)` is the
+  clone-from-bytes grammar with a caller-supplied `Vfs` destination, and
+  `Database::open_bundle_bytes` now compiles on wasm32 (ADR-0836). A
+  wasm32 build decodes bundles whose checkpoint is JSON or Markdown, or
+  none yet; a Parquet-checkpoint bundle refuses with a browser-specific
+  hint naming the fix — `parquet snapshot codec is not compiled into
+  this build (the browser (wasm32) build reads JSON or Markdown
+  checkpoints only — republish the bundle with \`relate clone
+  --to-snapshot-format json SOURCE DEST.rl\`)` — where the native
+  no-parquet build keeps its `enable the "parquet" feature` text.
+- A statement rejected at a source position (the static expression checks)
+  now reports where: the CLI, Bolt and HTTP messages end with the Neo4j
+  `(line L, column C (offset: O))` suffix, the CLI adds the source line and a
+  caret, and the position is structured data — `line`, `column`, `offset` in
+  the CLI envelope, a `position` entry in Bolt and HTTP failures, the C ABI
+  error shape, Python exceptions and the wasm envelope.
+- `apoc.meta.schema()` — the APOC meta-schema map Neo4j's MCP server
+  (`mcp-neo4j-cypher`) reads for `get_neo4j_schema`: one map keyed by
+  label and relationship type with exact counts, inferred property types
+  and the catalog's index/constraint flags (ADR-0846). The `config` map
+  is accepted and ignored.
+- The Go, Java, JavaScript, .NET and Swift clients expose where the engine
+  located a statement error: `Position` (`Line`, `Column`, `Offset`) on the
+  Go `*relate.Error`, `getPosition()` on the Java `RelateException`,
+  `error.position` in JavaScript, `Position` on the .NET `RelateException`
+  and `position` on the Swift `EngineError` — `nil`/`null` when the error has
+  no source position.
+- `vector(list, dimensions)` constructs a vector with the coordinate type
+  omitted; the vector is stored at the default FLOAT16 kind and each
+  coordinate rounds at ingest (ADR-0822). `vector(list, dimensions, type)`
+  is unchanged.
+- `relate import` reads zstd, gzip and lz4 compressed Parquet files, as well as snappy and uncompressed. Files written by polars (zstd by default) previously failed at the first read. The release binary grows by about 0.6 MB (ADR-0868).
+- Preview `varlen-param-bounds` (`RELATE_PREVIEW`, `--preview`): a parameter may
+  be a variable-length relationship bound — `MATCH (a)-[:R*1..$n]->(b)`, `*$n`,
+  `*$lo..$hi`. Each bound resolves once per statement from the bound parameters
+  and plans like the literal spelling. NULL, negative, non-integer and
+  out-of-range values are typed errors, a bound above the traversal-depth limit
+  fails like the equal literal, and such a statement is not plan-cached. Neo4j
+  rejects every parameter-bound form, so this is an extension; off, the
+  parameter keeps its floor refusal.
+- The WebAssembly package gains `RelateDb.setCancelSignal(signal)`: a host
+  thread that sets element `0` of a shared `Int32Array` ends the running
+  statement with a `query cancelled` error, and the database stays usable, so
+  a console's Stop control no longer has to terminate the worker. It needs a
+  `SharedArrayBuffer` (a cross-origin-isolated page in a browser; Node, Deno
+  and Bun need no headers), and the host clears the flag once the statement
+  has settled.
+- Hybrid search (`COMBINE (...) USING WRRF` in `SEARCH`, ADR-0379) is
+  available again behind the `hybrid-search` preview opt-in
+  (`RELATE_PREVIEW=hybrid-search`, `--preview hybrid-search`,
+  `OpenOptions.preview`, or `relate.yaml`, ADR-0756). Without the opt-in,
+  `COMBINE` fails closed naming `RELATE_PREVIEW=hybrid-search`.
+- Reopened the `path-concatenation` preview flag (`RELATE_PREVIEW=path-concatenation`,
+  `--preview path-concatenation`, `OpenOptions.preview`, or `relate.yaml`) for
+  path concatenation (`p1 || p2`, ADR-0637, ADR-0756); mismatched boundary nodes
+  now report GQLSTATUS `22G0Z` (`ArgumentError`).
+- Reopened the `path-construction` preview scope (`RELATE_PREVIEW=path-construction`,
+  `--preview path-construction`, or `relate.yaml`) for `PATH [node, rel, ..., node]`
+  path value construction with settled arity, compile-time element typing, subscript
+  disambiguation, and malformed-path runtime errors (ADR-0872).
+- Reopened the `chronological-comparisons` preview flag
+  (`RELATE_PREVIEW=chronological-comparisons`,
+  `--preview chronological-comparisons`, `OpenOptions.preview`, or
+  `relate.yaml`) for `IS [NOT] BEFORE | AFTER | SAME INSTANT | SAME REPRESENTATION`
+  (ADR-0467, ADR-0756), excluding `Duration` from all four chronological
+  comparison operators (`null` for `BEFORE`/`AFTER`, `false` for
+  `SAME INSTANT`/`SAME REPRESENTATION`), and validating plain/`RANGE`
+  `USING INDEX` hints and aggregation/`ORDER BY` usage.
+- The GQL standard-deviation spellings `stddev_samp` and `stddev_pop` are
+  part of the default dialect: aliases of `stDev` and `stDevP`, with the
+  `DISTINCT`/`ALL` set quantifiers, callable with no preview opt-in and
+  listed by `SHOW FUNCTIONS` as aggregating functions (ADR-0873).
+- `coll.zip` and the `coll.hasAnyOf`, `coll.hasAllOf` and `coll.hasNoneOf`
+  collection functions now run with no preview opt-in, and `SHOW FUNCTIONS`
+  lists them with the catalogue text Neo4j 2026.11 reports (ADR-0881).
+  `coll.zip` zips two or more lists, padding shorter ones with `null`; the
+  three `coll.has*` functions test list membership with `null` as an unknown
+  value.
+- Folder codec extensions: a `kind: "codec"` extension package opens a
+  folder of foreign files as a live, writable store.
+  `relate -d DIR --snapshot-format FORMAT` (and
+  `relate serve --snapshot-format FORMAT`) accepts any installed codec's
+  `format` beside the built-in codec names; the codec picks the files it
+  reads (hidden files only when its handshake asks for them), and each
+  checkpoint writes back only the files whose bytes changed. The store's `.relate/` sidecar records the
+  format, so the folder reopens, or serves, with that codec without the
+  flag; an unknown format or an uninstalled recorded codec fails with
+  exit 2. `extension install`, `list`, `remove` and `check` handle codec
+  packages, and `check` runs the codec handshake. First-party codecs
+  ship separately as installable packages.
+- A store can name its folder codec in `relate.yaml`:
+  `folder.codec: lines`, or `{name: lines, version: '^1.2', sha256: …}`
+  to pin the package's version and executable. The store then opens
+  with that installed codec and no flag, from the CLI and `serve`, the
+  Python package and the C ABI with the clients that wrap it; a codec
+  that is not installed, or an installed one outside the pin, refuses
+  the open before the folder is touched. Only installed packages ever
+  run, and a broken extension of another kind never blocks an open.
+  A declared codec binds the store: an open asking for another one
+  (`--snapshot-format`, `RELATE_SNAPSHOT_FORMAT`, or the snapshot codec
+  option) refuses, naming both. `folder.codec` has one spelling —
+  `markdown.codec` is refused — and the browser (WASM) build refuses a
+  store that names a codec it does not have built in.
+- A codec child runs isolated: in its package directory, with an
+  allowlisted environment (`PATH`, `HOME`, locale and temp variables),
+  as its own process group, and a codec that keeps crashing stops being
+  restarted until the store is reopened. A package directory writable
+  by its group or others, or an executable that resolves outside it, is
+  refused before the codec starts, and the view file names a codec
+  declares are checked at its handshake.
+- A codec declares where it refuses: at `commit` (the default),
+  `checkpoint`, or never (`total`). For a codec refusing at commit,
+  every commit — autocommit, explicit transaction, each
+  `IN TRANSACTIONS` or bulk batch — is checked by the codec before it
+  reaches the WAL, against the writes pending since the last checkpoint
+  and only the files the codec asks to read, so commit cost does not
+  grow with the folder: an edit the codec cannot write back fails the
+  statement with exit 6 (`folder codec 'F': unsupported: …`),
+  nothing is written, and the store reopens as it was. A file the codec
+  cannot read refuses the open (exit 1).
+- `relate.yaml` gains a `folder:` section for the keys every folder
+  store reads, markdown vaults included: `folder.ontology` and
+  `folder.exclude`. `markdown.ontology` and `markdown.exclude` stay
+  their aliases, and the two spellings declaring different values
+  refuse the open.
+- A folder store's committed ontology is found through
+  `folder.ontology`, else the root `ontology.yaml` or `ontology.json`;
+  more than one source refuses the open. The ontology is the store's
+  graph type, checked against the loaded files at open, and is sent to
+  a codec that asks for it.
+- `folder.exclude` keeps paths out of every folder store's walk, not
+  only a markdown vault's.
+- A writable Python connection can run a statement or a transaction read-only: `execute(query, params, read_only=True)` and `begin(read_only=True)` refuse a write at admission with `OperationalError` (`kind == "AccessMode"`) and write nothing. Rust gains `Connection::with_read_only` and `begin_read_only`. Arming only narrows the connection's mode (ADR-0887).
+- Filter-first vector search is visible in plans (ADR-0894): `EXPLAIN`
+  marks an eligible filtered `SEARCH` with `filter-first: eligible` in the
+  `MATCH` operator's details, and `PROFILE`'s vector-scan group carries
+  `VectorScanFilterFirst` (plan wire) / `actual.vector_scan.filter_first`
+  (`relate.plan/v1`) — `1` when the pre-filter served the run, `0` beside
+  a nonzero `VectorScanValue` when it declined to score-first.
+- The C ABI gains `relate_conn_set_access_mode` and `relate_conn_access_mode`: a sticky connection access mode. Under `RELATE_ACCESS_READ` a writable connection refuses every writing statement at admission with an error result `Neo.ClientError.Statement.AccessMode` (`42N02`); a read-only open's own refusal is never lifted (ADR-0887).
+- Every language client gains a scoped read-only helper over the C ABI access mode: Go `Connection.ReadOnly`, Java `Connection.readOnly`, JavaScript `await conn.readOnly`, Swift `Connection.withReadOnly`, .NET `RelateConnection.ReadOnly`. A write inside the scope is refused at admission with `Neo.ClientError.Statement.AccessMode` (`42N02`) and the previous mode is restored afterwards (ADR-0887).
+- The first-party `structured` folder codec
+  (`extensions/relate-storage-codec-structured`, package
+  `storage-codec-structured`): `relate -d DIR --snapshot-format structured`,
+  or `relate -d DIR` on a folder whose `relate.yaml` declares
+  `folder: {codec: structured}`, opens a folder of CSV files, line files (`.env`, `CODEOWNERS`) and JSON
+  or YAML documents as a live, writable graph, mapped by the store
+  ontology's own `extensions.data_source_tables` and
+  `extensions.data_source_mappings` in the Ontology Graph Spec 2.0 shape:
+  `identifying_properties` (or `identifying_columns`, read as the
+  properties those columns map) key the nodes, and
+  `from_node_identifier` / `to_node_identifier` join relationships as
+  foreign-key cells or join-table rows. Writes go back as minimal edits —
+  one cell, one appended or removed row — and untouched rows stay
+  byte-identical. The codec refuses at commit: an edit the files cannot
+  express (an unmapped label or property, two nodes with one key, a new
+  row in a wildcard-glob table that names no `$file`) fails its own
+  statement and nothing is written. Runnable example folders —
+  three CSVs joined (`csv-people`), a CSV shop, `.env` + `CODEOWNERS`, npm
+  workspaces, docker-compose and ontology documents as data — ship under
+  the crate's `examples/`.
+- `COMBINE` shows what each source did (ADR-0897): `EXPLAIN` marks every
+  vector source the filter-first gate accepts `(filter-first: eligible)`
+  inside the `COMBINE (…)` details, and `PROFILE` carries one record per
+  source — `CombineSources` (plan wire) / `actual.combine.sources`
+  (`relate.plan/v1`) with its path, kind, index, candidates fetched and the
+  scan facts of its kind — beside the fused set's size and workspace charge.
+  A fulltext scan reports its postings read, documents scored and corpus
+  warm or built (`FulltextScan*` / `actual.fulltext_scan`).
+- A connection hands out a cancel handle that ends its running statement from another thread: `Connection::cancel_handle()` in Rust and `relate_conn_cancel_handle`, `relate_cancel_handle_cancel` and `relate_cancel_handle_free` in the C ABI. A cancel ends the statement with the ordinary cancellation error, does nothing between statements, never waits for the connection, and a handle may outlive its connection (ADR-0906, REL8-195).
+- Ontology Graph Spec 2.0.0 tool catalog (`OntologyToolCatalog`,
+  `Database::ontology_tool_catalog()`, `Database::ontology_revision()`) with
+  set-time validation and `WARNING`/`SCHEMA` query notifications on
+  `db.ontology.set` (ADR-0912): reserved built-in MCP tool names are rejected
+  before commit, while invalid tool Cypher, mutating `CANONICAL_READ_QUERY`
+  tools, parameter mismatches, name collisions, and sanitized/truncated names
+  emit query notifications without rejecting valid spec documents.
+- MCP `get_ontology` tool (`format`: `"yaml"` default or `"json"`, returning
+  `null` when unset) under the `ontology` preview opt-in, plus a separate
+  `ontology-tools` preview opt-in (`PreviewFeature::OntologyTools`) gating
+  `--tools off|list|search` on `relate serve --mcp` (ADR-0912): `list`
+  (default when `ontology-tools` is enabled) projects Ontology Graph Spec
+  2.0.0 tools directly into `tools/list` and `tools/call` with stdio
+  `notifications/tools/list_changed`, and `search` exposes progressive
+  discovery via `search_tools`, `run_read_tool`, and `run_write_tool`,
+  enforcing strict parameter validation and read/write safety gates across
+  stdio and streamable HTTP.
+- The Go and Java clients can end a running statement from another goroutine or thread: Go gains `Connection.Cancel`, `QueryContext` and `QueryParamsContext` (a cancelled context ends the statement), and Java gains `Connection.cancel()`. A cancel between statements does nothing (ADR-0906, REL8-195).
+- The JavaScript and Python clients can end a running statement from another thread: JavaScript gains `Connection.cancel()` (ends the statement a `queryAsync` is running), and Python gains `Connection.cancel()`, the one connection method callable off the opening thread. A cancel between statements does nothing (ADR-0906, REL8-195).
+- The .NET client can end a running statement: `RelateConnection.Cancel()` from another thread, and a `CancellationToken` passed to `QueryAsync` or `ClassifyAsync` now stops a statement that is already running (it surfaces as an `OperationCanceledException` carrying the engine's cancellation error), where before it applied only until the statement started (ADR-0906, REL8-195).
+- The Swift client can end a running statement from another thread: `Connection.canceller` is a `Sendable` `ConnectionCanceller` whose `cancel()` stops the running statement with the engine's cancellation error and does nothing between statements. The new C symbols need the XCFramework rebuilt (ADR-0906, REL8-195).
+- `relate::split_executable_statements` splits a script into the statements `run_script_wire` runs, so an embedder can run them one by one and report which statement failed.
+- `relate::store_info_uri` and `store_info`, with `StoreInfo`, `StoreLayout`, `StoreSnapshot` and `Manifest`, are re-exported from the `relate` crate: the cold read behind `relate info` (what a store holds, without opening it) no longer needs a direct `relate-storage` dependency pinned to the facade's version.
+- `db.stats.retrieve('GRAPH COUNTS')` now serves the live entity counts the engine already maintains: `data.nodes` and `data.relationships` join the payload (one bare `{count}` total entry, then one entry per label / relationship type carrying live entities, name-ordered). Node counts by label and relationship counts by type are one call now, instead of one count query per label/type.
+- Each entry in a plan node's `warnings` list now carries a `severity` (`INFORMATION` or `WARNING`), the same severity the statement's matching notification reports, so the plan and the notifications no longer look like they disagree. The text plan table is unchanged.
+- `OpenOptions::create` (Rust), `relate_database_open_with_create` (C
+  ABI) and `connect(..., create=...)` (Python) decide whether a writable
+  open may create the store it names and whether it may adopt one that
+  is already there: `MustExist` never creates — a missing store fails
+  with the typed `StoreNotFound` refusal instead of an empty store
+  minted by the read — and `MustNotExist` creates only, atomically, so
+  of concurrent first opens exactly one wins (ADR-0890).
+- Safe mode now refuses an unfiltered whole-store `MATCH (n)` (no label, property or `WHERE`) that directly feeds a `DELETE`, `DETACH DELETE`, `SET` or `REMOVE` of `n`, as a `SafeModeViolation` semantic error. `MATCH (n:Label) DETACH DELETE n` and `MATCH (n) WHERE … DELETE n` still run, and safe mode stays opt-in.
+- The Cypher 25 chronological comparison operators `IS [NOT] BEFORE`,
+  `IS AFTER`, `IS SAME INSTANT` and `IS SAME REPRESENTATION` are part of
+  the default dialect: they run with no preview opt-in, in the binary form
+  and the simple-`CASE` `WHEN IS …` form, comparing same-family temporal
+  instants by instant or representation — mixed families, non-temporals
+  and `Duration` answer `null` for `BEFORE`/`AFTER` and `false` for the
+  `SAME` forms, inverted by `NOT` (ADR-0922).
+- `relate::query_result_wire_rows(&QueryResult)` returns a result's rows as
+  the named wire rows the envelope carries, so a host builds them without
+  re-spelling the positional-to-named chain. The envelope's rows are
+  unchanged.
+- Full-text queries (`SEARCH ... FULLTEXT INDEX`,
+  `db.index.fulltext.queryNodes`, and `db.index.fulltext.queryRelationships`)
+  now support Lucene grouping parentheses (`(a OR b) AND c`, `NOT (a OR b)`,
+  `(a OR b)^2`), field groups (`title:(a OR b)`), and `+`/`-`/`!` clause
+  modifiers (`+alpha -beta`, `+(a OR b) !c`) evaluated through the single
+  streaming posting-list merge (ADR-0927). Ranges (`[a TO b]`, `{a TO b}`),
+  regular expressions (`/re/`), and phrase slop (`"a b"~N`) remain syntax
+  errors.
+
+### Changed
+
+- FLOAT16/BFLOAT16 vector search — the default stored vector kind — now
+  rescores its exact result window in place, about 3x faster per row than the
+  previous per-coordinate decode, with unchanged scores and results.
+- `relate import`: the vector header's `coordinateType` is optional. Omitted,
+  the vector is stored as FLOAT16 — two bytes per coordinate, each coordinate
+  rounded to the nearest binary16 — and a non-finite or out-of-range coordinate
+  is a rejected row; declare `byte`, `short`, `int`, `long`, `float` or
+  `double` for exact storage as before (ADR-0821). An integer coordinate the
+  f64 form cannot denote exactly (an `i64` past 2^53) is now a rejected row
+  under a float `coordinateType`, never stored rounded. The Arrow reader's legacy
+  unkinded `vector-v1` marker now stores its float child under the same
+  default (ADR-0772).
+- The `system_ontologies` namespace, previously visible only under the
+  `ontology` preview opt-in, is now hidden with or without it (ADR-0830):
+  `SHOW DATABASES` lists `neo4j` and `system`, and the name resolves like
+  any unknown database. The `ontology` opt-in now gates only the
+  `db.ontology.*` procedures, which are unchanged. The preview-only
+  `system_ontologies` constants in the Go, Java, Swift and JS clients are
+  removed with it.
+- FLOAT16 exact vector search and companion rescore are ~1.5x faster: the
+  score kernel now widens coordinates eight at a time with the hardware
+  binary16→binary32 conversion (NEON on aarch64, F16C on x86-64) instead of
+  a scalar decode that does not vectorize. Scores and rankings are unchanged
+  (bit-identical); the FLOAT16-vs-FLOAT32 exact-scan penalty drops from
+  ~1.8x/~3.9x to ~1.2x/~1.1x (cosine/euclid).
+- The first full-text `SEARCH` or `db.index.fulltext.query*` call after
+  opening a store builds its corpus in parallel chunks with batched
+  property reads (ADR-0832): ~3.2× faster at 300,000 indexed nodes
+  (207 ms → 65 ms in a fresh process), scaling with core count.
+  Warm-statement full-text costs are unchanged.
+- FLOAT16 vector search is now faster than FLOAT32 on the exact scan: the
+  bulk scan accumulates in 32-bit floats, and on ARM CPUs with FEAT_FHM a
+  FLOAT16 cosine query uses the widening multiply-accumulate. Scores still
+  round to `f32` and are within a bounded error of the exactly computed
+  value; the default binary-companion rerank still returns exact scores.
+  FLOAT32 euclidean scans also improve.
+- Nested bodies (`CALL {}`, `COLLECT {}`, `EXISTS {}`, `COUNT {}`, and so local
+  functions and procedures) no longer build or copy a VALUE-definition scope on
+  every pass when no VALUE definitions exist: the body borrows its imports
+  instead, recovering most of a ~10% per-call slowdown that arrived with GQL
+  VALUE definitions.
+- `FOREACH (x IN list | SET …)` now scales linearly with the list length
+  instead of quadratically: a 20k-element `FOREACH … SET` drops from
+  about 1.1 s to about 0.2 s, on par with the `UNWIND … SET` spelling.
+- `db.create.setNodeVectorProperty` and
+  `db.create.setRelationshipVectorProperty` store a `VECTOR` of the default
+  FLOAT16 kind instead of a `LIST<FLOAT>` property, so the neo4j-graphrag
+  writer's embeddings cost two bytes per coordinate; `valueType` reports
+  `VECTOR`, list indexing on the property rejects, and a plain
+  `SET`/`CREATE` list write still stores a list (ADR-0822).
+- A comma-separated `MATCH` whose bare node part is reused by a
+  relationship part (`MATCH (f:Person), (f)-[:FOLLOWS]->(p:Person)`) now
+  plans as the single relationship pattern it means, so the aggregate path
+  fold answers it like the one-pattern spelling instead of the walker
+  emitting every binding into the aggregate (about 2x faster on a
+  200k-edge graph, far more on a 2.4M-edge one).
+- The tz database's single-word names (`Japan`, `CET`, `Iran`, `Cuba`) are
+  now named zones like `Europe/Berlin`: a zoned value keeps the name
+  through Bolt (DateTimeZoneId), the C ABI, the Python and push surfaces
+  and checkpoints, renders it in brackets (`+09:00[Japan]`), answers it
+  as `.timezone`, and compares by it. `EST`, `MST` and `HST`, which Neo4j
+  refuses as regions, are now refused with the unknown-timezone error
+  instead of resolving (ADR-0856).
+- `MATCH (n:L) WHERE … RETURN … ORDER BY n.p [DESC] LIMIT k` over a property
+  with a range index now reads the index in key order and stops once the
+  window is full, instead of scanning the whole label. It applies when the
+  `WHERE` rejects a null `n.p` (a comparison, `IS NOT NULL`, `STARTS WITH`,
+  an `AND`, or an `OR` whose every arm does) and the index's keys are all
+  integers or all strings; every other shape keeps the label scan and the
+  same answers.
+- The GQL `SIMPLE` path mode (`MATCH SIMPLE (a)-->+(b)`) now requires the
+  `simple-path-mode` preview flag (`RELATE_PREVIEW=simple-path-mode`,
+  `--preview simple-path-mode`, `OpenOptions.preview`, or `relate.yaml`);
+  without it the statement fails with the preview error, matching Neo4j,
+  which rejects the mode. `WALK`, `TRAIL` and `ACYCLIC` are unchanged
+  (ADR-0857).
+- Non-finite floats now render as `Infinity` and `-Infinity` (JSON strings
+  `"Infinity"` and `"-Infinity"`) instead of `Inf` and `-Inf` across
+  `CypherValue::Display`, canonical JSON wire output, and all CLI output
+  modes, matching `toString()` and HTTP Query API v2 (ADR-0858).
+- A writable open of a store written by an older release no longer rewrites
+  it when the session commits nothing: the upgrade to the current format
+  now happens at the first checkpoint that publishes, so a read through a
+  writable open (a CLI query without `--read-only`) leaves the file
+  byte-identical and still readable by the release that wrote it. The first
+  commit moves the write-ahead log onto a segment magic older releases
+  refuse, so an older release never replays records it cannot read.
+  `--read-only` / `read_only=True` never changed the store and still don't
+  (ADR-0854).
+- `relate serve --help` and `relate agent-context serve` now say that the
+  official Java and Python drivers reject a Bolt server agent not starting with
+  `Neo4j/` (the default is `Relate/<version>`), and `agent-context serve`
+  lists a `--bolt 7687 --bolt-identity Neo4j/5.26.0` example.
+- Semantic errors about patterns, clauses and their items now carry the same
+  `(line, column (offset))` position as expression errors, on every surface
+  that exposes one: a redeclared variable, a `CREATE` relationship with no
+  type, direction or a variable length, a misplaced `RETURN`, a
+  `UNION` column mismatch, a bad `SET` source, an unfulfillable index hint and
+  the `SHOW` composition rules among them. A position is the one Neo4j
+  prints for the same statement. Position-anchoring of expression errors
+  moved to the operator token for infix, postfix and property expressions
+  (`1 + 2 AND true` now points at the `+`), as Neo4j does.
+- `PROFILE` leaves an operator's `Rows` empty when the engine did not count
+  them, instead of reporting the folded row (1) as a count. The multi-source
+  reachability fold (`count(DISTINCT ..)` over a variable-length pattern) and
+  the boolean existence probe (`count(DISTINCT x) > 0`) cannot know the rows
+  their `MATCH` matched, so the table shows `-`, the plan document's
+  `actual.rows` is `null`, the Neo4j-shaped `records` field is omitted, and no
+  `EstimationMiss` is raised against a measurement that does not exist. Time,
+  store reads and memory of the operator stay measured. In the Rust API
+  `ClauseMetrics::rows` is now an `Option<u64>`, and the Go, Java, Swift and
+  JavaScript plan types and the Python plan document represent it as absent
+  (ADR-0866).
+- The accepted Ontology Graph Spec version rises to 2.0.0 (from 1.2.0):
+  documents stamped with the 2.0.0 canonical URI are now accepted by
+  `db.ontology.set` and the vault's committed ontology file, the
+  `ontology.supported.version` capability row reads `2.0.0`, and every
+  extension envelope (document, node, relationship) accepts a `tools`
+  map of declared tool entries while data-source mappings identify by
+  properties or columns, with relationship endpoints identified by
+  column mappings. One member is **removed** by 2.0.0: the property
+  display `name` — a document still carrying it is refused by the Rust
+  facade's direct set (`Database::commit_ontology_set`, the structural
+  gate), while `db.ontology.set` accepts it and drops the member (the
+  codec's decode): the stored form never carries property `name`s, and
+  a property's database name is its id — the apply skip report's
+  property name cell now always carries the id. Older released versions (1.0.0, 1.1.0, 1.2.0) remain
+  accepted and re-stamped. Delivered by the `ontology-graph-spec`
+  2.0.0 bump under ADR-0874.
+- The Parquet checkpoint decides a kind's promoted columns once per
+  checkpoint from exact per-key property counts (ADR-0864) instead of decoding
+  every row of every file for its schema, so the schema pass leaves the
+  checkpoint's critical path: a `pokec:medium` checkpoint takes 278 ms instead
+  of 493 ms and a fraud-0.5 checkpoint 298 ms instead of 405 ms, both below
+  the rkyv codec on the same machine, with identical stored bytes on those
+  graphs. Every file of a kind takes the same columns, and a key the store
+  already promotes keeps its column down to a quarter of the rows (a new key
+  needs half), so a key near the boundary no longer flips between files. The
+  importer reports the same counts, so an import checkpoint still skips the
+  walk. Stores written before this change open unchanged; the column cap
+  stays 32 (ADR-0864).
+- The Parquet checkpoint's promoted-column cap is derived from the size of
+  the entity kind instead of fixed at 32 (ADR-0864): about 131 columns for
+  nodes (129 for relationships) once a kind passes 250,000 rows, up to 512 for
+  a small one, so a property-rich small store keeps all its dense keys as
+  columns instead of leaving all but 32 in the residual column. The file
+  planner sizes each file's row bound from the columns the checkpoint
+  decided. A part with more than 32 promoted columns is refused with a clean
+  error by an older binary; the reader now accepts up to 512.
+- Exact vector search over a large index scans on all configured query
+  threads (`RELATE_QUERY_THREADS`, default: every core) instead of one.
+  Results are unchanged — same ids, same scores, same ordering — and small
+  populations stay on the serial scan.
+- A markdown vault note that carries a body property both as a
+  frontmatter key and as a body section still refuses to open, but the
+  error now names both carriers and the key to remove (an empty body
+  property is kept in frontmatter as `name: ""`, so filling its section
+  in by hand needs that key deleted). The vault guide says the same.
+- A week-date string whose day of week is outside 1..7 (`date('2026W010')`,
+  `date('2026-W01-8')`, and the localdatetime/datetime spellings) is now a
+  `SyntaxError`, as the reference engine classes it, where it was an
+  `ArgumentError`. The map constructor's `dayOfWeek` rejection is unchanged.
+  A week-date string read per row (a property or parameter) is a type
+  error with the same text.
+- The `coll-zip` preview feature no longer exists. A `RELATE_PREVIEW` value,
+  `--preview` flag or `relate.yaml` `preview:` entry that names it now fails
+  the open as an unknown feature; remove the name.
+- `relate extension check --help` and the extension docs no longer call
+  the check "safe before installing": the check starts the package's own
+  executable (the `spawn` to `tools/list` stages) as the calling user,
+  with no sandbox, so they now say to check only a package you would
+  run. The check still opens no store, fetches nothing and runs no
+  tool; its behaviour is unchanged.
+- Markdown vaults are read and written by the built-in markdown folder
+  codec, through the same host as installed codecs. Existing vaults open,
+  replay and checkpoint unchanged; their sidecar keeps its keys and is
+  rewritten in the new form at the next checkpoint. A vault's
+  `relate.yaml` and committed ontology are now guarded like its notes:
+  editing either while uncheckpointed writes are pending refuses the
+  open. Markdown refusals read `folder codec 'markdown': malformed: …`
+  (a note it cannot read, exit 1) or `… unsupported: …` (a graph it
+  cannot write, exit 6). A checkpoint refused for a missing label, a
+  missing or colliding key, or a reserved file name now exits 6
+  (`validation_error`) instead of 1, and Bolt/HTTP clients see the
+  constraint-validation status instead of a storage error. Every folder
+  codec refusal drops the word `refused` (`folder codec 'F': <kind>: …`).
+- A markdown checkpoint refuses two parallel relationships with the same
+  source, type, target and properties instead of silently collapsing
+  them into one link.
+- The MCP server now caps every `read_cypher` / `write_cypher` result at 100 rows or 64 KiB of rendered rows, whichever binds first. A cut result carries `truncated: true` and a `rowCap` record (`{"kept":N,"total":M}`, plus `"by":"bytes"` for a byte cut); aggregates and a write's effect are still computed in full. `relate serve --mcp` gains `--max-rows` and `--max-output-bytes` (`RELATE_MAX_ROWS`, `RELATE_MAX_OUTPUT_BYTES`; `0` lifts a bound), and the cypher tools take a `max_rows` argument that can only lower the cap (ADR-0880).
+- `EXPLAIN` and `PROFILE` plans now report `25` in `args.version` and the `Cypher 25` header of `string-representation`, matching the language version the statement ran under (it reported `5` before). `CYPHER 5` is still refused.
+- Agent runs of the query CLI now also stop at 64 KiB of rendered rows, beside the 100-row cap (ADR-0880): the cut lands at whichever binds first, at least one row is always printed, and a byte cut adds `"by": "bytes"` to the `rowCap` record and names the byte budget in the stderr warning. `RELATE_MAX_OUTPUT_BYTES` sets the budget (`0` = unlimited), and `--max-rows 0` lifts both bounds.
+- The `@relate/relate-wasm` bundle is now built for speed (`wasm-opt -O2`):
+  scans run about twice as fast, and the bundle is about 15 MB raw (3.3 MB
+  brotli) instead of 9.5 MB (2.4 MB). `scripts/build-wasm.sh --mode size`
+  builds the previous size-optimized bundle.
+- A filtered vector `SEARCH` (the inner `WHERE` over the index's
+  `WITH [...]` properties) now pre-filters the candidate scan on those
+  properties and scores only the surviving rows: a selective filter's cost
+  follows the survivors instead of the whole label (≈35–80× faster at 1% /
+  0.1% selectivity on the 100k×64 reference store, indicative). Results are
+  unchanged. The diagnostic `RELATE_VECTOR_FILTER_FIRST=off` switch restores
+  the score-everything-then-filter path (ADR-0892).
+- `EXPLAIN` and `PROFILE` of a vector or fulltext `SEARCH` now name the index
+  the candidates come from in the plan details — `(n:Msg), SEARCH VECTOR INDEX
+  embeds, strategy: Walker`, `SEARCH FULLTEXT INDEX <name>`, or `SEARCH COMBINE
+  (…)` — so the line no longer reads like a plain label scan. The operator
+  name (`NodeByLabelScan`) and the query's behaviour are unchanged.
+- A filtered vector `SEARCH` served by the binary companion (a
+  BINARY-quantized index, the default) now pre-filters the companion's
+  estimate sweep with the filter's survivor set: a selective filter's
+  cost follows the survivors instead of the whole label (≈28–106× faster
+  at 1% / 0.1% selectivity on the 100k×1024 reference store, indicative).
+  Results are bit-identical to the previous companion path (ADR-0893).
+  `RELATE_VECTOR_FILTER_FIRST=off` restores the score-first path for both
+  the exact scan and the companion.
+- `EXPLAIN` and `PROFILE` now show a `WHEN … THEN … ELSE` conditional's
+  branches, and the body of a plain `CALL { … }`, as child operators marked
+  by `BodyOf` (they were opaque), so a plan-based read-only gate sees a write
+  inside a branch or a `CALL` body. The plan document stays `v1`; body
+  children carry no metrics and are skipped by executed-operator walks, and
+  statements with these clauses may gain notifications for their bodies.
+- `EXPLAIN` and `PROFILE` now name the index behind a `STARTS WITH`,
+  `CONTAINS` or `ENDS WITH` start: `NodeIndexSeekByRange` for `STARTS WITH`
+  on a range-indexed property, and the new `NodeIndexContainsScan` and
+  `NodeIndexEndsWithScan` for `CONTAINS` and `ENDS WITH` on a TEXT-indexed
+  property (they were shown as `NodeByLabelScan`). The estimate is the
+  index's candidate count, so the estimation-miss and eager-aggregation
+  notices no longer fire on these starts. The plan document stays `v1`;
+  the operators keep the scan's morsel strategy and batch facts.
+  A `STARTS WITH` on a TEXT-indexed property with no range index is now
+  served from the TEXT index's trigrams (it scanned the label before).
+- A graph type's endpoint-label failure now names the relationship type, which end of the relationship lacks the label, the relationship id and the labels the endpoint node carries, so the offending edge can be found (REL8-1113).
+- `relate::ClauseMetrics` and the wire plan metric types are no longer
+  `Copy` (they now carry the `COMBINE` records); clone or borrow them.
+- Opening a store from a checkpoint now holds less memory: each restored
+  node's property storage is sized to its property count instead of the
+  next power of two. On a 1.5M-node test store averaging 8.6 properties
+  per node, property storage fell from about 1.0 GB to 0.67 GB. Writes to
+  a restored node grow its storage as before.
+- Rust API: `relate_core::Node` and `Relationship` no longer expose
+  `labels`, `rel_type` and `properties` as public fields; read them
+  through `labels()`, `rel_type()` and `properties()` and build values
+  with `Node::new` / `Relationship::new` (`id`, `start` and `end` stay
+  public fields). Behaviour is unchanged; the Python, C, Bolt and CLI
+  surfaces are unaffected (ADR-0903).
+- The in-memory graph shrinks for property-heavy stores: the engine's
+  `Value` is 32 bytes (was 48) with the temporal and point variants boxed
+  (ADR-0904), so every property slot and relationship payload costs 16
+  bytes less — on a 5.4M-node StackOverflow store, steady memory after
+  open drops from 10.8 GB to 9.0 GB. No wire-protocol or storage-format
+  change; existing stores and clients are unaffected. Rust embedders
+  constructing `Value::Temporal`/`Value::Point` directly move to the new
+  `Value::temporal`/`Value::point` constructors.
+- A local `LOAD CSV` with no CSV directory configured now says how to enable
+  local files: `LOAD CSV file unavailable: local files are not enabled; set a
+  directory with --load-csv-dir DIR or RELATE_LOAD_CSV_DIR` (it was only
+  `LOAD CSV file unavailable`). Every other `LOAD CSV` denial keeps its text.
+- Cut per-statement fixed overhead on the plan-cache hit and front-end paths:
+  lazy statement clock and canned CSV fixture initialization, widened
+  inline-route admission for shallow cached plans with auto-parameters (with
+  live stack-headroom guard), single-pass front-end preview-gate and
+  statement validation, and fewer heap allocations during lexing and
+  normalization.
+- Building a list or map inside an expression is faster. A list or map of
+  scalars no longer pays the nested-depth walk, and a list comprehension no
+  longer allocates a name per element. A 1M-step `reduce` over
+  `head([x IN [s] | x])` runs about a third faster, a one-element list
+  literal with `head` about a quarter faster, and a map-state `reduce` about
+  a fifth faster.
+- Reduced per-statement fixed overhead on the plan-cache hit and read-admission
+  paths by caching a shared `Arc<SchemaSnapshot>` on `Graph` (invalidated on
+  catalog, theater, or database mutations) and precomputing call-free
+  plan-intrinsic gate facts on cached plans.
+- Cut per-statement cache-hit overhead by fast-pathing `SinkProjection::new`
+  when `ORDER BY` is empty, precomputing `plan_may_need_hit_veto` and
+  `PostExplainFacts` on cached plan handles, skipping `token_changes` and
+  `GraphPatternStats` in `admit_from_cache` when no commits occurred, and
+  initializing `CancelSlot` lazily with an idle `CancelToken` reuse path.
+- Opening a store written by a newer release now says so. The refusal names
+  the format versions this release reads and tells you to open the store with
+  a newer release (`unsupported snapshot version 9999: this store was written
+  by a newer release (this one reads format versions 1 to 10); open it with a
+  newer release`). The error class and exit code are unchanged.
+- A uniqueness violation now names the constraint's label and property keys
+  after its name: ``ConstraintValidationFailed: `p_id` uniqueness (label `P`,
+  properties `id`)``. The old prefix, the error class and the Bolt status
+  code are unchanged, and no property value is shown. The Rust
+  `Error::UniquenessViolation` variant gains `label` and `properties`
+  fields, so a `match` that names only `name` must add `..`.
+- A safe-mode refusal (`SafeModeViolation`) is now a semantic error, not a
+  syntax error: a policy the store was opened under is not a grammar failure,
+  and the refusal of a write on a read-only session was already semantic. The
+  Rust error is `Error::Semantic` (was `Error::Syntax`), the CLI JSON `kind` is
+  `semantic` (was `syntax`; exit 6 and `validation_error` are unchanged), Bolt
+  reports `Neo.ClientError.Statement.SemanticError` (was `SyntaxError`), and
+  HTTP answers 400 with `42000` (was `42N06`). The `SafeModeViolation` token in
+  the message is unchanged and still tells a policy refusal apart.
+- An exclusive-create refusal — a `MustNotExist` open onto an existing
+  store, and a clone, snapshot or restore destination that already
+  exists — now reports the error kind `StoreAlreadyExists` instead of
+  `StorageError`. The message text and the DB-API exception class are
+  unchanged.
+- Declared procedure parameter types are enforced on every call path, at
+  both stages: a statically-typed computed argument (`CALL p(toString(1))`
+  with `in :: INTEGER`) is refused at compile time, and a runtime value —
+  a variable, a parameter, a column yielded by an earlier call — is
+  refused per row with the typed `InvalidArgumentType` error
+  (22G03/22N27), for local `DEFINE PROCEDURE`/`DEFINE FUNCTION` callables
+  and registered/built-in procedures alike. Calls whose arguments satisfy
+  the declared types keep running exactly as before (ADR-0917).
+- Full-text `SEARCH` and `db.index.fulltext.query*` now rank every query
+  shape (plain terms, `AND`/`OR`/`NOT`, `property:` qualifiers, boosts,
+  fuzzy, wildcard, phrases, multi-field indexes) by one streaming merge of
+  the clauses' posting lists instead of building a score table per clause.
+  Warm top-10 queries over common terms run several times faster at 1M
+  documents and allocate nothing proportional to a posting list; results,
+  scores, tie order and the `FulltextScanPostingsRead` /
+  `FulltextScanDocsScored` PROFILE counters are unchanged.
+  Thanks to JayYun98 for the report and the reference patch (#1797).
+- A vector search whose query vector has the wrong dimension for an index
+  with a configured dimension now says which index and which dimensions:
+  `Vector index 'emb' has a configured dimensionality of 4, but the
+  provided vector has dimension 3.` It stays a `TypeError`
+  (`Neo.ClientError.Statement.TypeError`); the previous text was the bare
+  token `VectorIndexDimensionalityMismatch`.
+- A property type constraint violation now names the entity that failed and
+  both types, in Neo4j's shape: ``Node(0) with label `Sensor` required the
+  property `embedding` to be of type `VECTOR<FLOAT32 NOT NULL>(4)`, but was
+  of type `VECTOR<FLOAT32 NOT NULL>(3)` (constraint `n`)``. Relationship
+  constraints read ``Relationship(id) with type `R` …``, and creating a
+  constraint over existing bad data names the first violating entity. Only
+  the message changed, not the error class or what is refused.
+- Safe mode's unbounded-read refusal now says why a grouped aggregate such as
+  `MATCH (n:Person) RETURN n.name, count(*)` is refused (a grouping key beside
+  an aggregate is one row per distinct key) and what to do: add `LIMIT <n>` or
+  return only aggregates. It no longer tells the user to "return an aggregate"
+  when the statement already does. The rule is unchanged; the Rust, CLI and
+  limitations docs say the same.
+- `WriteBeforeCallInTransactions` errors now name the offending write clause,
+  state the two remedies (run the write as a separate statement first or move
+  it inside the subquery), and carry the write clause's resolved `line`,
+  `column`, and `offset` across WASM, CLI, Bolt, HTTP, C ABI, and language
+  clients (ADR-0921).
+- The `chronological-comparisons` preview feature no longer exists. A
+  `RELATE_PREVIEW` value, `--preview` flag or `relate.yaml` `preview:`
+  entry that names it now fails the open as an unknown feature; remove
+  the name.
+- Full-text term resolution no longer scales with unrelated data: `term~0`
+  is one dictionary probe, and an AND with a required clause nothing can
+  satisfy reads no posting list.
+- A local function whose braced body is one `RETURN <expr> LIMIT 1`
+  (`DEFINE FUNCTION f(x) { RETURN x % 7 AS r LIMIT 1 }`) is expanded into
+  the call site like the expression-bodied `= <expr>` form: a call costs
+  about what the written expression costs, spends no nested-evaluation
+  budget, and is no longer capped at 500,000 calls per statement. Bodies
+  with another clause, a typed parameter or a non-parameter variable, and
+  every procedure, run as before (ADR-0924).
+- A local function whose body calls another local function that cannot be
+  expanded itself (a `reduce` or comprehension body) is still expanded into
+  its call site: the helper runs as a subquery only on the calls that reach
+  it, so the function is no longer capped at 500,000 calls per statement
+  and no longer pays the subquery cost on every call (ADR-0925).
+
+### Deprecated
+
+- The misspelled aggregate spellings `stdev_pop` and `stdev_samp` are
+  deprecated in favor of the GQL standard spellings `stdDev_pop` and
+  `stdDev_samp`: still callable and executing identically to
+  `stDevP`/`stDev`, but each call site now raises one `01N01`
+  `FeatureDeprecationWarning` on `EXPLAIN`/`PROFILE` — any casing, any
+  clause position, `CALL { … }` bodies included — and `SHOW FUNCTIONS`
+  marks the two rows `isDeprecated` with the replacement in `deprecatedBy`
+  (ADR-0918). `stDev`, `stDevP`, `stddev_pop` and `stddev_samp` are
+  unchanged.
+
+### Removed
+
+- `relate_storage::BundleVfs::path()` — it had no callers; the backing
+  variant is the one host-vs-bytes discriminator, and the bytes form has
+  no host file to name.
+- `relate-catalog`'s `IndexDef::index_text` method, orphaned by the fix:
+  the index schema text now renders through `index_schema_text` with the
+  property from the one legacy-encoding decode
+  (`IndexKindSpec::from_legacy_property`).
+
+### Fixed
+
+- Pattern-position negated labels now use range-index seeks: a MATCH
+  node pattern like `(x:Cell&!Symbol {id: …})` seeks the positive
+  labels' index and filters the full label expression per candidate,
+  matching the plan and cost of the WHERE spelling (`WHERE NOT
+  x:Symbol`) — previously it scanned every node (72,000 db hits vs 2
+  at 3,000 indexed nodes). PROFILE narrates the seek
+  (`NodeIndexSeek` / `NodeByLabelSeek` with the residual filter
+  detail) instead of a fused `NodeByLabelScan`. Bare negation
+  (`!Symbol`) and top-level disjunction (`A|B`) keep today's plans;
+  write-side rejection of negated label expressions is unchanged.
+- Map-literal key reads, list-comprehension and `tail()` elements, and
+  `keys()` returns are typed at compile time, as in Neo4j:
+  `RETURN {k: 'a'}['k'] * 2`, `RETURN {k: 'a'}.k * 2` and
+  `WITH {k: 'a'} AS m RETURN m['k'] * 2` fail with `Type mismatch:
+  expected Float, Integer or Duration but was String` before any row is
+  read, instead of a run-time type error, and `[x IN ['a'] | x][0] * 2`,
+  `tail(['a','b'])[0] * 2` and `keys({a:1})[0] * 2` name their element
+  kind too. Variable keys, absent keys (null), heterogeneous lists and
+  property-iterated inputs keep their per-row behavior.
+- `collect()` over a property read lists every candidate element type in
+  the mismatch sentence: `MATCH (n) RETURN collect(n.x) * 2` names the
+  twenty-five `List<…>` kinds of the property domain where it named
+  `List<T>`, for the direct form and an alias (`WITH n.x AS v RETURN
+  collect(v) * 2`) alike. `collect(null)` and a parameter argument keep
+  `List<T>`.
+- `EXISTS` / `NOT EXISTS` bodies over unbounded path patterns hang no
+  more: a `WHERE` conjunct naming two variables, a self-target
+  (`(s)-[:R*]->(s)`), a sole quantified group (`((x)-[:R]->(y))+`) and a
+  body closed by a trailing `RETURN` now ride the frontier evaluation —
+  halting at the first witness for true verdicts, terminating at the
+  reachability fixpoint for false ones — where they previously hung the
+  statement on cyclic graphs. Answers on shapes that answered before are
+  unchanged.
+- A range slice over a `||` of two string literals (`('a' || 'b')[1..]`)
+  is now the compile-time type mismatch, like `'ab'[1..]`, instead of
+  answering a substring.
+- A simple `CASE` evaluates its test expression once, not once per `WHEN`
+  arm. `CASE rand() WHEN < 0.5 THEN … WHEN >= 0.5 THEN … END` could fall
+  through to `ELSE` about a quarter of the time because each arm drew a new
+  `rand()`; a test expression that calls a function, runs a subquery or
+  holds an aggregate is now evaluated one time per `CASE` evaluation, as
+  Neo4j does. Variables, properties, literals and parameters keep their
+  existing plan.
+- A property named by a vector index is no longer written into a markdown
+  note's frontmatter; it lives in the sidecar embeddings map as ADR-0406
+  specifies, so vaults with embeddings stay readable and re-embedding no
+  longer rewrites every note.
+- `datetime.truncate` on a named-zone datetime now takes the offset the
+  zone has at the truncated time, so truncating across a DST change no
+  longer keeps the input's offset (`2024-03-10T00:00-05:00`, not `-04:00`).
+- `CALL db.checkpoint()` now forces a checkpoint and yields
+  `success, message`, instead of failing with `ProcedureNotFound` while
+  `SHOW PROCEDURES` listed it. It runs as a whole statement outside an
+  explicit transaction, so clients of `relate serve` can flush a store's
+  files on demand (ADR-0839).
+- The reference function docs no longer list `asinh`, `acosh` and `atanh`
+  as implemented — the spellings answer as unknown functions (they are
+  APOC's `apoc.math.*`, not Cypher; Neo4j ships none of them) — and now
+  name the engine's real hyperbolic set, `sinh`, `cosh`, `tanh`, `coth`,
+  which `coth` was missing from (REL8-1227)
+- `relate run <unknown>` no longer claims a first-party extension is
+  available for any unresolvable name: the discovery error now names
+  the two discovery verbs — `relate extension list --available` (what
+  the channel carries) and `relate extension install <name>` (how to
+  install one) — and still never fetches (ADR-0840).
+- `relate info --json` no longer reports a constraint-backed index's
+  internal storage key as its `property` (`name#RANGE#project_name`);
+  every index row now carries the bare property name (comma-joined for
+  a composite index row) and the index kind in a new `type` field
+  (`RANGE`, `FULLTEXT`, …), matching the table form and `SHOW INDEXES`.
+- `PROFILE` now records operator metrics (`Rows`, `Time (ms)`, `Total (ms)`,
+  `Db Hits`, `Memory (Bytes)`) on `EagerAggregation` and sibling `MATCH`
+  operators folded or fused into a preceding `MATCH` clause instead of leaving
+  them unmeasured (`-`), and `--mode speedscope` exports those plans without
+  failing with `an operator carries no PROFILE metrics` or collapsing folded
+  operators to zero width.
+- A markdown store now refuses a `CREATE` that duplicates a label's key
+  property at write time (`ConstraintValidationFailed`), instead of
+  committing it and then failing every later checkpoint. The learned key
+  of each label is an implicit uniqueness constraint
+  (`markdown_key_<Label>_<key>`, ADR-0841).
+- `EXPLAIN` and `PROFILE` name a POINT-index start: a `point.distance` or
+  `point.withinBBox` window served by the label's POINT index now plans as
+  `NodeIndexSeekByRange` with a `POINT INDEX …` details line and the window's
+  own row estimate, instead of a `NodeByLabelScan` priced at the whole label.
+  The eager-aggregation and estimation-miss notices that read that estimate no
+  longer fire for the statement.
+- A list or map bound by a leading `WITH` and read inside a `reduce`,
+  comprehension or per-row projection is no longer rebuilt at every
+  evaluation: `WITH {k0: 0, …, k15: 15} AS m RETURN reduce(t = 0, x IN
+  range(1, 1000000) | t + m.k1)` runs in about 0.12 s instead of about
+  1.5 s (a 12× regression since 1.5.0). The constant is built once and
+  shared; a `MATCH` `WHERE` still sees the literal list for seeks.
+- `CALL … IN TRANSACTIONS … ON ERROR BREAK` and `ON ERROR CONTINUE` no longer
+  absorb the per-statement `NestedEvaluationBudgetExceeded` refusal: a loop
+  that exhausts the budget now fails with it instead of ending normally with a
+  truncated result.
+- Procedure `YIELD` bindings (aliased and unaliased) are now visible inside
+  `EXISTS`, `COUNT`, and `COLLECT` subqueries in a `CALL ... YIELD ... WHERE`
+  clause instead of failing with `UndefinedVariable` (REL8-2509).
+- `WITH DISTINCT *`, `RETURN *`, and `OPTIONAL CALL` now preserve all in-scope
+  variables across naked and scoped `CALL` subqueries, `LOAD CSV`, procedure
+  `YIELD`, `SHOW`, `REPORT STATUS`, `WHEN`/`ELSE`, and `NEXT` stages, including
+  on zero-row results and empty `OPTIONAL CALL` bodies (REL8-2508).
+- `x IN $list` queries past 65,536 elements or 1 MiB of strings no longer fall
+  back to a linear scan: the membership index is now scoped to each statement
+  and parallel worker with speculative workspace accounting, and `RangeSeek::In`
+  candidate re-checks reuse the same indexed membership lookup.
+- A bare `OPTIONAL CALL { … RETURN * }` (or naked `CALL { … }`) over a non-empty
+  outer scope no longer rejects with `VariableAlreadyBound` on the outer variables
+  it preserves: the subquery body starts closed, its `RETURN *` exports only what
+  the body itself binds, and `OPTIONAL` null-pads those onto the preserved outer
+  row (REL8-3139).
+- Cypher explicit `GROUP BY` validation now rejects invalid alias references,
+  invalid grouping-key shapes, and ungrouped outer-scope references inside
+  `EXISTS`/`COUNT`/`COLLECT` subquery expressions instead of accepting or
+  misdiagnosing them.
+- `ALTER CURRENT GRAPH TYPE SET` documents that it replaces independent
+  (`CREATE CONSTRAINT`) constraints as Neo4j does; a test pins the behavior.
+- A path with a `NaN` node or relationship property no longer compares unequal
+  to itself: path `=`, `<>`, and `IN` now compare entity IDs rather than
+  stored property maps (REL8-3149).
+- `ORDER BY` now accepts a key that verbatim repeats a projected item even when
+  a scalar alias in the same `RETURN`/`WITH` clause reuses the item's variable
+  name (`RETURN c1.title AS t, 1 AS c1 ORDER BY c1.title`), matching Neo4j
+  (REL8-3145).
+- `coalesce()` now stops at its first non-null argument, so a later argument
+  that would raise an error (such as `1 / 0`) is no longer evaluated
+  (REL8-3156).
+- A quantified path pattern inside `EXISTS`, `COUNT`, or `COLLECT` in the
+  `WHERE` or `ORDER BY` of an aggregating or `DISTINCT` projection can now
+  declare a group variable reusing a name the projection dropped, instead of
+  failing with `GroupVariableReuse` (REL8-3155).
+- `linenumber()` and `file()` now return the current `LOAD CSV` row's line
+  number and file URL inside `COLLECT`, `COUNT`, `EXISTS`, and `CALL` subquery
+  bodies instead of `null`.
+- Relationship delete/recreate loops ("move a pointer relationship")
+  keep a stable per-delete cost: the sealed tier's tombstones are
+  id-keyed instead of linearly scanned per delete, and a commit reclaims
+  the adjacency hops of deletes no pinned snapshot can still see instead
+  of leaving them for the next checkpoint (ADR-0850). A 2,000-cycle
+  relink loop that grew 0.07 → 0.36 s across consecutive runs now runs
+  every run at the first run's cost.
+- A `MATCH` whose key is a nondeterministic expression
+  (`MATCH (p:Person {id: toInteger(rand() * 1000) + 1})`) no longer
+  matches nothing: the key is evaluated once per entering row instead of
+  once for the index lookup and again for each candidate (ADR-0851).
+- An interpolated string with an unescaped `}` in its literal text
+  (`s"{1}}"`) is now a syntax error, like Neo4j, instead of keeping the
+  brace. Write `\}` for a literal closing brace.
+- `string.indexOf`, `string.join` and `string.regexReplace` now reject a
+  wrong argument count at compile time (`Too many parameters for function
+  'string.indexOf'`) instead of ignoring extra arguments.
+- A pattern comprehension body that quantifies a relationship
+  (`[(a)-[:KNOWS]->{1,2}(b) | b]`, `-->+`, `-->*`) is now a syntax error,
+  as in Neo4j, instead of running as a variable-length match. The legacy
+  `[:KNOWS*1..2]` form stays legal.
+- `LOAD CSV` reads an empty unquoted field (`7,,9`) as `null` instead of
+  the empty string, in list rows and `WITH HEADERS` map rows alike, so
+  `IS NULL` holds on it; a quoted empty field (`""`) stays `''`.
+- Strict comparison of two equal UUIDs (`u < u`, `u > u`) now returns `null`
+  instead of `false`, matching Neo4j: UUIDs are unordered. `<=`, `>=`, `=`
+  and `<>` are unchanged.
+- `SET n = null` (and any map-replacement source that evaluates to null,
+  such as `properties(m)` over an unmatched optional pattern) now fails
+  with a type error on a present target, like `SET n += null`, instead of
+  silently clearing the target's properties.
+- A bare `.` in `=~` and `string.regexReplace` no longer matches `\r`,
+  NEL (U+0085), U+2028 or U+2029 outside dot-all mode, matching the
+  Java regex dialect: `'a\rb' =~ 'a.b'` is now `false`. Inline `(?s)`
+  and the scoped `(?s:…)` still let `.` match every character.
+- `allReduce()` with a statically known accumulator and reduction step of
+  incompatible types (`allReduce(r = 1, x IN [] | 1.5, false)`) is now a
+  compile-time type mismatch, even over an empty list, instead of
+  answering `true`.
+- Aggregate arguments now reject `rand()` and `randomUUID()` wherever they
+  hide (under `CASE`, list and map literals, comprehensions, subscripts,
+  map projections, nested subqueries) with the compile-time
+  `NonConstantExpression` Neo4j raises, instead of answering a count.
+- Reading a node or relationship after an earlier `CALL { … } IN
+  TRANSACTIONS` batch deleted it no longer fails with an internal
+  "has no store entry" error: `properties()`, `keys()` and `{.*}` return
+  the empty map, property reads return `null`, `labels()` returns an
+  empty list and `type()` returns `null`, matching Neo4j. Reading an
+  entity deleted earlier in the same transaction still raises
+  `DeletedEntityAccess`.
+- Unaliased `RETURN` columns for function calls now preserve the spelling
+  written in the query (capitalization, GQL aliases, constructor names, and
+  outer parentheses), matching Neo4j instead of rewriting them to the
+  canonical internal name — for example, `Count([1])`,
+  `percentile_cont(3.0, 0.5)`, `stdev_samp(v)`, and
+  `Vector([1, 2], 2, INTEGER8)` now appear as those column names instead of
+  `count([1])`, `percentileCont(3.0, 0.5)`, `stDev(v)`, and
+  `vector([1, 2], 2, INTEGER8)` (REL8-3181).
+- `USING POINT INDEX` query planner hints now parse, validate, and execute
+  instead of failing with a syntax error — e.g.
+  `MATCH (n:PtC) USING POINT INDEX n:PtC(v) WHERE n.v = point({x: 1.0, y: 2.0}) RETURN n.id`.
+  Compatible equality, `point.withinBBox`, and bounded `point.distance`
+  predicates fulfil the hint, while `IS NOT NULL`-only predicates remain
+  rejected (`42N76`).
+- `randomUUID()` now generates RFC 9562 version-4 UUID strings (122 random
+  bits, version nibble `4`, variant digit `8`–`b`) matching Neo4j, instead
+  of version-7 UUIDs: `substring(toString(randomUUID()), 14, 1)` now
+  returns `'4'`. The 36-character lowercase hyphenated `STRING` return
+  format and `uuid()` (native `UUID` value, version 7) are unchanged.
+- Duplicate `CREATE LOOKUP INDEX` statements (for example,
+  `CREATE LOOKUP INDEX l FOR (n) ON EACH labels(n)`) now fail with
+  `EquivalentSchemaRuleAlreadyExists` (`22N70`) instead of silently
+  succeeding alongside the default node and relationship lookup indexes;
+  `IF NOT EXISTS` stays a no-op and default lookup name collisions fail
+  with `22N71`.
+- `ORDER BY` after `DISTINCT`, implicit aggregation, or `GROUP BY` now
+  matches projected function expressions case-insensitively on the
+  function name (for example `RETURN DISTINCT abs(n.age) ORDER BY
+  ABS(n.age)`) instead of failing with `UndefinedVariable`, while
+  preserving projected column display names and keeping variables,
+  property keys, and other identifiers case-sensitive.
+- A keyword-spelled variable such as `limit`, `skip` or `order` now parses as the test operand of a simple `CASE`:
+  `WITH 1 AS limit RETURN CASE limit WHEN 0 THEN 0 ELSE 1 END` returns `1` instead of a syntax error, matching Neo4j.
+- `toString()`, `toStringOrNull()`, `toStringList()`, interpolated
+  strings, and bare vector display now spell 64-bit vector coordinate
+  widths explicitly as `INTEGER64` and `FLOAT64` (matching Neo4j) instead
+  of `INTEGER` and `FLOAT` (e.g.
+  `toString(vector([1, 2, 3], 3, INTEGER))` →
+  `"vector([1, 2, 3], 3, INTEGER64)"`). Explicit smaller widths
+  (`INTEGER8`, `INTEGER16`, `INTEGER32`, `FLOAT32`), `valueType()`, and
+  wire/recording encodings are unchanged.
+- Cosine vector index queries (`SEARCH` and `db.index.vector.queryNodes` /
+  `queryRelationships`) now reject zero query vectors and non-finite
+  coordinates or L2 norms with `ArgumentError` instead of returning zero rows;
+  Euclidean vector index queries still accept zero query vectors.
+- An empty interpolated string literal (`s""`, `s''`, `S""`, `S''`) now
+  evaluates to the empty string instead of failing with
+  `InvalidNumberOfArguments`, matching Neo4j (`RETURN s"" AS r` returns
+  `""`).
+- A composite index hint such as `USING INDEX n:Comp(a, b)` now needs an
+  index-servable predicate on every hinted property, as Neo4j requires; a
+  query constraining only `n.a` fails with the unfulfillable-hint error
+  instead of running.
+- `GROUP BY ()` directly before `NEXT` (or another contextual clause word
+  such as `FILTER`, `LET` or `OFFSET`) now reads as the empty grouping set
+  instead of failing with a parse error: `RETURN count(*) AS c GROUP BY ()
+  NEXT RETURN c` returns `c = 1`.
+- A constant projection beside an aggregate over no input rows with an
+  explicit empty grouping (`UNWIND [] AS u RETURN 1 AS x, count(*) AS m
+  GROUP BY ()`) now answers the constant (`x = 1`) instead of null.
+- `LOAD CSV` now drops a UTF-8 byte-order mark at the start of a local or
+  remote CSV source, so the first header or field no longer carries
+  `\u{FEFF}` and `WITH HEADERS` lookups of the first column no longer
+  answer `null`.
+- `CALL db.awaitIndex('<name>')` now runs: the procedure `SHOW PROCEDURES` listed
+  failed with `ProcedureNotFound`. Indexes build synchronously, so an existing
+  index returns at once with no rows, and a name no index carries fails with
+  `NoSuchIndex`.
+- Vector index queries (`SEARCH` and `db.index.vector.queryNodes` /
+  `queryRelationships`) now reject a query coordinate beyond the FLOAT32
+  range with `ArgumentError` instead of returning results, on cosine and
+  euclidean indexes alike.
+- `vector_distance` and `vector_norm` metric keywords (`DOT`, `COSINE`,
+  `EUCLIDEAN`, …) no longer fail under `GROUP BY` or in aggregating
+  projections.
+- A map comprehension's local variables no longer fail as undefined in a
+  post-projection `ORDER BY` or `WHERE`:
+  `MATCH (n) RETURN count(*) AS c ORDER BY { x IN ['a'] | x: x }` now runs.
+- A read query ending in `FINISH` no longer collects the rows it discards:
+  `MATCH (a), (b), … FINISH` over a large Cartesian product now completes
+  with an empty result instead of a resource-limit or expression-cap error.
+  Rows are still produced, so errors they raise and writes before `FINISH`
+  are unchanged.
+- `CALL … IN TRANSACTIONS … ON ERROR BREAK` no longer re-derives the
+  body's export columns, rebuilds the status map, and re-measures the
+  workspace charge for every residual row after the break: the drain
+  caches the per-statement shape and emits the never-started rows in
+  bounded batches — 0.20 s instead of 0.56 s for 1M residual rows
+  (REL8-2706). The residual rows are still all emitted, as Neo4j's
+  semantics require.
+- Two consecutive `MATCH` clauses whose first is one bare node the second
+  reuses (`MATCH (f:Person) MATCH (f)-[:FOLLOWS]->(p:Person)`) now plan as
+  the single relationship pattern they mean, so the aggregate path fold
+  answers them like the one-pattern and comma spellings. On a 100k-node,
+  2.4M-edge graph such a statement failed with "tried to build a single
+  value of 256 MB" because a cross-clause hash join built the whole second
+  pattern when it walked barely fewer edges than expanding per row; the
+  join now needs to walk at most half the edges of the nested expansion,
+  and the statement runs.
+- `LOAD CSV` now treats `\"` as `"` and `\\` as `\` inside quoted fields
+  alongside `""`, matching Neo4j's default quoting (`"a\"b"` reads as `a"b`
+  instead of closing the field early as `a\b"`). Other backslash sequences
+  inside quotes and all backslashes outside quotes remain literal.
+- A JSON parameter integer outside the INTEGER range (for example
+  `18446744073709551616` or `-9223372036854775809`) is now an `integer exceeds
+  i64 range` error on the CLI, HTTP, MCP, FFI and WASM surfaces. It used to
+  bind silently as a lossy FLOAT once past `u64`. Write `1e20` or
+  `100000000000000000000.0` for a FLOAT.
+- `tx.setMetaData` now attaches a map to the current transaction and `tx.getMetaData` reads it back, instead of always answering `{source: "cip230"}`. An explicit transaction keeps the map until commit or rollback, a second set replaces it, and an autocommit statement is its own transaction.
+- `LOAD CSV` no longer refuses a file or remote body that holds malformed
+  UTF-8: each malformed byte sequence reads as U+FFFD, as in Neo4j. Valid
+  UTF-8 is unchanged.
+- Vector `SEARCH` queries with a row-invariant query vector whose dimensionality does not match the target vector index now fail with `VectorIndexDimensionalityMismatch` (`22N38`) even when upstream input is empty, `LIMIT 0` short-circuits, or a pre-bound entity is `null`.
+- `LOAD CSV` now ends a record at a lone carriage return (`\r`) outside
+  quotes, as Neo4j does, so a CR-only file loads one row per record
+  instead of one row with `\r` inside its fields. `\r\n` and `\n` still
+  break once each, and a `\r` inside a quoted field stays data.
+- `file()` after `LOAD CSV FROM 'file:///…'` now omits the `file:` scheme
+  (`///people.csv`), matching Neo4j. Bare paths and `http(s)` URLs are
+  unchanged.
+- Conflicting leaf-plan hints on the same variable within a query graph (such as
+  `USING INDEX` paired with `USING SCAN`, or competing `USING INDEX` hints under
+  conjunction) and unfulfillable `USING SCAN` hints are now rejected with `42N76`
+  (`SyntaxError`) instead of running silently.
+- `LOAD CSV` now rejects a character after a quoted field's closing quote
+  (`"d"e`), as Neo4j does, instead of loading the malformed field. Only
+  the field terminator or a record break may follow the closing quote.
+- Side-effect-free read prefixes before `LIMIT 0` (including intermediate
+  `WITH ... LIMIT 0` barriers) now short-circuit instead of expanding
+  exponential path traversals, while preserving static/bound validation errors
+  and earlier write side effects.
+- `PROFILE` of an aggregate a fold answers reports the rows the `MATCH`
+  matched as the seek's or expansion's `Rows`, as 1.5.0 did, instead of the
+  one folded row (or the group count), and no longer raises a spurious
+  `EstimationMiss` for a right estimate. `MATCH (t:Town) WHERE t.pop < 28
+  RETURN count(t)` shows the index seek at 27 rows, not 1; the same holds for
+  the relationship count, the grouped and `sum` path folds and the distinct
+  count. Reported by Harsh Bhanushali (#1580).
+- Statements that chain updating clauses over more than 1,024 rows now give
+  the serial clause-order result. Before, `UNWIND range(1, 5000) AS x MERGE
+  (m:Zed {name: 'Heat'}) SET m.name = 'a'` created five nodes, two writes of
+  one key landed out of order, a read of a key another clause writes saw
+  only part of the writes, and a returned entity carried an early batch's
+  state. Clauses that touch disjoint labels and keys keep streaming batch by
+  batch.
+- `RELATE_CHECKPOINT_INTERVAL_SECS` with a value that is not a
+  non-negative whole number now fails the open naming the variable and the
+  value, instead of silently using the 300 s default.
+- A blank `RELATE_LOAD_CSV_DIR` or `RELATE_SHARD_TARGET_BYTES` now means
+  unset (local `LOAD CSV` stays denied; the 256 MiB shard default applies),
+  like every other value variable, instead of failing the open or the
+  checkpoint.
+- A pattern comprehension whose pattern names an outer scalar, list or map
+  binding is now the compile-time `VariableTypeConflict` Neo4j raises —
+  including in an `ORDER BY` key over a shadowing alias
+  (`RETURN 7 AS c1 ORDER BY size([(c1)-[:KNOWS]-(x) | 1])`), which was
+  accepted and sorted every row as null — and under a `size(...) > 0`
+  emptiness test. A runtime non-node value reaching such a pattern in an
+  `ORDER BY` key now fails the statement instead of sorting as null.
+- A long `CALL { … } IN TRANSACTIONS` loop whose body evaluates a per-node
+  `EXISTS` no longer exhausts the nested-evaluation budget partway through
+  on single-threaded engines (the WASM build): each batch is now its own
+  budget window, so the statement commits every round it does natively.
+- The `--vortex-store` help entries (`relate --help` and `relate serve --help`
+  in a build with the `vortex-store` feature) no longer cite internal
+  decision-record numbers.
+- `PROFILE` of the remaining folded aggregates reports the rows the `MATCH`
+  matched as the operator's `Rows`, not the one folded row (or the group
+  count), and no longer raises a spurious `EstimationMiss` for a right
+  estimate: the variable-length and quantified `count(*)`, the directed
+  trail-depth count (`RETURN length(p), count(*)`), and the shortest-path
+  count. `MATCH (a:P)-[:F*1..2]->(b:P) RETURN count(*)` now shows the
+  expansion at the number of walks it counted instead of 1.
+- `range()` and `coll.flatten()` are charged the exact buffer they allocate
+  instead of its next power of two, so a list that fits the per-value
+  expression cap (`--expression-memory-limit`, default 256 MiB) is no longer
+  refused: `range(1, 4194305)` was reported as a 384 MB value against the
+  cap although its buffer is 192 MiB. Under the default cap the limit is now
+  5,592,404 elements (a list slot is 48 bytes); the CLI spec states it.
+- A string-returning builtin (`toUpper`, `toLower`, `upper`, `lower`,
+  `trim`, `ltrim`, `rtrim`, `btrim`, `replace`, `substring`, `left`,
+  `right`, `normalize`) used where a boolean
+  or a number is required now fails at compile time with the type-mismatch
+  error, as Neo4j does, instead of answering per row (`WHERE toUpper(n.x)`
+  and `toUpper(n.x) * 2` on a store with no matching rows no longer return
+  an empty result).
+- A `\uXXXX` escape in a string literal that names a surrogate and is not
+  half of an adjacent high-then-low pair is now one U+FFFD replacement
+  character, as in Neo4j, instead of failing with `InvalidUnicodeLiteral`:
+  `RETURN size('\uD83D')` returns `1`. A valid pair still names one code
+  point, and a malformed escape (too few or non-hex digits) still fails.
+- A pre-verb `--snapshot-format` on a lifecycle verb is now a usage error
+  (exit 2) instead of a silently-dropped flag: `relate --snapshot-format
+  json clone a b` used to exit 0 and leave the clone at the source codec.
+  `clone` and `serve` name their own spelling (`clone --to-snapshot-format`,
+  `serve --snapshot-format`); `info`, `push`, `pull`, `import`, `run`,
+  `extension` and `agent-context` state the refusal. The statement
+  session still takes the flag. A pre-verb `--read-only` before `push`
+  or `clone` is a usage error as well, with a regression pin.
+- `relate import` registers the id index it builds as a real index: id lookups on imported labels seek the index instead of scanning, and `CREATE INDEX IF NOT EXISTS` on the same property no longer conflicts.
+- `WITH range(...) AS xs UNWIND xs AS i …` streams through the generator
+  like the direct `UNWIND range(...)` form when every read of the
+  variable is an `UNWIND` — the 50M-element shape that refused at the
+  single-value cap now answers, and peak memory no longer follows N
+  (REL8-3263). The list is still built (and the cap still applies) when
+  the variable is read anywhere else, is volatile, reads a row variable,
+  or is rebound.
+- A read-only `CALL { }` subquery whose result feeds a `WITH`/`RETURN` now pulls
+  its outer rows one at a time instead of collecting them first, so peak memory
+  no longer grows with the number of outer rows. `UNWIND range(1, 1600000) AS i
+  CALL (i) { RETURN i * 2 AS x } RETURN sum(x)` peaks at about 20 MB instead of
+  about 366 MB; the answer, `PROFILE` row counts and the writing-body behaviour
+  (which still runs after its input is complete) are unchanged (ADR-0555).
+- Python binding: a `str` containing a lone surrogate (such as
+  `os.fsdecode` on non-UTF-8 bytes) now raises `UnicodeEncodeError`
+  when passed as a query parameter value, map key, or parameter name,
+  instead of silently storing U+FFFD replacement characters or raising
+  `ProgrammingError: ... keys must be strings, got a key of type 'str'`.
+- `UNWIND`, `LOAD CSV` and a row-producing procedure `CALL` that follow another
+  generator or an expansion now pull their outer rows one at a time instead of
+  collecting them first, so peak memory no longer grows with the number of
+  outer rows. `UNWIND range(1, 1000000) AS i UNWIND [1, 2] AS j RETURN count(*)`
+  peaks at about 19 MB instead of about 236 MB, and a three-deep chain at 20 MB
+  instead of 451 MB. A nested `UNWIND` over a large expansion that a small
+  memory pool used to refuse now answers; results and `PROFILE` row counts are
+  unchanged (ADR-0555).
+- `+`'s operand error now types statically wherever written, matching the
+  reference's four sentences by left domain: a numeric left wants
+  `Float, Integer, String or List<T>`, a duration left
+  `String, Duration, Date, Time, LocalTime, LocalDateTime, DateTime or
+  List<T>`, an instant left `String, Duration or List<T>`, and any other
+  decided left `String or List<T>` — `WHERE true + 1` and
+  `RETURN 1 + true` reject at compile time instead of answering
+  silently. A String, List or Map (the CIP map merge) on either side
+  still rescues, and undecided operands keep their runtime answers
+  (REL8-2891).
+- JavaScript client: a string containing a lone surrogate (an unpaired
+  or reversed UTF-16 surrogate unit) now throws a `TypeError` when
+  passed as a query parameter value, nested map key, or parameter name,
+  or used as the statement text, instead of silently crossing as U+FFFD
+  replacement characters.
+- Java client: a `String` containing a lone surrogate now throws
+  `IllegalArgumentException` (cause `CharacterCodingException`) when
+  passed as a query parameter value, list element, nested map key,
+  parameter name, query text, store uri, clone destination, or
+  namespace name, instead of silently crossing the C ABI with the lone
+  surrogate rewritten to `?`. An interior NUL in any of those
+  NUL-terminated crossings now refuses the same way instead of
+  silently truncating at it (parameter string values still bind
+  interior NULs whole). JNA's marshaling charset is pinned to UTF-8 at
+  load, and a null in any caller-typed crossing (parameter name, query
+  text, store uri, namespace name) refuses client-side instead of
+  surfacing an engine-shaped error.
+- WASM package (`@relate/relate-wasm`): a JS string containing a lone
+  surrogate — in `query`/`script`, or a hand-built `paramsJson` — now
+  answers an `error` envelope naming the well-formedness rule, instead
+  of silently crossing with the surrogate replaced by U+FFFD; a
+  non-string argument is refused the same way, never a trap. Surrogate
+  pairs (an emoji) cross untouched, and `JSON.stringify`'s escaped form
+  keeps the engine's own `invalid params JSON` refusal.
+- .NET client: a `string` containing a lone UTF-16 surrogate (low, high or
+  a reversed pair) now throws `ArgumentException` naming the offending
+  parameter path when passed as a query parameter value, list element,
+  map key, parameter name, or inside statement text, instead of silently
+  storing U+FFFD replacement characters; valid surrogate pairs round-trip
+  unchanged.
+- Removing labels or deleting nodes inside a `CALL … IN TRANSACTIONS` batch no
+  longer slows down subsequent rounds of the same statement; committed batches
+  now advance the statement's snapshot pin so dead label postings reclaim
+  immediately, and deferred label-index suspects under older concurrent pins
+  skip re-checks until the snapshot horizon reaches their unlock timestamp.
+- Markdown vaults no longer wedge on prose filenames: key-property
+  inference never offers a label's body properties (and both load and
+  checkpoint refuse a body property resolved as key), and over-long
+  stems or folder paths refuse at plan time naming the node and the
+  key-pin remedy instead of failing mid-apply with `ENAMETOOLONG`
+  (ADR-0875).
+- Markdown stores refuse label-less writes at commit through the folder
+  commit gate — a bare `CREATE (n)`, a bare variable in a `CREATE`
+  pattern, or removing a node's last label — so failed statements,
+  transactions, and batches never leave unlabeled ghost nodes behind to
+  poison subsequent checkpoints (ADR-0875).
+- A statement cancelled or deadline-expired while the planner's far-node probe
+  evaluated a pattern property map now aborts there, and a property map that
+  blows the expression budget fails with its capacity error, instead of the
+  probe silently dropping its property seeks and planning without them.
+- A plain `CREATE … IF NOT EXISTS` of an index or constraint that was skipped
+  because an existing object holds the name or schema, and a `DROP … IF
+  EXISTS` of a missing one, now report their `IndexOrConstraintAlreadyExists`
+  / `IndexOrConstraintDoesNotExist` notification on every surface, as their
+  `EXPLAIN` already did, instead of returning an empty list (ADR-0876).
+- Nested-database refusal errors during storage open and offline adoption now name the invoking operation (`open refuses …` and `offline adoption refuses …`) instead of reporting `reset refuses …`.
+- `CALL () { USE neo4j … }` now runs like `CALL { USE neo4j … }`: a bare or
+  dotted `USE` graph name inside a scope-clause subquery is a graph name, not
+  a variable, instead of failing with `UndefinedVariable`.
+- A parameter referenced only inside a catalog/admin clause (`SHOW
+  DATABASES YIELD name WHERE name = $p`, `TERMINATE TRANSACTIONS $t`,
+  `OPTIONS $p`) now rides the parameter predicate: the admission gate
+  refuses it before dispatch, and EXPLAIN carries the 01N60
+  ParameterMissing notice, matching the reference server (REL8-1843).
+  The run-time refusal is unchanged.
+- A `CREATE INDEX` or `CREATE CONSTRAINT` that a same-name or equivalent
+  index or constraint blocks now fails with the Neo4j reference error class
+  (`22N65`, `22N66`, `22N67`, `22N70`, `22N71`) instead of a generic
+  semantic error, and a `SEARCH` naming an index of another kind (for
+  example a uniqueness constraint's backing index) raises the typed
+  `WrongIndexType` error in Rust (ADR-0878).
+- A `USE` nested in a `CALL` subquery that names a graph other than the
+  session's (`CALL { USE system … }` on a `neo4j` session) now fails with the
+  42NA5 "Multiple graphs in the same query not allowed here" error, as ADR-0116
+  states and Neo4j does, instead of routing the whole statement to the nested
+  graph and answering a system-database clause error.
+- `relate --help` now says `--param N=V` parses `V` as JSON including
+  arrays and maps, not only scalars. The flag already bound
+  `--param 'p=[1,2]'` and `--param 'p={"a":1}'`; only the help text was
+  wrong.
+- `relate serve --help` and the CLI, Bolt and HTTP specs no longer imply the
+  hosted Neo4j Browser and Console defaults make a working connection: the
+  default `--origin` / `--ws-allow-origin` set only admits those pages'
+  Origin, and `serve` has no TLS, so the https-only hosted pages need a
+  TLS-terminating proxy in front of `serve`.
+- `SHOW SETTINGS` reports a store's exclusion list as
+  `relate.folder.exclude`, matching the `relate.yaml` key that declares
+  it, instead of `relate.markdown.exclude`.
+- A read-only open of a checkpointed store whose WAL directory holds no
+  segment (for example a store copied without its empty trailing segment)
+  now succeeds and creates no files, instead of failing with "read-only
+  open requires an existing WAL".
+- `relate clone` on a Neo4j dump (or any regular file that is not a `.rl`
+  bundle) now fails with a typed, named refusal instead of the bare
+  `io error: Not a directory`: a `.dump` source is recognised and the error
+  names the import path (`relate pull` / `LOAD CSV`); any other regular file
+  gets the format rule. (REL8-1745)
+- `USE (system) SHOW INDEXES` (and `SHOW CONSTRAINTS`), and the string-literal
+  `USE 'system'` spelling, are now rejected like `USE system` instead of
+  running against the user database's catalog, as a live Neo4j rejects them
+  ("not allowed on a system database").
+- `range()` with a bound saturated by ±Infinity or an INTEGER limit that
+  runs away from its end bound, such as `range(1, -Infinity)`, now returns
+  `[]` instead of raising `integer out of range`. A non-empty range whose
+  size exceeds INTEGER still raises it.
+- `SHOW INDEXES` and `SHOW CONSTRAINTS` on a session already on the `system`
+  namespace are now rejected like `USE system SHOW INDEXES`, instead of
+  running, as a live Neo4j rejects them ("not allowed on a system database").
+- A wrong-argument-count call to a function that also carries a shape rule now
+  answers the arity rejection first, matching live Neo4j 2026.11.0: `RETURN
+  length('a', 'b')` reports `InvalidNumberOfArguments: function requires one
+  argument` (live: "Too many parameters for function 'length'") instead of the
+  shape rule's `InvalidArgumentType: length() needs a path`. The shape-rule
+  answer is unchanged for a call with the right count. (REL8-3114)
+- Python: opening a store another process holds open now raises
+  `relate.OperationalError` (kind `StorageError`, message `storage locked:
+  <path>`) instead of the generic `relate.DatabaseError` fallback. (REL8-93)
+- A hybrid-search `COMBINE` whose fused set exceeds the store's
+  `concurrent-logical-workspace-limit` now fails with the typed
+  `concurrent-logical-workspace-limit` error instead of running uncharged;
+  results are unchanged whenever the charge fits (ADR-0463).
+- `relate serve` on glibc (the Linux release assets) now returns the memory
+  its large query buffers used once they are freed: eight concurrent clients
+  no longer leave a served store at its high-water mark (1360 MB held after
+  the load, against 668 MB). The mmap threshold is pinned at 128 KiB before
+  the store opens; an operator-set `MALLOC_MMAP_THRESHOLD_` stands. The musl
+  container image and other platforms are unchanged. (REL8-2067)
+- Markdown vault key values (the property a label's filenames mirror —
+  `name`, then `title`) round-trip as written: a value carrying
+  characters the filename cannot (`:` in a title) no longer reads back
+  — and checkpoints — as its sanitized filename spelling, and an
+  unrelated write no longer rewrites untouched files whose key values
+  carry such characters. The filename still derives from the value
+  through the sanitizer (`Zenon: Girl of the 21st Century` →
+  `Zenon_ Girl of the 21st Century.md`); only the property value
+  keeps its original spelling. Values a normalization-insensitive copy
+  tool left decomposed still heal to the engine's canonical NFC form.
+- Python DB-API `Connection.close()` called from a non-owner thread no longer
+  marks the connection closed after raising `ProgrammingError`
+  (`kind="WrongThread"`), keeping the connection usable on its owning thread so
+  the owner can continue querying and release the writer lease.
+- Live read-only readers (`--read-only=live`, including MCP `read_cypher`) and
+  concurrent queries no longer return transient incomplete projections (`null`
+  `OPTIONAL MATCH` results or missing matches) on the first visibility of a
+  newly interned relationship type, label, or property key, or across a
+  follower gap reload.
+- Python: a connection opened on a worker thread and still referenced when the interpreter exits no longer prints a Rust panic and an "Exception ignored in `Connection.__del__`" traceback during finalization; it is released silently (GH #1803).
+- `--safe` no longer refuses `EXPLAIN` of an unbounded read (or of a
+  label-less `CREATE`): `EXPLAIN` executes nothing, so safe mode's shape
+  rules do not apply to it, over the CLI, MCP `read_cypher` and every other
+  surface. `PROFILE`, which runs the statement, and a plain unbounded read
+  stay refused. (#1813)
+- The Linux CLI, the arm64 CLI and the Linux FFI library now run on glibc 2.34 systems such as Amazon Linux 2023 and RHEL 9: the geographic point distance no longer binds `hypot@GLIBC_2.35`, and the documented and release-gated glibc floor is 2.34 (GH #1812).
+- Writes to nodes under a composite `NODE KEY` or `UNIQUE` constraint are
+  much faster. An update of a property the constraint does not name no
+  longer re-runs its uniqueness checks (160k nodes: an unrelated `SET`
+  from 21-32 s to under a second), and a composite uniqueness probe
+  verifies candidates without re-reading their properties (creating 160k
+  composite-keyed nodes roughly twice as fast). Violations are refused
+  as before.
+- A `WHERE` predicate that holds a constant which must fail (a division by
+  zero, an integer overflow, an out-of-range argument such as `left(s, -1)`,
+  an invalid temporal literal, a wrong-type argument such as `reverse(1)`)
+  now raises when its clause starts, even when no row would reach it, as
+  Neo4j does. Before, `MATCH (n:Person {name:'nobody'}) WHERE 1 <= 1999 / 0
+  RETURN n` answered no rows. A constant `false` conjunct decides the
+  predicate in either operand order, so `WHERE 1/0 > 0 AND 1 > 2` answers no
+  rows.
+- `pull --from` and `push --to` no longer print a false "group/world-readable"
+  warning when the credentials path is a pipe or descriptor (`/dev/stdin`,
+  `/dev/fd/N`, process substitution); a regular group/world-readable file
+  still warns. These paths pass the password to a subprocess without a file
+  or the environment, and are now documented (Unix only; Windows has no
+  descriptor path).
+- A statement that writes, on a session that may not write (a read-only store or
+  the READ access mode), is now refused with the access-mode error even when
+  safe mode would also refuse its shape. `relate query --read-only --safe
+  "CREATE (n)"` used to answer a `SafeModeViolation` syntax error and now
+  answers `WriteOnReadOnlyAccessDatabase`, as `CREATE (n:X)` already did. A read
+  shape safe mode refuses (an unbounded `MATCH ... RETURN`) is still a
+  `SafeModeViolation`. `Connection::classify` runs nothing, so it no longer
+  refuses a shape safe mode refuses to run: `CREATE (n)` classifies as a write.
+- A call to a function that does not exist (`RETURN foo()`) now reports its
+  position: `Error::span()` and `position()` are set, and the CLI envelope
+  and the Bolt, HTTP, FFI and Python error details carry `line`, `column`
+  and `offset`, as they already do for an undefined variable. The error
+  text and class are unchanged.
+- A markdown store now refuses a node that lacks its label's key (the property its file is named after) at the statement that creates it or clears the key. Before, the write committed and every later writable run failed at the checkpoint until the key was set. A store opened after this upgrade replaces the old implicit uniqueness constraint with a node key automatically.
+- Python: `Connection.commit()`, `begin()`, `rollback()` and the memory and count introspection calls release the GIL during the engine call, so other threads and asyncio loops keep running while a transaction's WAL sync completes. Thread affinity is unchanged.
+- A directory store whose `manifest.json` is missing while its snapshot parts remain is refused in every open mode with a storage error naming the missing manifest and the recovery (restore it, or remove the stray parts after checking `wal/`). It was read as empty, and the next writable open's orphan sweep then deleted every part.
+- A parse error now reports its position as data, like any other located
+  error: `Error::span()` and `position()` are set, and the CLI envelope and
+  the Bolt, HTTP, FFI and Python error details carry `line`, `column` and
+  `offset`. The CLI envelope keeps its `source` line, and the source excerpt
+  and caret print once. An error at the end of the statement now points just
+  past the last token instead of `line 0, col 0`, and no longer repeats that
+  position in its text.
+- `point()` map keys now follow Neo4j's case rule in the planner and the
+  executor alike: `x`, `y`, `latitude` and `longitude` match exactly, so
+  `point({X: 1, Y: 2})` is an `InvalidPoint` error at plan time, while `z`,
+  `height`, `crs` and `srid` ignore case (`CRS: 'wgs-84'` and `Srid: 4326`
+  were silently ignored before). A null `crs` or `srid` now gives a null
+  point, and two spellings of one key are an error.
+- Markdown vault loads now record inferred per-label key properties in the
+  sidecar so implicit `NODE KEY` constraints enforce on first open and
+  filenames stay stable across subsequent writes and checkpoints, and
+  checkpoint-side key inference requires unique valid filename stems
+  ([#1965](https://github.com/relatedb/relate/pull/1965)).
+- Full-text phrase queries no longer match across the elements of a string
+  list when stop words leave a position gap as wide as the gap between
+  elements (an `english` phrase with 100 removed stop words used to match two
+  separate tags). A `SEARCH ... SCORE AS s ... WHERE` predicate whose body
+  binds a local variable named like the score alias no longer counts as a
+  score read, and a bare map selector `n{s}` now reads the score instead of
+  failing with `UndefinedVariable`.
+- Aggregating and `DISTINCT` `WITH`/`RETURN` projections now resolve restated
+  implicit-grouping expressions (including correlated pattern comprehensions)
+  in `WHERE` and `ORDER BY` against the projected column instead of
+  re-evaluating them against dropped pre-projection variables.
+- A fulltext `prefix*` query reads only the terms that share the prefix: the
+  index keeps a sorted term directory, built on the first prefix query, so an
+  autocomplete lookup no longer scans the whole vocabulary. Hits and scores
+  are unchanged. (#1971)
+- Expression-form `shortestPath`, `allShortestPaths`, `length(shortestPath)`,
+  and `EXISTS` pattern walks now short-circuit immediately on `null`-bound or
+  mismatched node/relationship bindings instead of enumerating all trails on
+  cyclic graphs.
+- `relate serve --load SOURCE` now defaults `--database` to `:memory:`
+  (ephemeral read-only open) when `--database` is omitted, matching
+  `relate --load SOURCE` and `relate serve --help`.
+- `relate extension install` from the signed first-party channel now admits
+  `relate-codec/1` folder codec packages (such as `storage-codec-structured`)
+  alongside MCP command packages (`2025-06-18`) instead of refusing them
+  pre-download with a protocol mismatch.
+
+### Security
+
+- Promoted vector properties in wide-column Parquet checkpoints are capped at
+  64 KiB per row across newly promoted vector columns in one part, bounding
+  transient Arrow decode-batch vector child slot allocations to at most 64 MiB
+  per batch. Existing shards declaring wider promoted vector columns (such as
+  from v1.6.0) remain readable by scaling decode batch size proportionally, while
+  shards exceeding the decoded envelope remain rejected pre-decode (ADR-0086, ADR-0818).
+
+### Notes
+
+- New `isa-baseline` CI lane: the bit kernel executes under qemu's x86-64
+  baseline CPU model (SIGILL on any instruction above the baseline) and the
+  NEON tier executes as an aarch64 cross-build under qemu's `cortex-a53`
+  model. The lane runs in the release build image (digest-pinned in
+  `scripts/baseline-env.sh`), because the runner image's glibc is an
+  x86-64-v3 rebuild that would trap in `ld.so` at startup under the baseline
+  model, and a differential canary proves the model both runs and traps. The
+  release artifact also runs a query on the baseline model. The ELF-note
+  check alone could not see a raised `target-cpu` or an ungated
+  `target_feature` kernel.
+- `relate import` hands the checkpoint writer its own per-bucket property-key statistics (ADR-0802), so the writer skips its schema decode pass: a 5.4M-node import uses about 20% less CPU time with an identical store. Other graphs, including the live engine, are unchanged.
+- `relate import` allocates less per row when decoding spilled properties and serializing a checkpoint row's residual column (ranked-key sort, pre-sized property maps, a borrowed residual view); the stored checkpoint is unchanged.
+- `publish-registries.yml` gained the AAR-only Central recovery dispatch
+  (`maven-aar-only=true` with `maven=true`) — the arm ADR-0750's job
+  comment promised but never built — and the Maven job's publisher
+  scripts now come from the dispatching commit rather than the tag, so
+  a publisher bug fixed on main reaches the re-publish of an older tag
+  (ADR-0828). First exercised recovering the v1.6.0 Android AAR, whose
+  jars were already on Central while the AAR was lost to a
+  since-fixed publisher bug frozen in the tag's tree.
+- CI gate policy (ADR-0831): the loadtest and query-latency compare lanes
+  demote cross-CPU wall-clock breaches (ops/s, p99, latency p50) to
+  warnings when the run's `cpu_model` differs from the frozen envelope's —
+  the runner pool rotates EPYC SKUs under the one class label (2.2×
+  ops/s spread on identical code). Correctness rows (errors, answers,
+  db_hits, logical bytes, RSS) keep gating; the comparator default stays
+  fail-closed.
+- The checkpoint writes its planned Parquet shard files on a bounded worker pool (at most 8 threads; ADR-0844), and `GraphExport` now requires `Sync`. On a 5.4M-node Stack Overflow subset `relate import` drops from about 21 s to about 10 s wall time; peak memory rises by roughly 13%.
+- A nested body (`CALL {}`, `COLLECT {}`, a query-bodied local function or
+  procedure) no longer allocates a fresh empty scope or derives an unused
+  `ORDER BY` parking prefix on every pass; roughly 3–4% off the per-call cost
+  on the nested-body latency A/B. Most of the remaining per-pass overhead sits
+  in the clause loop and projection classification.
+- The engine graph now keeps exact property counts per entity kind: the row
+  count and, per property key, how many rows carry a non-null value of each
+  value shape. They move where a commit or a WAL replay applies its ops (so a
+  rolled-back or conflicting transaction never touches them), are counted per
+  slice on checkpoint load, are recounted when an aborted write window is
+  undone, and are frozen into the checkpoint cut. Nothing reads them yet: the
+  checkpoint writer's promoted-column choice (ADR-0864) still walks the rows;
+  the writer change follows in its own PR. Write-path cost: instructions
+  retired within +0.6% on create, set, remove and delete, and the fraud and
+  identity loadtests within noise.
+- The folder codec trait, its exchange types and the codec provider
+  live in the leaf crate `relate-model`; the markdown codec moves out
+  of `relate-storage` into its own crate, `relate-codec-markdown`, on
+  that trait (a boundary rule keeps it to `relate-core`, `relate-model`
+  and `relate-markdown`); the codec child bridge moves out of the CLI
+  into `relate-codec-host`, shared by the CLI, Python and the C ABI.
+- The memory-controls workload now runs on three fresh servers and reports the
+  repeat with the least Processing Min (`repeat_processing_rss_min_bytes` lists
+  every repeat), so one server whose allocator holds 10-30 MB more than its
+  peers can no longer set the metric. The memory-controls envelope is
+  re-frozen with it.
+- A node's property vectors now clone at their policy capacity (exact stays
+  exact, grown records stay on the reserved ladder), and ADR-0908 is
+  accepted. No byte figure moves yet; the capacity-based charge follows in
+  later slices.
+- A node's property vectors are now charged to the graph memory account by
+  their real allocated capacity (ADR-0908). A store restored from a
+  checkpoint is accounted at its smaller exact-fit footprint instead of the
+  reserved ladder, so the memory ceiling admits the headroom it actually
+  has; live-built stores are unchanged.
+- Engine: node labels now have their own dictionary with a typed
+  `LabelId`, dense from 0 and read lock-free by index; relationship types
+  and property keys follow in later slices (ADR-0900). The plan-time
+  token seam is kind-aware (`Token<K>`). Internal: no behaviour, disk
+  format or API change.
+- Engine: relationship types now have their own dictionary with a typed
+  `RelTypeId`, dense from 0 and read lock-free by index (ADR-0900); plan
+  caching tracks rel-type changes independently of labels and keys.
+  Internal: no behaviour, disk format or API change.
+- Engine: property keys now have their own dictionary with a typed
+  `PropKeyId`, and the old shared token interner and untyped `TokenId` are
+  gone: labels, relationship types and keys can no longer be confused
+  anywhere in the engine (ADR-0900). Internal: no behaviour, disk format or
+  API change.
+
 ## [1.6.0] — 2026-12-07
 
 ### Added
@@ -3337,8 +4799,9 @@ First release of Relate — the embedded, in-memory property graph engine
 with an openCypher query contract, WAL + snapshot durability, and Bolt
 serving. See the README for the full surface list.
 
-[Unreleased]: https://github.com/relatedb/relate/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/relatedb/relate/compare/v1.7.0...HEAD
 
+[1.7.0]: https://github.com/relatedb/relate/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/relatedb/relate/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/relatedb/relate/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/relatedb/relate/compare/v1.3.0...v1.4.0
