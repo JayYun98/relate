@@ -313,18 +313,9 @@ fn value_window(
     prefilter: Option<FilterFirstInput<'_>>,
 ) -> Result<(TopWindow, bool)> {
     let graph = ctx.graph;
-    let VectorScan {
-        detail,
-        property,
-        metric,
-        query: prepared,
-        ..
-    } = scan;
-    match detail.entity_kind() {
+    match scan.detail.entity_kind() {
         EntityKind::Relationship => Ok((
-            exact_pool::relationship_window(
-                graph, detail, property, *metric, prepared, limit, filters,
-            )?,
+            exact_pool::relationship_window(graph, scan, limit, filters)?,
             false,
         )),
         EntityKind::Node => {
@@ -348,9 +339,9 @@ fn value_window(
             // candidates to its set: probe those ids instead of enumerating
             // the label, so the scan costs the allowlist, not the population.
             let ids = id_allowlist(filters)
-                .and_then(|allowed| node_population_ids_in(graph, detail, allowed))
-                .inspect(|_| exact_pool::note_identity_narrowed_scan(&detail.labels))
-                .unwrap_or_else(|| node_population_ids(graph, detail));
+                .and_then(|allowed| node_population_ids_in(graph, &scan.detail, allowed))
+                .inspect(|_| exact_pool::note_identity_narrowed_scan(&scan.detail.labels))
+                .unwrap_or_else(|| node_population_ids(graph, &scan.detail));
             Ok((
                 exact_pool::node_window(ctx, &ids, scan, limit, filters)?,
                 false,
