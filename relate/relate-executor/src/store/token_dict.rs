@@ -13,11 +13,7 @@ use std::sync::{Arc, OnceLock};
 
 use dashmap::DashMap;
 
-/// First segment holds `1 << FIRST_BITS` ids; segment `k` holds twice
-/// segment `k - 1`.
-const FIRST_BITS: u32 = 6;
-/// Segments needed to cover the whole `u32` id space.
-const SEGMENTS: usize = 27;
+use super::segmented::{locate, segment_len, SEGMENTS};
 
 /// A typed id of one dictionary: `raw` round-trips through the id space the
 /// dictionary mints.
@@ -74,16 +70,6 @@ impl<K> Default for TokenDict<K> {
     }
 }
 
-/// `(segment, offset)` of `id`: segment `k` starts at `(1 << (FIRST_BITS +
-/// k)) - (1 << FIRST_BITS)`.
-#[inline]
-fn locate(id: u32) -> (usize, usize) {
-    let shifted = u64::from(id) + (1 << FIRST_BITS);
-    let top = 63 - shifted.leading_zeros();
-    let seg = (top - FIRST_BITS) as usize;
-    (seg, (shifted - (1u64 << top)) as usize)
-}
-
 impl<K: DictId> TokenDict<K> {
     pub(crate) fn len(&self) -> usize {
         self.next_id.load(Ordering::Acquire) as usize
@@ -111,11 +97,8 @@ impl<K: DictId> TokenDict<K> {
                 // Publish id→string before the id is reachable via `to_id`,
                 // so a `get(id)` that sees the id always finds the string.
                 let (seg, off) = locate(id);
-                let segment = self.segments[seg].get_or_init(|| {
-                    (0..(1usize << (FIRST_BITS as usize + seg)))
-                        .map(|_| OnceLock::new())
-                        .collect()
-                });
+                let segment = self.segments[seg]
+                    .get_or_init(|| (0..segment_len(seg)).map(|_| OnceLock::new()).collect());
                 segment[off]
                     .set(arc)
                     .expect("a dictionary slot is written once");
