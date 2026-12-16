@@ -479,25 +479,55 @@ impl PendingPattern {
         relate_ir::path_pattern_vars(&self.path).any(|var| var.with_str(|text| bound(text)))
             || self.inline_refs.iter().any(|var| bound(var.as_str()))
     }
+
+    /// Whether `peer` binds an endpoint variable of this `shortestPath()` /
+    /// `allShortestPaths()` pattern that is not yet bound. Waiting for such
+    /// non-shortest peers ensures comma-separated endpoint patterns (e.g.
+    /// `MATCH (a:Person {id: 1}), (b:Person {id: 2}), p = shortestPath((a)-[:KNOWS*]-(b))`)
+    /// bind both endpoints before the shortest-path search runs — preserving
+    /// point-to-point search and preventing premature 51N23
+    /// `ShortestPathCommonEndNodes` rejections on pairs the peer pattern would
+    /// have excluded.
+    fn endpoint_needs_peer(&self, peer_vars: &HashSet<String>, bound: Bound<'_>) -> bool {
+        let Some((start, end)) = self
+            .path
+            .boundary_nodes()
+            .or_else(|| self.path.nodes.first().zip(self.path.nodes.last()))
+        else {
+            return false;
+        };
+        [start.variable.as_ref(), end.variable.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|var| var.with_str(|name| !bound(name) && peer_vars.contains(name)))
+    }
+
+    fn shares_unbound_var(&self, other: &PendingPattern, bound: Bound<'_>) -> bool {
+        self.own_vars
+            .iter()
+            .any(|v| !bound(v) && other.own_vars.contains(v))
+    }
+
+    fn waits_for_peer(&self, peer: &PendingPattern, bound: Bound<'_>) -> bool {
+        inline_refs_need_peer(&self.inline_refs, &self.own_vars, &peer.own_vars, bound)
+            || (self.path.is_shortest_path_function
+                && !peer.path.is_shortest_path_function
+                && self.endpoint_needs_peer(&peer.own_vars, bound))
+    }
 }
 
-/// Indices in `pending` whose inline predicates do not depend on an unbound
-/// variable introduced by another pending pattern. Falls back to every pending
-/// index only on a cyclic cross-pattern inline reference (invalid Cypher; the
-/// executor reports `UndefinedVariable`).
+/// Indices in `pending` that are ready to be scheduled next: neither their
+/// inline predicates nor (for selective path patterns) their unbound endpoints
+/// depend on another pending peer pattern. Falls back to every pending index
+/// only on a cyclic cross-pattern reference.
 fn ready_pending_indices(pending: &[PendingPattern], bound: Bound<'_>) -> Vec<usize> {
     let ready: Vec<usize> = (0..pending.len())
         .filter(|&i| {
             let item = &pending[i];
-            !pending.iter().enumerate().any(|(j, peer)| {
-                j != i
-                    && inline_refs_need_peer(
-                        &item.inline_refs,
-                        &item.own_vars,
-                        &peer.own_vars,
-                        bound,
-                    )
-            })
+            !pending
+                .iter()
+                .enumerate()
+                .any(|(j, peer)| j != i && item.waits_for_peer(peer, bound))
         })
         .collect();
     if ready.is_empty() {
@@ -557,10 +587,28 @@ pub(crate) fn order_patterns(
                 .filter(|&idx| pending[idx].touches(&bound_view))
                 .collect()
         };
-        let candidates = if connected.is_empty() {
-            &ready
+        // Also admit ready "far-end anchor" peers — patterns that do not yet
+        // touch `bound`, but share an unbound variable with at least one
+        // pattern in `connected` (e.g. `(b:Person {id: 2})` or
+        // `(b:Person WHERE b.id = 2)` beside a QPP, path-mode, or var-length
+        // expansion). Pricing them alongside `connected` lets the cost model
+        // bind a selective far endpoint before an expensive expansion, while
+        // keeping unselective scans behind cheap fixed-hop extensions and
+        // excluding unrelated disconnected components.
+        let candidates: Vec<usize> = if connected.is_empty() {
+            ready
         } else {
-            &connected
+            let mut cands = connected.clone();
+            for &idx in &ready {
+                if !connected.contains(&idx)
+                    && connected
+                        .iter()
+                        .any(|&c_idx| pending[idx].shares_unbound_var(&pending[c_idx], &bound_view))
+                {
+                    cands.push(idx);
+                }
+            }
+            cands
         };
         let (index, (reversed, _)) = candidates
             .iter()
