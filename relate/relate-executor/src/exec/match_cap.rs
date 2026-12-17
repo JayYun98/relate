@@ -169,7 +169,14 @@ pub(crate) fn distinct_limit_cap<'a>(
     let Some(s) = return_with_suffix(clause) else {
         return Ok(None);
     };
-    if !s.distinct || !s.one_row_per_match() || !s.order.is_empty() || s.skip.is_some() {
+    // The cap samples keys before projection. Re-evaluating a volatile
+    // key could collapse two distinct samples into one output row.
+    if !s.distinct
+        || !s.one_row_per_match()
+        || !s.order.is_empty()
+        || s.skip.is_some()
+        || !s.items.iter().all(|p| crate::eval::row_stable(&p.expr))
+    {
         return Ok(None);
     }
     let Some(want) = s.skip_limit_want(graph, params)? else {
@@ -537,4 +544,30 @@ pub(crate) fn match_limit_cap<'a>(
         return Ok(Some(MatchCap::Plain(p)));
     }
     Ok(distinct_limit_cap(suffix, graph, params)?.map(MatchCap::Distinct))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::test_support::clauses_of;
+    use crate::graph::Graph;
+
+    #[test]
+    fn distinct_limit_only_counts_stable_keys() {
+        let g = Graph::default();
+        let view = ExecGraph::read(&g);
+        let eligible = |key: &str| {
+            let clauses = clauses_of(&format!(
+                "MATCH (n:D) WITH DISTINCT {key} AS k LIMIT 2 RETURN k"
+            ));
+            distinct_limit_cap(&clauses[1..], &view, &BTreeMap::new())
+                .unwrap()
+                .is_some()
+        };
+        assert!(eligible("n.i"));
+        assert!(!eligible(
+            "CASE WHEN n.i = 127 THEN true ELSE rand() < 0.5 END"
+        ));
+        assert!(!eligible("randomUUID()"));
+    }
 }
