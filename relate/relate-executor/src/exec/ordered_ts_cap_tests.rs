@@ -337,3 +337,24 @@ fn order_by_rel_ts_desc_limit_with_float_and_mixed_keys_matches_full_sort() {
         vec![vec![Value::Int(80)]]
     );
 }
+
+#[test]
+fn order_by_rel_ts_declines_a_rebound_relationship() {
+    let g = Graph::default();
+    super::test_support::exec_autocommit(
+        &g,
+        "CREATE (a:A)-[:R {ts:10}]->(:B {ts:1}), (a)-[:R {ts:2}]->(:B {ts:9})",
+    )
+    .unwrap();
+    for pattern in ["(a:A)-[r:R]->(b)", "(b)<-[r:R]-(a:A)"] {
+        for expr in ["b", "{ts:b.ts}"] {
+            let q = format!("MATCH {pattern} WITH {expr} AS r ORDER BY r.ts DESC");
+            let full = ts_col(&exec_cypher(&g, &format!("{q} RETURN r.ts")));
+            assert_eq!(full, [9, 1]);
+            for (i, expected) in full.iter().enumerate() {
+                let page = exec_cypher(&g, &format!("{q} SKIP {i} LIMIT 1 RETURN r.ts"));
+                assert_eq!(ts_col(&page), [*expected]);
+            }
+        }
+    }
+}

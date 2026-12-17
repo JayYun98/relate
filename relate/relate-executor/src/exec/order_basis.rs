@@ -84,7 +84,7 @@ pub(crate) fn order_basis_of(
 
 /// Whether `name` is rebound by a projection item to something other than a
 /// pass-through of the same incoming variable.
-fn is_shadowed(name: &str, items: &[Projection]) -> bool {
+pub(super) fn is_shadowed(name: &str, items: &[Projection]) -> bool {
     items.iter().enumerate().any(|(index, item)| {
         let out = item.output_name(index);
         out == name && !matches!(&item.expr, Expr::Variable(var) if var.with_str(|v| v == out))

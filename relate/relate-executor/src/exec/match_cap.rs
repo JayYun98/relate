@@ -261,7 +261,9 @@ pub(crate) fn order_rel_ts_desc_var<'a>(
         return None;
     }
     if let Some(v) = rel_var_of_ts(&item.expr) {
-        return Some(v);
+        return v
+            .with_str(|name| !super::order_basis::is_shadowed(name, items))
+            .then_some(v);
     }
     if let Expr::Variable(name) = &item.expr {
         for (i, p) in items.iter().enumerate() {
