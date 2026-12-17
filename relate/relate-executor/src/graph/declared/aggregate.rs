@@ -14,7 +14,17 @@
 use relate_core::{NodeId, Result, Value};
 
 use super::order::{order_key, Extremum, OrderKey};
+use super::ordered_walk::{OrderedWalkStart, WalkOutcome};
 use crate::graph::*;
+
+/// Result of inspecting one bucket's live ids for an extremum read.
+enum BucketAnswer {
+    /// First live value in the bucket matched the index's key variant.
+    Value(Value),
+    /// A live value under this key did not match the index's key variant
+    /// (e.g. a Float under an Int key): decline to the scan.
+    Disqualifies,
+}
 
 impl Graph {
     /// The smallest or largest value of `(label, key)` at `ts`, read from
@@ -30,41 +40,52 @@ impl Graph {
         extremum: Extremum,
         ts: u64,
     ) -> Option<Value> {
-        let pair = self.ordered_posted_pair(label, key)?;
-        let pairs = &self.indexes.range_pairs;
-        let mut at: Option<OrderKey> = None;
-        loop {
-            // The guard is held for the step only, never across node
-            // reads: the key and the ids are copied out under it, the
-            // walk runs outside it.
-            let (k, ids): (OrderKey, Vec<NodeId>) = {
-                let st = pairs.get(&pair)?;
-                // No key left to step to: no live id holds a value — the
-                // index's own answer is `null`, never a decline.
-                let Some((k, postings)) = st.step_from(at.as_ref(), extremum) else {
-                    return Some(Value::Null);
-                };
-                (k.clone(), postings.copy_ids())
-            };
-            // The first live value still posting under this key — the
-            // walk's one spelling, no mutable beside the loop.
-            match ids.iter().find_map(|&id| {
-                self.labeled_prop_at(id, pair, ts, |v| order_key(v).as_ref() == Some(&k))
-            }) {
-                Some(v) => {
-                    // The index ends in one Int or one String key variant
-                    // (`answers_extremum`), so the key's variant decides
-                    // which value types answer: a Float under an Int key
-                    // is the scan's to give.
-                    return match (&k, &v) {
-                        (OrderKey::Int(_), Value::Int(_))
-                        | (OrderKey::String(_), Value::String(_)) => Some(v),
-                        _ => None,
-                    };
-                }
-                // Every id under this key is stale: step to the neighbor.
-                None => at = Some(k),
-            }
+        self.range_extremum_in_window_at(
+            label,
+            key,
+            extremum,
+            &OrderedWalkStart::Open,
+            &OrderedWalkStart::Open,
+            ts,
+        )
+    }
+
+    /// Bounded twin of [`Self::range_extremum_at`] (REL8-3766 / GitHub #2109):
+    /// reads the first live key from the `lower` (`Extremum::Min`) or `upper`
+    /// (`Extremum::Max`) end of `[lower, upper]` in O(log N + stale), stopping
+    /// with `Some(Value::Null)` as soon as stepping crosses the opposite bound.
+    /// Declines (`None`) when either bound's value family does not match the
+    /// index's single-variant key family (`Int` or `String`).
+    pub(crate) fn range_extremum_in_window_at(
+        &self,
+        label: &str,
+        key: &str,
+        extremum: Extremum,
+        lower: &OrderedWalkStart,
+        upper: &OrderedWalkStart,
+        ts: u64,
+    ) -> Option<Value> {
+        let mut walk =
+            self.ordered_posted_walk_in_window(label, key, extremum, ts, lower, upper)?;
+        let pair = walk.pair();
+        match self.advance_ordered_walk(&mut walk, |k, ids| {
+            ids.iter().find_map(|&id| {
+                let v = self.labeled_prop_at(id, pair, ts, |v| order_key(v).as_ref() == Some(k))?;
+                // The index ends in one Int or one String key variant
+                // (`answers_extremum`), so the key's variant decides which
+                // value types answer: a Float under an Int key is the scan's
+                // to give.
+                Some(match (k, &v) {
+                    (OrderKey::Int(_), Value::Int(_)) | (OrderKey::String(_), Value::String(_)) => {
+                        BucketAnswer::Value(v)
+                    }
+                    _ => BucketAnswer::Disqualifies,
+                })
+            })
+        }) {
+            WalkOutcome::Found(BucketAnswer::Value(value)) => Some(value),
+            WalkOutcome::Found(BucketAnswer::Disqualifies) | WalkOutcome::Gone => None,
+            WalkOutcome::Exhausted => Some(Value::Null),
         }
     }
 

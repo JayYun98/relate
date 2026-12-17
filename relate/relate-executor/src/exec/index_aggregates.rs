@@ -1,16 +1,22 @@
 //! ADR-0611: grouped and extremum aggregates over one labeled property,
 //! answered from the property's existing index postings instead of a label
-//! scan — `MATCH (n:L) RETURN n.p, count(*)` and `MATCH (n:L) RETURN
-//! min(n.p), max(n.p), count(n.p)`. Declared beside `index_aggregates_tests`.
+//! scan — `MATCH (n:L) RETURN n.p, count(*)`, `MATCH (n:L) RETURN min(n.p),
+//! max(n.p), count(n.p)`, and bounded range extrema `MATCH (n:L) WHERE ...
+//! RETURN min(n.p), max(n.p)` (REL8-3766). Declared beside
+//! `index_aggregates_tests`.
 //!
-//! [`recognize`] decides the shape in two rungs — [`grouped_shape`], then
-//! [`folds_shape`] (every decline is `None`, the scan answers); the
-//! answerers read the graph's posting reads (`range_extremum_at`,
+//! [`recognize`] decides the shape in one three-rung ladder — unfiltered
+//! [`grouped_shape`], unfiltered [`folds_shape`], and bounded range extrema
+//! over a pure conjunctive interval on `n.p` (every decline is `None`, the
+//! scan answers); the answerers read the graph's posting reads
+//! (`range_extremum_at`, `range_extremum_in_window_at`,
 //! `for_each_posted_value_at`), which check every posted id against the
 //! statement's snapshot and never build a pair, and fold into the shared
 //! charged group table. The eligibility gate (view exactness, one unbound
 //! seed row) is the ladder's — [`stats_short_circuit`](super::stats_short_circuit)
 //! checks it once before any rung runs.
+
+use std::collections::BTreeMap;
 
 use relate_core::{Result, Value};
 use relate_ir::{Clause, Expr, OrderItem, Projection};
@@ -18,19 +24,68 @@ use relate_names::SmallName;
 
 use crate::ctx::ExecCtx;
 use crate::eval::key_of;
-use crate::graph::{Extremum, PropFold};
+use crate::graph::{Extremum, OrderedWalkStart, PropFold};
 use crate::overlay::RetainedTotal;
 use crate::row::Row;
 
 use super::order::order_on_columns;
 use super::project::return_result;
+use super::pushdown::{and_conjuncts, parse_property_bound, BoundSide};
 use super::scope::{projection_names, Scope};
 use super::shortcut_common::{
-    finish_grouped_rows, grouped_row, is_node_count, match_return_pattern, single_label_node,
-    CountedGroups, GroupedPage,
+    finish_grouped_rows, grouped_row, is_node_count, match_return_pattern_with_where,
+    single_label_node_with_where, CountedGroups, GroupedPage,
 };
 use super::QueryResult;
 use crate::exec::catalog::count_value;
+
+/// A validated `[lower, upper]` range window whose closed ends agree on one
+/// single-variant extremum key family (`Int` or `String`).
+pub(super) struct RangeWindow {
+    lower: OrderedWalkStart,
+    upper: OrderedWalkStart,
+}
+
+impl RangeWindow {
+    /// Parse a non-empty slice of conjunctive predicates whose EVERY conjunct
+    /// bounds `(var, key)` against an `Int` or `String` literal/parameter via
+    /// `<`, `<=`, `>`, `>=`, or `=`. Returns `None` if any conjunct is outside
+    /// that vocabulary or if lower and upper bounds mix value families.
+    fn from_conjuncts(
+        var: &SmallName,
+        key: &SmallName,
+        conjuncts: &[&Expr],
+        params: &BTreeMap<String, Value>,
+    ) -> Option<Self> {
+        if conjuncts.is_empty() {
+            return None;
+        }
+        let mut lower = OrderedWalkStart::Open;
+        let mut upper = OrderedWalkStart::Open;
+        for conjunct in conjuncts {
+            let (side, bound) = parse_property_bound(conjunct, var, key, params)?;
+            match side {
+                BoundSide::Lower => lower = lower.tighter(bound, Extremum::Min)?,
+                BoundSide::Upper => upper = upper.tighter(bound, Extremum::Max)?,
+                BoundSide::Both => {
+                    lower = lower.tighter(bound.clone(), Extremum::Min)?;
+                    upper = upper.tighter(bound, Extremum::Max)?;
+                }
+            }
+        }
+        if !lower.same_family(&upper) {
+            return None;
+        }
+        Some(RangeWindow { lower, upper })
+    }
+}
+
+/// One bounded extremum ask (`min` or `max`) and the output column it lands in.
+/// `Count` is unrepresentable here by construction.
+pub(super) struct BoundedFoldItem {
+    extremum: Extremum,
+    name: String,
+}
 
 /// A recognized statement over `(label, key)` — the node variable is
 /// resolved away: every item reads it only through `n.key`.
@@ -43,8 +98,14 @@ pub(super) enum Shape<'a> {
         count_at: usize,
         page: GroupedPage<'a>,
     },
-    /// Only `min`/`max`/`count` of `n.key`: one row.
-    Folds { folds: Vec<FoldItem> },
+    /// Unfiltered `min`/`max`/`count` of `n.key`: one row.
+    Folds(Vec<FoldItem>),
+    /// Windowed `min`/`max` of `n.key` over a pure range interval: one row
+    /// (REL8-3766 / GitHub #2109).
+    BoundedExtrema {
+        extrema: Vec<BoundedFoldItem>,
+        window: RangeWindow,
+    },
 }
 
 /// One fold ask and the output column it lands in — the pairing the
@@ -156,13 +217,19 @@ fn folds_shape<'a>(
 }
 
 /// Recognize the shape: exactly `[Match, Return]` (the `MATCH` half is
-/// [`match_return_pattern`]); the MATCH is the plain one-node single-label
-/// pattern ([`single_label_node`]) with a bound variable; the RETURN has
-/// no DISTINCT or explicit grouping and is either `n.p` beside one node
-/// count ([`grouped_shape`]), or only `min(n.p)`/`max(n.p)`/`count(n.p)`
-/// over one property with no ordering or paging ([`folds_shape`]).
-pub(super) fn recognize(clauses: &[Clause]) -> Option<Recognized<'_>> {
-    let pattern = match_return_pattern(clauses)?;
+/// [`match_return_pattern_with_where`]); the MATCH is the plain one-node
+/// single-label pattern ([`single_label_node_with_where`]) with a bound
+/// variable; the RETURN has no DISTINCT or explicit grouping and is:
+/// - unfiltered `n.p` beside one node count ([`grouped_shape`]),
+/// - unfiltered `min(n.p)`/`max(n.p)`/`count(n.p)` over one property with no
+///   ordering or paging ([`folds_shape`]), or
+/// - `min(n.p)`/`max(n.p)` over a pure conjunctive range window on `n.p`
+///   (clause and/or inline `WHERE`, REL8-3766 / GitHub #2109).
+pub(super) fn recognize<'a>(
+    clauses: &'a [Clause],
+    params: &BTreeMap<String, Value>,
+) -> Option<Recognized<'a>> {
+    let (pattern, clause_where) = match_return_pattern_with_where(clauses)?;
     let Clause::Return {
         distinct: false,
         group_by: None,
@@ -174,23 +241,41 @@ pub(super) fn recognize(clauses: &[Clause]) -> Option<Recognized<'_>> {
     else {
         return None;
     };
-    let (var, label) = single_label_node(pattern)?;
-    if let Some((count_at, key, page)) =
-        grouped_shape(var, items, order, skip.as_ref(), limit.as_ref())
-    {
-        return Some(Recognized {
-            label,
-            key,
-            items,
-            shape: Shape::Grouped { count_at, page },
-        });
+    let (var, label, inline_where) = single_label_node_with_where(pattern)?;
+    let mut conjuncts = Vec::new();
+    for expr in [clause_where, inline_where].into_iter().flatten() {
+        and_conjuncts(expr, &mut conjuncts);
     }
-    let (key, folds) = folds_shape(var, items, order, skip.as_ref(), limit.as_ref())?;
+    let grouped = conjuncts
+        .is_empty()
+        .then(|| grouped_shape(var, items, order, skip.as_ref(), limit.as_ref()))
+        .flatten();
+    let (key, shape) = if let Some((count_at, key, page)) = grouped {
+        (key, Shape::Grouped { count_at, page })
+    } else {
+        let (key, folds) = folds_shape(var, items, order, skip.as_ref(), limit.as_ref())?;
+        let shape = if conjuncts.is_empty() {
+            Shape::Folds(folds)
+        } else {
+            let extrema = folds
+                .into_iter()
+                .map(|item| {
+                    Some(BoundedFoldItem {
+                        extremum: item.fold.extremum()?,
+                        name: item.name,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let window = RangeWindow::from_conjuncts(var, key, &conjuncts, params)?;
+            Shape::BoundedExtrema { extrema, window }
+        };
+        (key, shape)
+    };
     Some(Recognized {
         label,
         key,
         items,
-        shape: Shape::Folds { folds },
+        shape,
     })
 }
 
@@ -211,27 +296,23 @@ pub(super) fn index_aggregates_result(
         key,
         items,
         shape,
-    }) = recognize(clauses)
+    }) = recognize(clauses, ctx.params)
     else {
         return Ok(None);
     };
     let (label, key) = (label.to_string(), key.to_string());
     let ts = graph.snapshot_ts();
-    // The shape's reads, before any emission: the fold row, or the
-    // grouped rows with their page.
-    let read = match shape {
-        Shape::Folds { folds } => {
-            let Some(row) = fold_values(ctx, &label, &key, ts, folds)? else {
-                return Ok(None);
-            };
-            Read::Folds(row)
+    // The shape's reads, before any emission: the one-row fold/extremum
+    // answer, or the grouped rows with their page.
+    let Some(read) = (match shape {
+        Shape::Folds(folds) => fold_values(ctx, &label, &key, ts, folds)?.map(Read::Row),
+        Shape::BoundedExtrema { extrema, window } => {
+            bounded_extrema_values(ctx, &label, &key, ts, extrema, &window).map(Read::Row)
         }
-        Shape::Grouped { count_at, page } => {
-            let Some(rows) = group_values(ctx, &label, &key, ts, items, count_at)? else {
-                return Ok(None);
-            };
-            Read::Grouped { rows, page }
-        }
+        Shape::Grouped { count_at, page } => group_values(ctx, &label, &key, ts, items, count_at)?
+            .map(|rows| Read::Grouped { rows, page }),
+    }) else {
+        return Ok(None);
     };
     // The one exactness-window close, after every read and before any
     // emission: the index reads ran at the statement's `ts` under the
@@ -242,7 +323,7 @@ pub(super) fn index_aggregates_result(
         return Ok(None);
     }
     match read {
-        Read::Folds(row) => {
+        Read::Row(row) => {
             let mut rows: Vec<Row> = vec![row];
             let result = return_result(graph, items, clauses, &mut rows, scope)?;
             Ok(Some(result))
@@ -257,14 +338,48 @@ pub(super) fn index_aggregates_result(
 /// What a recognized shape read, before the exactness window closes and
 /// the emission runs.
 enum Read<'a> {
-    /// One row: each fold's value in its own named column — the
-    /// `FoldItem` pairing, never a second aligned vec.
-    Folds(Row),
+    /// One row: each fold or bounded-extremum answer in its named column.
+    Row(Row),
     /// The grouped rows and the statement's own paging.
     Grouped {
         rows: Vec<Row>,
         page: GroupedPage<'a>,
     },
+}
+
+/// Shared one-row folder: insert each resolved `(name, value)` pair into a
+/// single [`Row`], declining the whole row on the first `None`.
+fn collect_fold_row(pairs: impl IntoIterator<Item = (String, Option<Value>)>) -> Option<Row> {
+    let mut row = Row::new();
+    for (name, value) in pairs {
+        row.insert(name, value?);
+    }
+    Some(row)
+}
+
+/// The bounded-extrema statement's one row — each `min`/`max` read from its
+/// end of `window`, declining the whole row if any extremum cannot be answered
+/// from the declared range index.
+fn bounded_extrema_values(
+    ctx: ExecCtx<'_>,
+    label: &str,
+    key: &str,
+    ts: u64,
+    extrema: Vec<BoundedFoldItem>,
+    window: &RangeWindow,
+) -> Option<Row> {
+    let base = ctx.graph.base();
+    collect_fold_row(extrema.into_iter().map(|item| {
+        let value = base.range_extremum_in_window_at(
+            label,
+            key,
+            item.extremum,
+            &window.lower,
+            &window.upper,
+            ts,
+        );
+        (item.name, value)
+    }))
 }
 
 /// The fold statement's one row — each fold's value inserted under its
@@ -279,7 +394,6 @@ fn fold_values(
     folds: Vec<FoldItem>,
 ) -> Result<Option<Row>> {
     let base = ctx.graph.base();
-    let mut row = Row::new();
     // ADR-0665 A/B (measured ordering): behind the declared postings, the
     // attached store's columnar fold — pre-built at attach, one pass over
     // the column — serves the shape no declared pair covers; its decline
@@ -294,33 +408,34 @@ fn fold_values(
         // The seam's acceptance protocol validated the answer (aligned,
         // one entry per ask) — a decline is the whole arm's.
         if let Some(values) = base.prop_store_folds(&labels, key, &wants, ts) {
-            for (item, value) in folds.iter().zip(values) {
-                row.insert(item.name.clone(), value);
-            }
-            return Ok(Some(row));
+            return Ok(collect_fold_row(
+                folds
+                    .into_iter()
+                    .zip(values)
+                    .map(|(item, value)| (item.name, Some(value))),
+            ));
         }
     }
-    for item in folds {
-        let value = match item.fold {
-            PropFold::Min => base.range_extremum_at(label, key, Extremum::Min, ts),
-            PropFold::Max => base.range_extremum_at(label, key, Extremum::Max, ts),
-            PropFold::Count => {
-                let mut count = 0u64;
-                // The walk's decline is the fold's decline — a swallowed
-                // `Ok(None)` would answer a silent zero.
-                base.for_each_posted_value_at(label, key, ts, |_| {
-                    count += 1;
-                    Ok(())
-                })?
-                .map(|()| count_value(count))
-            }
-        };
-        let Some(value) = value else {
-            return Ok(None);
-        };
-        row.insert(item.name, value);
-    }
-    Ok(Some(row))
+    let pairs: Vec<(String, Option<Value>)> = folds
+        .into_iter()
+        .map(|item| {
+            let value = match item.fold.extremum() {
+                Some(extremum) => base.range_extremum_at(label, key, extremum, ts),
+                None => {
+                    let mut count = 0u64;
+                    // The walk's decline is the fold's decline — a swallowed
+                    // `Ok(None)` would answer a silent zero.
+                    base.for_each_posted_value_at(label, key, ts, |_| {
+                        count += 1;
+                        Ok(())
+                    })?
+                    .map(|()| count_value(count))
+                }
+            };
+            Ok((item.name, value))
+        })
+        .collect::<Result<_>>()?;
+    Ok(collect_fold_row(pairs))
 }
 
 /// One row per distinct value of `key` (the first-seen representation, as

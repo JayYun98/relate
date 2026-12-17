@@ -208,10 +208,7 @@ impl RangeIndex {
     /// index qualifies (its answer is no value).
     pub(super) fn answers_extremum(&self) -> bool {
         let one_variant = match (self.order.first_key_value(), self.order.last_key_value()) {
-            (Some((lo, _)), Some((hi, _))) => matches!(
-                (lo, hi),
-                (OrderKey::Int(_), OrderKey::Int(_)) | (OrderKey::String(_), OrderKey::String(_))
-            ),
+            (Some((lo, _)), Some((hi, _))) => lo.same_extremum_family(hi),
             // Both ends come from the one map, so an index has either
             // both or neither; the mixed arms are unreachable but named,
             // not silently permissive.
@@ -229,24 +226,7 @@ impl RangeIndex {
     pub(super) fn cursor_matches_variant(&self, key: &OrderKey) -> bool {
         match self.order.first_key_value() {
             None => true,
-            Some((first, _)) => matches!(
-                (first, key),
-                (OrderKey::Int(_), OrderKey::Int(_)) | (OrderKey::String(_), OrderKey::String(_))
-            ),
-        }
-    }
-
-    /// The posting just past `from` toward `extremum`; the first (last)
-    /// one when `from` is `None`. Borrowed: the caller walks the bucket
-    /// under the same guard it stepped with — no bucket clone per step.
-    pub(super) fn step_from(
-        &self,
-        from: Option<&OrderKey>,
-        extremum: Extremum,
-    ) -> Option<(&OrderKey, &Postings)> {
-        match from {
-            None => self.step_from_bound(None, false, extremum),
-            Some(k) => self.step_from_bound(Some(k), false, extremum),
+            Some((first, _)) => first.same_extremum_family(key),
         }
     }
 
@@ -315,6 +295,17 @@ pub(in crate::graph) enum OrderKey {
     LocalDateTime(i64),
     DateTime(i64),
     Duration(i64, i64, i128),
+}
+
+impl OrderKey {
+    /// Whether `self` and `other` belong to the same single-variant
+    /// extremum-capable key family (`Int` or `String`).
+    pub(super) fn same_extremum_family(&self, other: &Self) -> bool {
+        matches!(
+            (self, other),
+            (OrderKey::Int(_), OrderKey::Int(_)) | (OrderKey::String(_), OrderKey::String(_))
+        )
+    }
 }
 
 #[cfg(test)]

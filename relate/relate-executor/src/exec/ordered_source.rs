@@ -7,16 +7,15 @@ use std::ops::ControlFlow;
 
 use relate_core::{NodeId, Result, Value};
 use relate_ir::{
-    key_of, orient, rejects_null_property, where_cannot_fail_over_vars, BinaryOp, Expr,
-    NodePattern, PathPattern,
+    rejects_null_property, where_cannot_fail_over_vars, Expr, NodePattern, PathPattern,
 };
 use relate_names::SmallName;
 
 use super::expr_safety::is_bare_node_scan_of;
 use super::order_basis::OrderBasis;
 use super::pattern_policies::RowFold;
-use super::pushdown::flatten_and_owned;
-use crate::graph::{Extremum, NodeScanRange, OrderedPostedWalk, OrderedWalkStart, WalkStep};
+use super::pushdown::{flatten_and_owned, parse_property_bound, BoundSide};
+use crate::graph::{Extremum, NodeScanRange, OrderedPostedWalk, OrderedWalkStart, WalkOutcome};
 use crate::overlay::ExecGraph;
 use crate::pattern_walk::{extract_id_bounds, IdBounds};
 use crate::row::Row;
@@ -91,28 +90,18 @@ fn ordered_property_cursor(
     }
     let mut best = OrderedWalkStart::Open;
     for conjunct in conjuncts {
-        let Expr::Binary { op, left, right } = conjunct else {
+        let Some((side, candidate)) = parse_property_bound(conjunct, var, key, params) else {
             continue;
         };
-        let Some((prop, bound, oriented_op)) = orient(|e| key_of(e, var), left, right, *op) else {
-            continue;
-        };
-        if prop != key {
+        let applies = matches!(
+            (direction, side),
+            (_, BoundSide::Both)
+                | (Extremum::Min, BoundSide::Lower)
+                | (Extremum::Max, BoundSide::Upper)
+        );
+        if !applies {
             continue;
         }
-        let inclusive = match (direction, oriented_op) {
-            (Extremum::Min, BinaryOp::Gt) | (Extremum::Max, BinaryOp::Lt) => false,
-            (Extremum::Min, BinaryOp::Gte) | (Extremum::Max, BinaryOp::Lte) | (_, BinaryOp::Eq) => {
-                true
-            }
-            _ => continue,
-        };
-        let Some(value) = bound.seek_value(params) else {
-            continue;
-        };
-        let Some(candidate) = OrderedWalkStart::from_bound(value, inclusive) else {
-            continue;
-        };
         let Some(merged) = best.tighter(candidate, direction) else {
             return OrderedWalkStart::Open;
         };
@@ -508,12 +497,12 @@ impl StartSource {
             StartSource::Ids(ids) if ids.is_empty() => Ok(None),
             StartSource::Ids(ids) => Ok(Some(std::mem::take(ids))),
             StartSource::Walk(walk) => match graph.base().next_ordered_bucket_at(walk) {
-                WalkStep::Bucket(bucket) => {
+                WalkOutcome::Found(bucket) => {
                     crate::ctx::count_node_reads(bucket.len() as u64);
                     Ok(Some(bucket))
                 }
-                WalkStep::Exhausted => Ok(None),
-                WalkStep::Gone => Err(relate_core::Error::internal(
+                WalkOutcome::Exhausted => Ok(None),
+                WalkOutcome::Gone => Err(relate_core::Error::internal(
                     "the range index an ordered walk was reading no longer exists",
                 )),
             },

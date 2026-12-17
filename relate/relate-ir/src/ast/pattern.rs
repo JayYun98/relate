@@ -14,7 +14,7 @@ use relate_names::{LabelId, NamedToken, PropKeyId, RelTypeId, SmallName};
 
 use super::label_expr::{DisjunctionArms, LabelExpr};
 use super::quantification::RelQuantification;
-use super::{Clause, Expr};
+use super::Expr;
 
 /// The entry of `name` in a [`NamedToken`] list (a pattern's labels, types
 /// or `prop_keys`); a name the list does not spell reads by name
@@ -289,39 +289,6 @@ impl PathPattern {
             variable: node.variable.as_ref()?,
             path_variable: self.variable.as_ref(),
             force_scan: node.force_scan,
-        })
-    }
-}
-
-/// A plain `MATCH` clause ([`Clause::plain_match`]): its patterns, and
-/// whether it carries `USING INDEX` / `USING JOIN` hints (a facet: the
-/// executor's recognizers ignore hints, the scan-order rewrite refuses them).
-#[derive(Debug, Clone, Copy)]
-pub struct PlainMatch<'a> {
-    pub patterns: &'a [PathPattern],
-    pub hinted: bool,
-}
-
-impl Clause {
-    /// The clause-level plain-`MATCH` gate: a non-optional `MATCH` in the
-    /// default relationship mode, no `WHERE`, no `SEARCH`. The pattern-level
-    /// gates stay with each caller.
-    pub fn plain_match(&self) -> Option<PlainMatch<'_>> {
-        let Clause::Match {
-            optional: false,
-            match_mode: MatchMode::DifferentRelationships,
-            patterns,
-            where_clause: None,
-            search: None,
-            using_index,
-            using_join,
-        } = self
-        else {
-            return None;
-        };
-        Some(PlainMatch {
-            patterns,
-            hinted: !using_index.is_empty() || !using_join.is_empty(),
         })
     }
 }
