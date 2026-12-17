@@ -12,8 +12,8 @@
 /// `None`. The caller collects the query term once (`a`) and scans many
 /// candidates; the length gap rejects a candidate before anything is
 /// allocated for it, so an oversized query term costs one pass per candidate
-/// and no matrix. Cost is otherwise O(|a| * |b|) worst case, cut short by the
-/// per-row minimum.
+/// and no matrix. Only positions within the edit budget of the
+/// diagonal can contribute, so each row visits at most 2 * max + 1 cells.
 pub(crate) fn bounded_distance(a: &[char], b: &str, max: u8) -> Option<u8> {
     let max = usize::from(max);
     if a.len().abs_diff(b.chars().count()) > max {
@@ -27,7 +27,17 @@ pub(crate) fn bounded_distance(a: &[char], b: &str, max: u8) -> Option<u8> {
     for i in 1..=a.len() {
         current[0] = i;
         let mut row_min = current[0];
-        for j in 1..=b.len() {
+        let lo = i.saturating_sub(max).max(1);
+        let hi = (i + max).min(b.len());
+        // The rolling rows contain old values outside their active band.
+        // Guard both neighbors; transpositions stay on the same diagonal.
+        if lo > 1 {
+            current[lo - 1] = max + 1;
+        }
+        if hi < b.len() {
+            current[hi + 1] = max + 1;
+        }
+        for j in lo..=hi {
             let cost = usize::from(a[i - 1] != b[j - 1]);
             let mut best = (previous[j] + 1)
                 .min(current[j - 1] + 1)
@@ -98,5 +108,32 @@ mod tests {
     fn an_oversized_term_is_rejected_by_the_length_gap_alone() {
         // No matrix is built: the gap check answers before any allocation.
         assert_eq!(d(&"a".repeat(200_000), "lamp", 2), None);
+    }
+}
+
+#[test]
+fn band_matches_full_matrix_on_short_unicode_strings() {
+    let mut words = vec![String::new()];
+    for _ in 0..5 {
+        let more: Vec<_> = words
+            .iter()
+            .flat_map(|s| [format!("{s}a"), format!("{s}語")])
+            .collect();
+        words.extend(more);
+        words.sort();
+        words.dedup();
+    }
+    for a in &words {
+        let chars: Vec<_> = a.chars().collect();
+        for b in &words {
+            let full = bounded_distance(&chars, b, 10).unwrap();
+            for k in 0..=2 {
+                assert_eq!(
+                    bounded_distance(&chars, b, k),
+                    (full <= k).then_some(full),
+                    "{a:?} {b:?} k={k}"
+                );
+            }
+        }
     }
 }
