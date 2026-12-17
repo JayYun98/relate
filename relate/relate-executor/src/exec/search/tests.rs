@@ -217,3 +217,26 @@ fn a_pre_bound_limit_zero_window_answers_before_the_index_is_read() {
 fn a_direct_limit_zero_window_answers_before_the_index_is_read() {
     assert_limit_zero_answers_before_index_read("MATCH ()-[r:KNOWS]->()");
 }
+
+#[test]
+fn a_bound_fulltext_hit_needs_one_scan_even_when_ranked_last() {
+    let g = Graph::default();
+    exec_autocommit(&g, "UNWIND range(1,64) AS i CREATE (:Doc {i:i,t:'common'})").unwrap();
+    exec_autocommit(&g, "CREATE FULLTEXT INDEX ft FOR (n:Doc) ON EACH [n.t]").unwrap();
+    let prefix =
+        "MATCH (n:Doc {i:64}) WITH n MATCH (n:Doc) SEARCH n IN (FULLTEXT INDEX ft FOR 'common'";
+    let query = format!("{prefix} LIMIT 1) SCORE AS s RETURN n.i,s");
+    let oracle=exec_cypher(&g,"MATCH (n:Doc) SEARCH n IN (FULLTEXT INDEX ft FOR 'common' LIMIT 64) SCORE AS s RETURN n.i,s ORDER BY n.i DESC LIMIT 1");
+    assert_eq!(exec_cypher(&g, &query).rows, oracle.rows);
+    let reads: u64 = profiled(&g, &query)
+        .iter()
+        .map(|r| r.fulltext_scan.postings_read)
+        .sum();
+    assert_eq!(reads, 64);
+    assert!(exec_cypher(
+        &g,
+        &format!("{prefix} WHERE id(n) IN [0] LIMIT 1) RETURN n.i")
+    )
+    .rows
+    .is_empty());
+}

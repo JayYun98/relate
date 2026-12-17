@@ -119,6 +119,7 @@ pub(crate) fn index_candidates(
     index: &SearchIndexSpec,
     query: &str,
     window: usize,
+    bound: Option<i64>,
 ) -> Result<(EntityKind, Vec<(Value, f64)>)> {
     let ExecCtx { graph, params, .. } = ctx;
     // The per-row `WITH ANALYZER` expression; an absent slot — or a NULL
@@ -140,8 +141,11 @@ pub(crate) fn index_candidates(
     // vector scan gives its filters. The preparation returns the entity
     // kind with the prepared predicates — the one derivation — and the
     // survivor materialization below uses that returned kind.
-    let (kind, prepared) =
+    let (kind, mut prepared) =
         prepare_search_filters(&index.filters, &scan.detail, graph, input, params)?;
+    if let Some(id) = bound {
+        prepared.push(PreparedSearchFilter::Ids { ids: [id].into() });
+    }
     let candidates = ranked_candidates(
         graph,
         kind,

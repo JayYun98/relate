@@ -54,6 +54,20 @@ pub(super) fn grow_candidates(
     if window.satisfied(0) {
         return Ok(());
     }
+    // Restrict only a standalone source, never a COMBINE input: its
+    // unfiltered rank contributes to the fused score.
+    let bound = match &search.spec {
+        relate_ir::SearchSpec::Index(index)
+            if matches!(index.kind, relate_ir::SearchKind::Fulltext) =>
+        {
+            input.get_name(&search.binding_var).and_then(|v| match v {
+                Value::Node(n) => Some(n.id),
+                Value::Relationship(r) => Some(r.id),
+                _ => None,
+            })
+        }
+        _ => None,
+    };
     let mut extra = 0usize;
     let mut processed = 0usize;
     while let Some(mut fetched) = search_spec_candidates(
@@ -61,7 +75,7 @@ pub(super) fn grow_candidates(
         input,
         &search.spec,
         window,
-        Growth::Widen(extra),
+        bound.map_or(Growth::Widen(extra), Growth::Bound),
         &search.binding_var,
     )? {
         check_binding_kind(binding_kind, fetched.kind)?;

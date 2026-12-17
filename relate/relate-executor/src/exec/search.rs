@@ -148,13 +148,15 @@ pub(super) enum Growth {
     /// The growth loops' demand: widen the index fetch by this many
     /// entries past the window.
     Widen(usize),
+    /// A standalone fulltext source testing one already bound entity.
+    Bound(i64),
 }
 
 impl Growth {
     /// The extra-candidate budget this demand adds to an index fetch.
     fn extra_candidates(self) -> usize {
         match self {
-            Growth::Fixed => 0,
+            Growth::Fixed | Growth::Bound(_) => 0,
             Growth::Widen(extra) => extra,
         }
     }
@@ -176,14 +178,9 @@ fn search_spec_candidates(
     binding_var: &SmallName,
 ) -> Result<Option<SpecCandidates>> {
     match spec {
-        SearchSpec::Index(index) => search_index_candidates(
-            env,
-            input,
-            index,
-            window,
-            growth.extra_candidates(),
-            binding_var,
-        ),
+        SearchSpec::Index(index) => {
+            search_index_candidates(env, input, index, window, growth, binding_var)
+        }
         // A combined specification's fused list is a fixed window: its
         // sources' LIMITs are fusion inputs that fix each source's ranks,
         // and its fused results never widen — no growth reaches it.
@@ -272,7 +269,7 @@ fn search_index_candidates(
     input: &Row,
     index: &SearchIndexSpec,
     window: SearchWindow,
-    extra_candidates: usize,
+    growth: Growth,
     binding_var: &SmallName,
 ) -> Result<Option<SpecCandidates>> {
     let ExecCtx { graph, params, .. } = env.ctx;
@@ -287,7 +284,7 @@ fn search_index_candidates(
     let fetch_depth = window
         .skip
         .saturating_add(window.limit)
-        .saturating_add(extra_candidates);
+        .saturating_add(growth.extra_candidates());
     // The FOR expression is the query for both kinds — evaluated once,
     // each arm only interprets the resulting value.
     let query = eval(graph, input, &index.for_expr, params)?;
@@ -315,14 +312,26 @@ fn search_index_candidates(
             // analyzers, live BM25, the inner WHERE's single-stage gate)
             // lives beside `fulltext::search` in `exec/fulltext.rs`;
             // this arm states only the growth-loop depth it asks for.
-            fulltext::index_candidates(env.ctx, &env.corpora, input, index, query, fetch_depth)?
+            let bound = match growth {
+                Growth::Bound(id) => Some(id),
+                _ => None,
+            };
+            fulltext::index_candidates(
+                env.ctx,
+                &env.corpora,
+                input,
+                index,
+                query,
+                fetch_depth,
+                bound,
+            )?
         }
     };
     // `true` when the fetch filled its depth, so a wider fetch may reach
     // deeper candidates and the growth loop continues; `false` when the
     // scan is exhausted (fewer passing candidates than the depth) or the
     // source cannot widen, and the loop stops.
-    let may_widen = candidates.len() == fetch_depth;
+    let may_widen = !matches!(growth, Growth::Bound(_)) && candidates.len() == fetch_depth;
     Ok(Some(SpecCandidates {
         kind,
         candidates,

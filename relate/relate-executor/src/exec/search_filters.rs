@@ -207,8 +207,10 @@ pub(crate) fn entity_filters_pass(
     id: i64,
     filters: &[PreparedSearchFilter<'_>],
 ) -> Result<bool> {
-    if filters.is_empty() {
-        return Ok(true);
+    match filters {
+        [] => return Ok(true),
+        [PreparedSearchFilter::Ids { ids }] => return Ok(ids.contains(&id)),
+        _ => {}
     }
     let properties = crate::exec::candidates::candidate_properties(graph, kind, id);
     search_filter_passes(graph, id, &properties, filters)
