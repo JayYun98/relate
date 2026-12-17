@@ -264,6 +264,79 @@ pub(crate) fn fulltext_call_source<'a>(
     })
 }
 
+pub(super) fn explain_node_source<'a>(
+    ctx: ExecCtx<'a>,
+    call: CallSpec<'a>,
+    signature: &'static ProcSignature,
+) -> Result<ComposeSource<'a>> {
+    let args = call.check_diverted_positional(signature)?;
+    let corpora = fulltext::CorpusMemo::new(ctx.graph);
+    let columns: Vec<_> = signature.return_columns().collect();
+    Ok(ComposeSource::new(
+        &columns,
+        call.yield_items,
+        call.optional,
+        call.where_clause,
+        move |input| {
+            let index =
+                super::contract::string_arg(ctx, input, call.source, 0, "indexName", call.name)?;
+            let query_value = eval(ctx.graph, input, &args[1], ctx.params)?;
+            let Some(query) = fulltext::operand(&query_value)? else {
+                return Ok(Produced::Rows(Vec::new()));
+            };
+            let node = match eval(ctx.graph, input, &args[2], ctx.params)? {
+                Value::Node(node) => node,
+                Value::Null => return Ok(Produced::Rows(Vec::new())),
+                _ => {
+                    return Err(Error::invalid_argument_type(format!(
+                        "{} expects a NODE",
+                        signature.name
+                    )))
+                }
+            };
+            let scan = fulltext::resolve_analyzers(ctx.graph, &index, None)?;
+            entity_kind_mismatch(EntityKind::Node, scan.detail.entity_kind(), "fulltext")?;
+            let Some((score, fields)) =
+                fulltext::explain_node(&corpora, ctx.graph, &scan, query, node.id)?
+            else {
+                return Ok(Produced::Rows(Vec::new()));
+            };
+            // These maps are retained even for a streaming consumer.
+            let cells = fields.len().saturating_mul(signature.returns.len());
+            ctx.graph.check_expression_allocation(
+                crate::workspace::map_entries_bytes(cells).saturating_add(
+                    crate::memory::vec_heap_exact(
+                        cells,
+                        std::mem::size_of::<(String, Value)>() as u64,
+                    ),
+                ),
+            )?;
+            Ok(Produced::Rows(
+                fields
+                    .into_iter()
+                    .map(|part| {
+                        signature
+                            .return_columns()
+                            .map(str::to_owned)
+                            .zip([
+                                Value::Int(part.clause as i64),
+                                Value::String(part.field),
+                                Value::String(part.term),
+                                Value::Int(part.tf as i64),
+                                Value::Int(part.df as i64),
+                                Value::Float(part.boost),
+                                Value::Float(part.field_score),
+                                Value::Float(part.field_score * part.boost),
+                                Value::Float(score),
+                            ])
+                            .collect()
+                    })
+                    .collect(),
+            ))
+        },
+    ))
+}
+
 /// The vector scan call's composition source — over the shared scan-call
 /// source, like the fulltext scan's ([`fulltext_call_source`]): the same
 /// entity-kind classification, the same operand policy, the same typed

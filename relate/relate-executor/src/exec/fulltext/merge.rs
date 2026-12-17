@@ -12,11 +12,13 @@
 //! window behind the inner filter's gate.
 
 use std::cmp::Reverse;
+use std::sync::Arc;
 
 use relate_core::Result;
 
 use super::bool_tree::{compile, Cursor, EvalGroup, LeafScores};
-use super::query::Group;
+use super::query::{Group, Leaf, Node, Occur, Target};
+use super::scoring::{bm25_score, Source};
 use super::{DocHeap, DOC_HEAP_SLOT_BYTES};
 use crate::exec::candidates::TopWindow;
 use crate::exec::search_filters::{entity_filters_pass, PreparedSearchFilter};
@@ -215,6 +217,100 @@ impl<'a> DocFold<'a> {
     fn finish(mut self) {
         self.close_leaf();
     }
+}
+
+pub(crate) struct FieldContribution {
+    pub(crate) clause: usize,
+    pub(crate) field: Arc<str>,
+    pub(crate) term: Arc<str>,
+    pub(crate) tf: usize,
+    pub(crate) df: usize,
+    pub(crate) boost: f64,
+    pub(crate) field_score: f64,
+}
+
+/// Exact OR leaves have one weighted cursor per matching field. Probe just
+/// the requested document, in compiler order, and let the ranking fold
+/// apply each boost *after* its field sum, preserving score bits.
+pub(crate) fn explain_node(
+    memo: &super::CorpusMemo,
+    graph: &ExecGraph<'_>,
+    scan: &super::FulltextScan,
+    query: &str,
+    id: i64,
+) -> Result<Option<(f64, Vec<FieldContribution>)>> {
+    let group = super::parse(query, scan.analyzers.query)?;
+    let mut terms: Vec<Arc<str>> = Vec::with_capacity(group.clauses.len());
+    for clause in &group.clauses {
+        match (clause.occur, &clause.node) {
+            (
+                Occur::Should,
+                Node::Leaf(Leaf {
+                    target: Target::Term(term),
+                    ..
+                }),
+            ) => {
+                terms.push(term.as_str().into());
+            }
+            _ => {
+                return Err(relate_core::Error::argument_error(
+                    "db.index.fulltext.explainNode supports only exact terms joined by OR",
+                ))
+            }
+        }
+    }
+    if terms.is_empty() {
+        return Ok(None);
+    }
+    let corpus = memo.corpus(graph, &scan.detail, scan.analyzers.index)?;
+    // Node populations are sorted and deduplicated by node_population_ids.
+    let Ok(doc) = corpus.docs.binary_search(&id) else {
+        return Ok(None);
+    };
+    let doc = u32::try_from(doc).expect("a corpus holds at most u32::MAX documents");
+    let compiled = compile(
+        graph,
+        &corpus,
+        &group,
+        std::mem::size_of::<FieldContribution>() as u64,
+    )?;
+    let mut scores = LeafScores::new(terms.len());
+    let mut fold = DocFold::new(&compiled.leaf_boosts, &mut scores);
+    let mut fields = Vec::new();
+    for cursor in compiled.cursors {
+        let Source::Weighted {
+            weight,
+            idf,
+            stat,
+            avgdl,
+            ..
+        } = cursor.stream
+        else {
+            return Err(relate_core::Error::execution(
+                "Expected a weighted exact-term source",
+            ));
+        };
+        let term = &terms[cursor.leaf];
+        let postings = &stat.postings[term.as_ref()];
+        let mut at = 0;
+        if postings.seek(&mut at, doc) != Some(doc) {
+            continue;
+        }
+        let tf = postings.positions_at(at).len();
+        let field_score = bm25_score(weight, idf, tf as f64, stat.doc_len(doc), avgdl);
+        fold.add(cursor.leaf, cursor.field, field_score);
+        fields.push(FieldContribution {
+            clause: cursor.leaf + 1,
+            field: corpus.fields[cursor.field].property.clone(),
+            term: term.clone(),
+            tf,
+            df: postings.df(),
+            boost: compiled.leaf_boosts[cursor.leaf],
+            field_score,
+        });
+    }
+    fold.finish();
+    Ok(compiled.eval.eval(&scores).map(|score| (score, fields)))
 }
 
 fn merge(
