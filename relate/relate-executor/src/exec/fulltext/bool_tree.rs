@@ -69,15 +69,37 @@ enum EvalNode {
     Group(EvalGroup),
 }
 
+impl EvalNode {
+    /// A live leaf is necessary, not sufficient: matching documents
+    /// from two live streams need not intersect.
+    fn can_match(&self, live: &impl Fn(usize) -> bool) -> bool {
+        match self {
+            Self::Leaf(i) => live(*i),
+            Self::Group(group) => {
+                let mut required = group
+                    .clauses
+                    .iter()
+                    .filter(|c| c.occur == Occur::Must)
+                    .peekable();
+                if required.peek().is_some() {
+                    required.all(|c| c.node.can_match(live))
+                } else {
+                    group
+                        .clauses
+                        .iter()
+                        .any(|c| c.occur == Occur::Should && c.node.can_match(live))
+                }
+            }
+        }
+    }
+}
+
 impl EvalGroup {
-    /// Whether a required leaf of this group's own clauses has no source for
-    /// which `live` holds: the intersection is then empty whatever the other
-    /// clauses hold, so the merge need not read further.
+    /// Only a required clause can veto the whole query before the merge.
     pub(super) fn has_unsatisfiable_must(&self, live: impl Fn(usize) -> bool) -> bool {
-        self.clauses.iter().any(|clause| {
-            clause.occur == Occur::Must
-                && matches!(clause.node, EvalNode::Leaf(leaf) if !live(leaf))
-        })
+        self.clauses
+            .iter()
+            .any(|c| c.occur == Occur::Must && !c.node.can_match(&live))
     }
 
     /// Evaluate Lucene `BooleanQuery` semantics for this group on the current
