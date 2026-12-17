@@ -102,6 +102,78 @@ fn setup_data(g: &Graph) {
     .unwrap();
 }
 
+const BOUNDED: &str =
+    "MATCH (n:P) WHERE (n.age >= 3 AND n.age < 9) RETURN min(n.age) AS lo, max(n.age) AS hi";
+
+#[test]
+fn bounded_extremes_seek_both_ends_and_skip_stale_postings() {
+    let g = setup_indexed();
+    for (write, expected) in [
+        (None, [Value::Int(3), Value::Int(5)]),
+        (
+            Some("MATCH (n:P {age: 3}) SET n.age = 7"),
+            [Value::Int(5), Value::Int(7)],
+        ),
+        (
+            Some("MATCH (n:P {age: 7}) DELETE n"),
+            [Value::Int(5), Value::Int(5)],
+        ),
+        (
+            Some("MATCH (n:P {age: 5}) REMOVE n:P"),
+            [Value::Null, Value::Null],
+        ),
+    ] {
+        if let Some(write) = write {
+            exec_autocommit(&g, write).unwrap();
+        }
+        let view = ExecGraph::read(&g);
+        let got = index_answer(&view, BOUNDED).expect("bounded folds use the index");
+        assert_eq!(got, vec![expected.to_vec()]);
+        assert_eq!(got, scan_answer(&view, BOUNDED));
+    }
+}
+
+#[test]
+fn bounded_extremes_respect_mirrored_bounds_and_empty_intervals() {
+    let g = setup_indexed();
+    let view = ExecGraph::read(&g);
+    for q in [
+        "MATCH (n:P) WHERE (9 >= n.age AND 3 < n.age) RETURN max(n.age), min(n.age)",
+        "MATCH (n:P) WHERE (n.age > 3 AND n.age < 5) RETURN min(n.age)",
+        "MATCH (n:P) WHERE (n.age >= 9 AND n.age < 3) RETURN max(n.age)",
+        "MATCH (n:P) WHERE (n.age >= 3 AND n.age <= 3) RETURN max(n.age)",
+    ] {
+        assert_eq!(index_answer(&view, q), Some(scan_answer(&view, q)), "{q}");
+    }
+}
+
+#[test]
+fn bounded_extremes_require_exact_integer_bounds_and_a_usable_index() {
+    let g = setup_indexed();
+    let view = ExecGraph::read(&g);
+    for q in [
+        "MATCH (n:P) WHERE n.age >= 3 AND n.age < 9 RETURN min(n.age), count(n.age)",
+        "MATCH (n:P) WHERE n.age >= 3 AND n.age < 9 RETURN n.age, count(*)",
+        "MATCH (n:P) WHERE n.age = 3 AND n.name = 'a' RETURN min(n.age)",
+        "MATCH (n:P) WHERE n.age >= 3 AND n.name < 9 RETURN max(n.age)",
+        "MATCH (n:P) WHERE n.age >= 3 AND n.age < 9 RETURN min(n.name)",
+        "MATCH (n:P) WHERE n.age >= 3 AND n.age < 9 AND n.name = 'a' RETURN max(n.age)",
+        "MATCH (n:P) WHERE n.age >= 3 OR n.age < 9 RETURN min(n.age)",
+        "MATCH (n:P) WHERE n.age >= 3 AND n.age < 9.5 RETURN min(n.age)",
+        "MATCH (n:P) WHERE n.age >= 3 AND n.age > 5 RETURN min(n.age)",
+        "MATCH (n:P) WHERE n.age >= $lo AND n.age < 9 RETURN min(n.age)",
+    ] {
+        assert!(index_answer(&view, q).is_none(), "{q}");
+    }
+    drop(view);
+    exec_autocommit(&g, "CREATE (:P {age: 3.0})").unwrap();
+    assert!(index_answer(&ExecGraph::read(&g), BOUNDED).is_none());
+    let g = setup_indexed();
+    exec_autocommit(&g, "CREATE (:P {age: 'old'})").unwrap();
+    assert!(index_answer(&ExecGraph::read(&g), BOUNDED).is_none());
+    assert!(index_answer(&ExecGraph::read(&setup_unindexed()), BOUNDED).is_none());
+}
+
 #[test]
 fn a_range_index_answers_every_shape_across_writes() {
     let g = setup_indexed();
@@ -246,7 +318,12 @@ fn views_that_are_not_the_latest_state_decline() {
     let old = g.commit_ts();
     exec_autocommit(&g, "CREATE (:P {age: 7})").unwrap();
     let stale = ExecGraph::read_at(&g, old);
-    for q in GROUPED.iter().chain(GROUPED_ORDERED).chain(FOLDS) {
+    for q in GROUPED
+        .iter()
+        .chain(GROUPED_ORDERED)
+        .chain(FOLDS)
+        .chain([&BOUNDED])
+    {
         assert!(
             index_answer(&stale, q).is_none(),
             "pinned older snapshot: {q}"
@@ -273,13 +350,22 @@ fn views_that_are_not_the_latest_state_decline() {
 fn an_explicit_transaction_declines_and_reads_its_own_writes() {
     let g = setup_indexed();
     let scratch = write_scratch(&g);
-    exec_write(&g, &scratch, "MATCH (n:P {age: 9}) SET n.age = 4").unwrap();
+    exec_write(&g, &scratch, "MATCH (n:P {age: 9}) SET n.age = 8").unwrap();
     exec_write(&g, &scratch, "CREATE (:P {age: 50})").unwrap();
     {
         let view = ExecGraph::write(&g, &scratch);
-        for q in GROUPED.iter().chain(GROUPED_ORDERED).chain(FOLDS) {
+        for q in GROUPED
+            .iter()
+            .chain(GROUPED_ORDERED)
+            .chain(FOLDS)
+            .chain([&BOUNDED])
+        {
             assert!(index_answer(&view, q).is_none(), "in a transaction: {q}");
         }
+        assert_eq!(
+            exec_cypher_on(&view, BOUNDED).rows,
+            vec![vec![Value::Int(3), Value::Int(8)]]
+        );
         // The scan sees the transaction's own writes.
         assert_eq!(
             exec_cypher_on(&view, FOLDS[0]).rows,
@@ -302,7 +388,10 @@ fn the_recognizer_admits_its_shapes_and_declines_near_misses() {
         "MATCH (n:P) RETURN min(n.age), max(n.age), count(n.age)",
     ];
     for q in admitted {
-        assert!(recognize(&clauses_of(q)).is_some(), "must admit: {q}");
+        assert!(
+            recognize(&clauses_of(q), &BTreeMap::new()).is_some(),
+            "must admit: {q}"
+        );
     }
     let declined = [
         "MATCH (n) RETURN n.age, count(*)",
@@ -325,7 +414,10 @@ fn the_recognizer_admits_its_shapes_and_declines_near_misses() {
         "OPTIONAL MATCH (n:P) RETURN n.age, count(*)",
     ];
     for q in declined {
-        assert!(recognize(&clauses_of(q)).is_none(), "must decline: {q}");
+        assert!(
+            recognize(&clauses_of(q), &BTreeMap::new()).is_none(),
+            "must decline: {q}"
+        );
     }
 }
 

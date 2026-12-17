@@ -5,6 +5,31 @@ use relate_ir::SINGLE_INPUT_AGGREGATES;
 use crate::{Database, Value};
 
 #[test]
+fn bounded_extremes_rebind_the_index_window() {
+    let db = Database::open(":memory:").unwrap();
+    let mut c = db.connect().unwrap();
+    c.query("UNWIND range(1,4096) AS i CREATE (:Log {ts:i})")
+        .unwrap();
+    c.query("CREATE RANGE INDEX logts FOR (n:Log) ON (n.ts)")
+        .unwrap();
+    for (lo, hi, expected) in [
+        (1000, 4000, [Value::Int(1000), Value::Int(3999)]),
+        (20, 21, [Value::Int(20), Value::Int(20)]),
+        (42, 42, [Value::Null, Value::Null]),
+    ] {
+        let result = c
+            .query_with_params(
+                "MATCH (n:Log) WHERE n.ts >= $lo AND n.ts < $hi \
+                 RETURN min(n.ts) AS first, max(n.ts) AS last",
+                BTreeMap::from([("lo".into(), Value::Int(lo)), ("hi".into(), Value::Int(hi))]),
+            )
+            .unwrap();
+        assert_eq!(result.header.columns, vec!["first", "last"]);
+        assert_eq!(result.rows, vec![expected.to_vec()]);
+    }
+}
+
+#[test]
 fn return_one() {
     let db = Database::open(":memory:").unwrap();
     let mut c = db.connect().unwrap();

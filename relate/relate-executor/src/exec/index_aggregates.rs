@@ -5,24 +5,28 @@
 //!
 //! [`recognize`] decides the shape in two rungs — [`grouped_shape`], then
 //! [`folds_shape`] (every decline is `None`, the scan answers); the
-//! answerers read the graph's posting reads (`range_extremum_at`,
-//! `for_each_posted_value_at`), which check every posted id against the
+//! answerers use the graph's posting reads and, for bounded extrema,
+//! ordered cursors, which check every posted id against the
 //! statement's snapshot and never build a pair, and fold into the shared
 //! charged group table. The eligibility gate (view exactness, one unbound
 //! seed row) is the ladder's — [`stats_short_circuit`](super::stats_short_circuit)
 //! checks it once before any rung runs.
 
+use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
+
 use relate_core::{Result, Value};
-use relate_ir::{Clause, Expr, OrderItem, Projection};
+use relate_ir::{Clause, Expr, MatchMode, OrderItem, Projection};
 use relate_names::SmallName;
 
 use crate::ctx::ExecCtx;
 use crate::eval::key_of;
-use crate::graph::{Extremum, PropFold};
+use crate::graph::{Extremum, OrderedWalkStart, PropFold, WalkStep};
 use crate::overlay::RetainedTotal;
 use crate::row::Row;
 
 use super::order::order_on_columns;
+use super::ordered_source::ordered_integer_window;
 use super::project::return_result;
 use super::scope::{projection_names, Scope};
 use super::shortcut_common::{
@@ -44,7 +48,10 @@ pub(super) enum Shape<'a> {
         page: GroupedPage<'a>,
     },
     /// Only `min`/`max`/`count` of `n.key`: one row.
-    Folds { folds: Vec<FoldItem> },
+    Folds {
+        folds: Vec<FoldItem>,
+        window: Option<RangeInclusive<i64>>,
+    },
 }
 
 /// One fold ask and the output column it lands in — the pairing the
@@ -155,14 +162,34 @@ fn folds_shape<'a>(
     Some((key, folds))
 }
 
-/// Recognize the shape: exactly `[Match, Return]` (the `MATCH` half is
-/// [`match_return_pattern`]); the MATCH is the plain one-node single-label
-/// pattern ([`single_label_node`]) with a bound variable; the RETURN has
-/// no DISTINCT or explicit grouping and is either `n.p` beside one node
-/// count ([`grouped_shape`]), or only `min(n.p)`/`max(n.p)`/`count(n.p)`
-/// over one property with no ordering or paging ([`folds_shape`]).
-pub(super) fn recognize(clauses: &[Clause]) -> Option<Recognized<'_>> {
-    let pattern = match_return_pattern(clauses)?;
+/// A plain MATCH admits grouped counts and folds. A filtered MATCH
+/// admits only extrema when two index cursors cover the entire WHERE.
+pub(super) fn recognize<'a>(
+    clauses: &'a [Clause],
+    params: &BTreeMap<String, Value>,
+) -> Option<Recognized<'a>> {
+    let (pattern, predicate) = match clauses {
+        [Clause::Match {
+            optional: false,
+            match_mode: MatchMode::DifferentRelationships,
+            patterns,
+            where_clause: Some(predicate),
+            search: None,
+            using_index,
+            using_join,
+        }, _]
+            if using_index.is_empty() && using_join.is_empty() =>
+        {
+            let [pattern] = patterns.as_slice() else {
+                return None;
+            };
+            if pattern.needs_gpm() || pattern.variable.is_some() {
+                return None;
+            }
+            (pattern, Some(predicate))
+        }
+        _ => (match_return_pattern(clauses)?, None),
+    };
     let Clause::Return {
         distinct: false,
         group_by: None,
@@ -175,22 +202,35 @@ pub(super) fn recognize(clauses: &[Clause]) -> Option<Recognized<'_>> {
         return None;
     };
     let (var, label) = single_label_node(pattern)?;
-    if let Some((count_at, key, page)) =
-        grouped_shape(var, items, order, skip.as_ref(), limit.as_ref())
-    {
-        return Some(Recognized {
-            label,
-            key,
-            items,
-            shape: Shape::Grouped { count_at, page },
-        });
+    if predicate.is_none() {
+        if let Some((count_at, key, page)) =
+            grouped_shape(var, items, order, skip.as_ref(), limit.as_ref())
+        {
+            return Some(Recognized {
+                label,
+                key,
+                items,
+                shape: Shape::Grouped { count_at, page },
+            });
+        }
     }
     let (key, folds) = folds_shape(var, items, order, skip.as_ref(), limit.as_ref())?;
+    let window = if let Some(predicate) = predicate {
+        if folds
+            .iter()
+            .any(|item| matches!(item.fold, PropFold::Count))
+        {
+            return None;
+        }
+        Some(ordered_integer_window(var, key, predicate, params)?)
+    } else {
+        None
+    };
     Some(Recognized {
         label,
         key,
         items,
-        shape: Shape::Folds { folds },
+        shape: Shape::Folds { folds, window },
     })
 }
 
@@ -211,7 +251,7 @@ pub(super) fn index_aggregates_result(
         key,
         items,
         shape,
-    }) = recognize(clauses)
+    }) = recognize(clauses, ctx.params)
     else {
         return Ok(None);
     };
@@ -220,8 +260,8 @@ pub(super) fn index_aggregates_result(
     // The shape's reads, before any emission: the fold row, or the
     // grouped rows with their page.
     let read = match shape {
-        Shape::Folds { folds } => {
-            let Some(row) = fold_values(ctx, &label, &key, ts, folds)? else {
+        Shape::Folds { folds, window } => {
+            let Some(row) = fold_values(ctx, &label, &key, ts, folds, window.as_ref())? else {
                 return Ok(None);
             };
             Read::Folds(row)
@@ -267,6 +307,45 @@ enum Read<'a> {
     },
 }
 
+fn bounded_extremum(
+    ctx: ExecCtx<'_>,
+    label: &str,
+    key: &str,
+    direction: Extremum,
+    window: &RangeInclusive<i64>,
+) -> Option<Value> {
+    let base = ctx.graph.base();
+    let ts = ctx.graph.snapshot_ts();
+    let start = match direction {
+        Extremum::Min => *window.start(),
+        Extremum::Max => *window.end(),
+    };
+    let mut walk = base.ordered_posted_walk_from(
+        label,
+        key,
+        direction,
+        ts,
+        OrderedWalkStart::Inclusive(Value::Int(start)),
+    )?;
+    let ids = match base.next_ordered_bucket_at(&mut walk) {
+        WalkStep::Gone => return None,
+        WalkStep::Exhausted => return Some(Value::Null),
+        WalkStep::Bucket(ids) => ids,
+    };
+    // Integral floats share an Int posting. A mixed tie must keep the
+    // scan's representation, even if the first live id is an integer.
+    let mut values = ids.into_iter().map(|id| base.node_prop_at(id, ts, key));
+    let Value::Int(n) = values.next()?? else {
+        return None;
+    };
+    if !window.contains(&n) {
+        return Some(Value::Null);
+    }
+    values
+        .all(|v| matches!(v, Some(Value::Int(i)) if i == n))
+        .then_some(Value::Int(n))
+}
+
 /// The fold statement's one row — each fold's value inserted under its
 /// own `FoldItem` column as it resolves, the pairing consumed and never
 /// re-joined — `Ok(None)` when the graph cannot answer one fold, the
@@ -277,6 +356,7 @@ fn fold_values(
     key: &str,
     ts: u64,
     folds: Vec<FoldItem>,
+    window: Option<&RangeInclusive<i64>>,
 ) -> Result<Option<Row>> {
     let base = ctx.graph.base();
     let mut row = Row::new();
@@ -286,7 +366,7 @@ fn fold_values(
     // falls to the postings path, which declines for the same missing
     // pair, and the scan answers.
     let labels = [label.to_string()];
-    if !base.range_serves_key(&labels, key) {
+    if window.is_none() && !base.range_serves_key(&labels, key) {
         let wants: Vec<PropFold> = folds.iter().map(|item| item.fold).collect();
         // The seam's alignment contract: the answer holds one entry per
         // ask. A store answering a different length is broken — decline
@@ -300,10 +380,14 @@ fn fold_values(
             return Ok(Some(row));
         }
     }
+    let extremum = |direction| match window {
+        Some(bounds) => bounded_extremum(ctx, label, key, direction, bounds),
+        None => base.range_extremum_at(label, key, direction, ts),
+    };
     for item in folds {
         let value = match item.fold {
-            PropFold::Min => base.range_extremum_at(label, key, Extremum::Min, ts),
-            PropFold::Max => base.range_extremum_at(label, key, Extremum::Max, ts),
+            PropFold::Min => extremum(Extremum::Min),
+            PropFold::Max => extremum(Extremum::Max),
             PropFold::Count => {
                 let mut count = 0u64;
                 // The walk's decline is the fold's decline — a swallowed

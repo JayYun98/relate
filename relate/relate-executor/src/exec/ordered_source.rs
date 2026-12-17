@@ -3,7 +3,7 @@
 //! window can stop reading once it is full.
 
 use std::collections::BTreeMap;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, RangeInclusive};
 
 use relate_core::{NodeId, Result, Value};
 use relate_ir::{key_of, orient, rejects_null_property, BinaryOp, Expr, NodePattern, PathPattern};
@@ -66,6 +66,45 @@ fn basis_property_key(basis: &OrderBasis) -> Option<&SmallName> {
     }
 }
 
+/// Both cursors must come from different comparisons. With exactly two
+/// inequalities this proves the window accounts for the entire predicate.
+pub(super) fn ordered_integer_window(
+    var: &SmallName,
+    key: &SmallName,
+    predicate: &Expr,
+    params: &BTreeMap<String, Value>,
+) -> Option<RangeInclusive<i64>> {
+    let Expr::Binary {
+        op: BinaryOp::And,
+        left,
+        right,
+    } = predicate
+    else {
+        return None;
+    };
+    let sides = [left.as_ref(), right.as_ref()];
+    if !sides.iter().all(|side| {
+        matches!(
+            side,
+            Expr::Binary {
+                op: BinaryOp::Gt | BinaryOp::Gte | BinaryOp::Lt | BinaryOp::Lte,
+                ..
+            }
+        )
+    }) {
+        return None;
+    }
+    let end = |direction| match ordered_property_cursor(var, key, direction, sides, params) {
+        OrderedWalkStart::Inclusive(Value::Int(n)) => Some(n),
+        OrderedWalkStart::Exclusive(Value::Int(n)) => match direction {
+            Extremum::Min => n.checked_add(1),
+            Extremum::Max => n.checked_sub(1),
+        },
+        _ => None,
+    };
+    Some(end(Extremum::Min)?..=end(Extremum::Max)?)
+}
+
 /// Extract the tightest starting cursor for an ordered range-index walk over
 /// `(var, key)` in `direction` from `conjuncts` and `params`.
 ///
@@ -73,21 +112,18 @@ fn basis_property_key(basis: &OrderBasis) -> Option<&SmallName> {
 /// skipped row, when no conjunct bounds `(var, key)` from the walk's starting
 /// side with an `Int` or `String` value, or when conflicting value families
 /// appear across bounds.
-fn ordered_property_cursor(
+fn ordered_property_cursor<'a>(
     var: &SmallName,
     key: &SmallName,
     direction: Extremum,
-    conjuncts: &[Expr],
+    conjuncts: impl IntoIterator<Item = &'a Expr>,
     params: &BTreeMap<String, Value>,
 ) -> OrderedWalkStart {
-    if !conjuncts
-        .iter()
-        .all(|c| where_cannot_fail_over_vars(c, &[var], params))
-    {
-        return OrderedWalkStart::Open;
-    }
     let mut best = OrderedWalkStart::Open;
     for conjunct in conjuncts {
+        if !where_cannot_fail_over_vars(conjunct, &[var], params) {
+            return OrderedWalkStart::Open;
+        }
         let Expr::Binary { op, left, right } = conjunct else {
             continue;
         };
