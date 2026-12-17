@@ -185,9 +185,10 @@ fn an_unsatisfiable_required_clause_ends_the_scan_before_any_posting_read() {
 fn only_a_required_clause_short_circuits() {
     let mut c = corpus();
     for (query, hits, reads) in [
-        // Present conjunctions read both lists (600 + 1).
-        ("common AND item1001", 1, 601),
-        ("item1001 AND common", 1, 601),
+        // The rare exact term drives a seek in the common list, in either order.
+        ("common AND item1001", 1, 2),
+        ("item1001 AND common", 1, 2),
+        // Prefix expansion still takes the sequential merge (600 + 1).
         ("common AND item1001*", 1, 601),
         // An absent term beside present ones never ends an OR.
         ("common OR absent", 20, 600),

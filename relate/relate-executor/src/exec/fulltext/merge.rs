@@ -16,7 +16,8 @@ use std::cmp::Reverse;
 use relate_core::Result;
 
 use super::bool_tree::{compile, Cursor, EvalGroup, LeafScores};
-use super::query::Group;
+use super::query::{Group, Node, Occur, Target};
+use super::scoring::Source;
 use super::{DocHeap, DOC_HEAP_SLOT_BYTES};
 use crate::exec::candidates::TopWindow;
 use crate::exec::search_filters::{entity_filters_pass, PreparedSearchFilter};
@@ -126,19 +127,19 @@ pub(super) fn rank_streamed(
     // The scan's work facts (ADR-0897 §9): per-leaf matching documents
     // read and documents the boolean algebra admitted for scoring.
     let mut work = crate::metrics::FulltextScanCounters::default();
-    let streamed = merge(
-        &Scan {
-            graph,
-            detail,
-            corpus,
-            eval_root: &compiled.eval,
-            leaf_boosts: &compiled.leaf_boosts,
-            filters,
-        },
-        &mut compiled.cursors,
-        &mut window,
-        &mut work,
-    );
+    let scan = Scan {
+        graph,
+        detail,
+        corpus,
+        eval_root: &compiled.eval,
+        leaf_boosts: &compiled.leaf_boosts,
+        filters,
+    };
+    let streamed = if let Some(lead) = sparse_pair(group, &compiled.cursors) {
+        intersect_pair(&scan, &mut compiled.cursors, lead, &mut window, &mut work)
+    } else {
+        merge(&scan, &mut compiled.cursors, &mut window, &mut work)
+    };
     // Computed only while a PROFILE arm is armed (the closure rule of
     // [`crate::exec::count_fulltext_scan`]); the corpus-resolve half counts
     // at the memo.
@@ -215,6 +216,74 @@ impl<'a> DocFold<'a> {
     fn finish(mut self) {
         self.close_leaf();
     }
+}
+
+/// A single stream per mandatory term. Similar-sized lists keep the
+/// sequential merge; seek only when one list is at least eight times longer.
+fn sparse_pair(group: &Group, cursors: &[Cursor<'_>]) -> Option<usize> {
+    let [a, b] = cursors else { return None };
+    if a.field != b.field
+        || a.leaf != 0
+        || b.leaf != 1
+        || group.clauses.len() != 2
+        || !group.clauses.iter().all(|c| {
+            c.occur == Occur::Must
+                && matches!(&c.node, Node::Leaf(leaf) if matches!(leaf.target, Target::Term(_)))
+        })
+    {
+        return None;
+    }
+    let (Source::Weighted { postings: x, .. }, Source::Weighted { postings: y, .. }) =
+        (&a.stream, &b.stream)
+    else {
+        return None;
+    };
+    let (x, y) = (x.remaining(), y.remaining());
+    (x.min(y).saturating_mul(8) <= x.max(y)).then_some(usize::from(y < x))
+}
+
+fn intersect_pair(
+    scan: &Scan<'_, '_>,
+    cursors: &mut [Cursor<'_>],
+    lead: usize,
+    window: &mut TopWindow,
+    work: &mut crate::metrics::FulltextScanCounters,
+) -> Result<()> {
+    let other = 1 - lead;
+    let mut scores = LeafScores::new(2);
+    let kind = scan.detail.entity_kind();
+    while let Some((doc, first)) = cursors[lead].stream.next() {
+        work.postings_read += 1;
+        let Source::Weighted { postings, .. } = &mut cursors[other].stream else {
+            unreachable!("two exact terms")
+        };
+        if !postings.seek_match(doc) {
+            if postings.remaining() == 0 {
+                break;
+            }
+            continue;
+        }
+        let (_, second) = cursors[other]
+            .stream
+            .next()
+            .expect("seek found this document");
+        work.postings_read += 1;
+        // One field and one addend per leaf. Keep the evaluator's query
+        // order even when the second clause drives the intersection.
+        scores.clear();
+        scores.record(lead, first * scan.leaf_boosts[lead]);
+        scores.record(other, second * scan.leaf_boosts[other]);
+        let score = scan
+            .eval_root
+            .eval(&scores)
+            .expect("both required leaves matched");
+        work.docs_scored += 1;
+        let id = scan.corpus.docs[doc as usize];
+        window.push_if_passes(score, id, || {
+            entity_filters_pass(scan.graph, kind, id, scan.filters)
+        })?;
+    }
+    Ok(())
 }
 
 fn merge(

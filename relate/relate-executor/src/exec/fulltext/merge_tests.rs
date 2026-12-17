@@ -117,3 +117,24 @@ fn scan_and_heap_frontiers_agree_across_the_cursor_threshold() {
     assert_eq!(scan_rows.len(), 5);
     assert_eq!(scan_rows, heap_rows);
 }
+
+#[test]
+fn sparse_and_preserves_term_frequency_and_score_order() {
+    let g = Graph::default();
+    exec_autocommit(&g, "CREATE FULLTEXT INDEX pairs FOR (d:D) ON EACH [d.text]").unwrap();
+    exec_autocommit(&g,"UNWIND range(1,128) AS i CREATE (:D {text: CASE WHEN i=17 THEN 'common common rare' WHEN i=128 THEN 'common rare rare' ELSE 'common' END})").unwrap();
+    let graph = ExecGraph::read(&g);
+    let memo = CorpusMemo::new(&graph);
+    let scan = resolve_analyzers(&graph, "pairs", None).unwrap();
+    let bits = |q: &str| {
+        rank(&memo, &graph, &scan, q, TopWindow::new(0, 10), &[])
+            .unwrap()
+            .into_iter()
+            .map(|(id, s)| (id, s.to_bits()))
+            .collect::<Vec<_>>()
+    };
+    for q in ["common^2 AND rare", "rare AND common^2"] {
+        assert_eq!(bits(q), bits(&format!("({q})")));
+        assert_eq!(work_of(&graph, "pairs", q), (4, 2));
+    }
+}

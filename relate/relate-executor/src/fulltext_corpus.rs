@@ -91,6 +91,30 @@ pub(crate) struct DocTfIter<'a> {
     prev_end: u32,
 }
 
+impl DocTfIter<'_> {
+    pub(crate) fn remaining(&self) -> usize {
+        self.postings.len()
+    }
+
+    /// Skip earlier documents without decoding positions. TF is a delta,
+    /// so the last skipped end becomes the next posting's left boundary.
+    pub(crate) fn seek_match(&mut self, doc: u32) -> bool {
+        let rest = self.postings.as_slice();
+        let skipped = rest.partition_point(|p| p.doc < doc);
+        if skipped != 0 {
+            self.prev_end = self
+                .postings
+                .nth(skipped - 1)
+                .expect("partition lies in slice")
+                .pos_end;
+        }
+        self.postings
+            .as_slice()
+            .first()
+            .is_some_and(|p| p.doc == doc)
+    }
+}
+
 impl Iterator for DocTfIter<'_> {
     type Item = (u32, u32);
 
