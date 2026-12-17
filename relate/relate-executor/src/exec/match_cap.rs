@@ -10,13 +10,14 @@ use relate_ir::{
 use relate_names::{NamedToken, RelTypeId, SmallName};
 
 use crate::distinct_set::DistinctSet;
-use crate::eval::{eval, is_agg_expr, page_bounds_are_row_invariant, var_prop};
+use crate::eval::{eval, is_agg_expr, page_bounds_are_row_invariant, row_stable, var_prop};
 use crate::overlay::ExecGraph;
 use crate::pattern_walk::{node_candidates_capped, Capped};
 use crate::row::Row;
 
 use super::order::resolve_page_bounds;
 use super::order::window_capacity;
+use super::scope::is_shadowed_by_projection;
 use super::sink::SinkProjection;
 
 /// Stop MATCH once `RETURN/WITH DISTINCT … LIMIT n` has enough distinct keys.
@@ -169,7 +170,12 @@ pub(crate) fn distinct_limit_cap<'a>(
     let Some(s) = return_with_suffix(clause) else {
         return Ok(None);
     };
-    if !s.distinct || !s.one_row_per_match() || !s.order.is_empty() || s.skip.is_some() {
+    if !s.distinct
+        || !s.one_row_per_match()
+        || !s.order.is_empty()
+        || s.skip.is_some()
+        || !s.items.iter().all(|p| row_stable(&p.expr))
+    {
         return Ok(None);
     }
     let Some(want) = s.skip_limit_want(graph, params)? else {
@@ -261,7 +267,8 @@ pub(crate) fn order_rel_ts_desc_var<'a>(
         return None;
     }
     if let Some(v) = rel_var_of_ts(&item.expr) {
-        return Some(v);
+        let shadowed = v.with_str(|name| is_shadowed_by_projection(items, name));
+        return (!shadowed).then_some(v);
     }
     if let Expr::Variable(name) = &item.expr {
         for (i, p) in items.iter().enumerate() {

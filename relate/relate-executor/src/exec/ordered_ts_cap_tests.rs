@@ -337,3 +337,88 @@ fn order_by_rel_ts_desc_limit_with_float_and_mixed_keys_matches_full_sort() {
         vec![vec![Value::Int(80)]]
     );
 }
+
+/// REL8-3760 / GitHub #2103: `WITH b AS r ORDER BY r.ts DESC LIMIT 1` (or a
+/// map projected as `r`) shadows the relationship variable `r`, so `r.ts`
+/// refers to the projected binding, not the relationship's adjacency-ordered
+/// `ts`. `order_rel_ts_desc_var` must decline when `r` is shadowed, while
+/// keeping unshadowed `WITH r ORDER BY r.ts DESC LIMIT 1` eligible.
+#[test]
+fn order_by_rel_ts_desc_limit_declines_when_alias_shadows_rel_var() {
+    let g = Graph::default();
+    g.begin_write().unwrap();
+    let a = g.create_node(vec!["A".into()], BTreeMap::new()).unwrap();
+    let b1 = g
+        .create_node(
+            vec!["B".into()],
+            BTreeMap::from([("ts".into(), Value::Int(1))]),
+        )
+        .unwrap();
+    let b2 = g
+        .create_node(
+            vec!["B".into()],
+            BTreeMap::from([("ts".into(), Value::Int(9))]),
+        )
+        .unwrap();
+    g.create_rel(
+        a,
+        b1,
+        "R".into(),
+        BTreeMap::from([("ts".into(), Value::Int(10))]),
+    )
+    .unwrap();
+    g.create_rel(
+        a,
+        b2,
+        "R".into(),
+        BTreeMap::from([("ts".into(), Value::Int(2))]),
+    )
+    .unwrap();
+    g.commit_write();
+
+    for (full_q, p1_q, p2_q, expected_ts) in [
+        (
+            "MATCH (a:A)-[r:R]->(b) WITH b AS r ORDER BY r.ts DESC RETURN r.ts AS ts",
+            "MATCH (a:A)-[r:R]->(b) WITH b AS r ORDER BY r.ts DESC LIMIT 1 RETURN r.ts AS ts",
+            "MATCH (a:A)-[r:R]->(b) WITH b AS r ORDER BY r.ts DESC SKIP 1 LIMIT 1 RETURN r.ts AS ts",
+            Some(vec![9, 1]),
+        ),
+        (
+            "MATCH (a:A)-[r:R]->(b) RETURN b AS r ORDER BY r.ts DESC",
+            "MATCH (a:A)-[r:R]->(b) RETURN b AS r ORDER BY r.ts DESC LIMIT 1",
+            "MATCH (a:A)-[r:R]->(b) RETURN b AS r ORDER BY r.ts DESC SKIP 1 LIMIT 1",
+            None,
+        ),
+        (
+            "MATCH (a:A)-[r:R]->(b) WITH {ts: b.ts} AS r ORDER BY r.ts DESC RETURN r.ts AS ts",
+            "MATCH (a:A)-[r:R]->(b) WITH {ts: b.ts} AS r ORDER BY r.ts DESC LIMIT 1 RETURN r.ts AS ts",
+            "MATCH (a:A)-[r:R]->(b) WITH {ts: b.ts} AS r ORDER BY r.ts DESC SKIP 1 LIMIT 1 RETURN r.ts AS ts",
+            Some(vec![9, 1]),
+        ),
+        // Incoming edges too:
+        (
+            "MATCH (b)<-[r:R]-(a:A) WITH b AS r ORDER BY r.ts DESC RETURN r.ts AS ts",
+            "MATCH (b)<-[r:R]-(a:A) WITH b AS r ORDER BY r.ts DESC LIMIT 1 RETURN r.ts AS ts",
+            "MATCH (b)<-[r:R]-(a:A) WITH b AS r ORDER BY r.ts DESC SKIP 1 LIMIT 1 RETURN r.ts AS ts",
+            Some(vec![9, 1]),
+        ),
+    ] {
+        let full = exec_cypher(&g, full_q);
+        let p1 = exec_cypher(&g, p1_q);
+        let p2 = exec_cypher(&g, p2_q);
+        assert_eq!(p1.rows, full.rows[0..1], "{p1_q}");
+        assert_eq!(p2.rows, full.rows[1..2], "{p2_q}");
+        if let Some(expected) = expected_ts {
+            assert_eq!(ts_col(&full), expected, "{full_q}");
+        }
+    }
+
+    // Unshadowed `WITH r` still sorts by the relationship's `r.ts` (10 before 2).
+    assert_eq!(
+        ts_col(&exec_cypher(
+            &g,
+            "MATCH (a:A)-[r:R]->(b) WITH r ORDER BY r.ts DESC LIMIT 1 RETURN r.ts AS ts",
+        )),
+        vec![10]
+    );
+}

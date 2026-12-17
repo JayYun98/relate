@@ -52,6 +52,31 @@ fn projects_name_text(items: &[Projection], name: &str) -> bool {
         .any(|(index, item)| !is_star_item(item) && item.output_name(index) == name)
 }
 
+/// Incoming variable names rebound by `items` to something other than a
+/// pass-through of the same variable.
+pub(crate) fn shadowed_names(items: &[Projection]) -> HashSet<String> {
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| item.shadowed_name(index))
+        .collect()
+}
+
+/// Whether `name` is rebound by any item in `items` to something other than a
+/// pass-through of the same incoming variable.
+pub(crate) fn is_shadowed_by_projection(items: &[Projection], name: &str) -> bool {
+    items
+        .iter()
+        .enumerate()
+        .any(|(index, item)| item.shadowed_name(index).as_deref() == Some(name))
+}
+
+/// Whether every variable referenced by `expr` escapes `shadowed` — so
+/// evaluating `expr` reads only the incoming row's bindings.
+pub(crate) fn reads_incoming_only(expr: &Expr, shadowed: &HashSet<String>) -> bool {
+    relate_ir::all_vars_satisfy(expr, |var| !shadowed.contains(var))
+}
+
 /// The one walk of the names a path pattern BINDS: its path names (the outer
 /// path variable and a named parenthesized subpath), every declared node and
 /// relationship variable, then the element variables sunk in document order

@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use relate_core::{Result, Value};
-use relate_ir::{Clause, Expr};
+use relate_ir::Clause;
 
 use crate::eval::{eval, expr_within, is_agg_expr, ClosedSlot};
 use crate::overlay::{is_internal_column, ExecGraph};
@@ -19,7 +19,9 @@ use super::classification::{pages_eagerly, ProjectionFields};
 use super::expr_safety::cannot_fail_on;
 use super::order::{parked_values, OrderKeys};
 use super::order_basis::{order_basis_of, OrderBasis};
-use super::scope::{has_duplicate_names, is_star_item, projection_names};
+use super::scope::{
+    has_duplicate_names, is_star_item, projection_names, reads_incoming_only, shadowed_names,
+};
 
 /// A following `RETURN`/`WITH` the match sink can evaluate per path.
 ///
@@ -81,22 +83,14 @@ impl OrderAnalysis {
         // binding; an item that passes the variable through under its own
         // name (`RETURN n`) rebinds it to the same value, so a key reading
         // it reads what the incoming row holds.
-        let shadowed: HashSet<String> = items
-            .iter()
-            .enumerate()
-            .filter(|(index, item)| {
-                !matches!(&item.expr, Expr::Variable(var)
-                    if var.with_str(|name| name == item.output_name(*index)))
-            })
-            .map(|(index, item)| item.output_name(index))
-            .collect();
+        let shadowed = shadowed_names(items);
         let keys_read_incoming = order
             .exprs()
-            .all(|expr| relate_ir::all_vars_satisfy(expr, |var| !shadowed.contains(var)));
+            .all(|expr| reads_incoming_only(expr, &shadowed));
         // Only when every item and the key read nothing but that node (or a
         // literal): the scan stops reading rows past the page, so an
         // expression that could raise on one of them must keep the full scan.
-        let basis = order_basis_of(order_items, items, keys_read_incoming);
+        let basis = order_basis_of(order_items, items, &shadowed);
         Self {
             names: RowNames::new(&names),
             item_row_names,
