@@ -6,8 +6,8 @@
 
 use super::declared::DrainState;
 use super::index::PropPairIndex;
-use super::index_lookup::RecheckSpec;
 use super::pair_postings::PRESIZE_PREFIX;
+use super::recheck::RecheckSpec;
 use super::*;
 use relate_names::PropKeyId;
 
@@ -28,6 +28,20 @@ pub(in crate::graph) enum EqualityRoute {
     Postings,
     /// Neither: the caller scans (ADR-0614's decline).
     Scan,
+}
+
+impl EqualityRoute {
+    /// Precedence order shared by every equality route decider (ADR-0614):
+    /// declared range index first, else lazy postings, else scan.
+    pub(in crate::graph) fn choose(declared: bool, postings: bool) -> Self {
+        if declared {
+            Self::Declared
+        } else if postings {
+            Self::Postings
+        } else {
+            Self::Scan
+        }
+    }
 }
 
 /// One walked version's recency — the live/superseded distinction the
@@ -278,12 +292,10 @@ impl Graph {
 
     /// Whether the lazy equality postings can answer a keyed equality
     /// lookup's values — a pattern map's or an `IN` list's (ADR-0614):
-    /// the labels are non-empty (the pair engine keys on interned
-    /// labels; the label-less shape scans) and no value's identity is
-    /// narrower than its `=` class — a named-zone datetime, bare or
-    /// nested, whose DST fall-back halves are `=`-equal but key apart,
-    /// so an identity bucket would miss a partner the scan finds. The
-    /// route deciders ([`Self::map_equality_route`],
+    /// no value's identity is narrower than its `=` class — a named-zone
+    /// datetime, bare or nested, whose DST fall-back halves are `=`-equal
+    /// but key apart, so an identity bucket would miss a partner the scan
+    /// finds. The route deciders ([`Self::map_equality_route`],
     /// [`Self::values_equality_route`]) read this one predicate, so
     /// every route declines the same values by construction.
     /// Emptiness is each caller's own invariant — the map form always
@@ -291,11 +303,21 @@ impl Graph {
     /// empty answer — so the predicate states only what it decides. A
     /// NaN has no property-index key at all: the serve answers it
     /// empty (a NaN equals nothing), never by decline.
+    pub(in crate::graph) fn values_postings_serve<'a>(
+        values: impl IntoIterator<Item = &'a Value>,
+    ) -> bool {
+        !values.into_iter().any(identity_narrower_than_eq)
+    }
+
+    /// Whether an equality lookup can be answered from the lazy postings
+    /// (ADR-0614): the labels are non-empty (the pair engine keys on
+    /// interned labels; the label-less shape scans), and no sought value
+    /// has an identity narrower than its `=` class.
     pub(in crate::graph) fn equality_postings_serve<'a>(
         labels: &[String],
-        mut values: impl Iterator<Item = &'a Value>,
+        values: impl IntoIterator<Item = &'a Value>,
     ) -> bool {
-        !labels.is_empty() && !values.any(identity_narrower_than_eq)
+        !labels.is_empty() && Self::values_postings_serve(values)
     }
 
     /// The route for a keyed equality lookup over a property map
@@ -309,13 +331,10 @@ impl Graph {
         labels: &[String],
         props: &BTreeMap<String, Value>,
     ) -> EqualityRoute {
-        if self.range_serves_equality(labels, props) {
-            EqualityRoute::Declared
-        } else if !props.is_empty() && Self::equality_postings_serve(labels, props.values()) {
-            EqualityRoute::Postings
-        } else {
-            EqualityRoute::Scan
-        }
+        EqualityRoute::choose(
+            self.range_serves_equality(labels, props),
+            !props.is_empty() && Self::equality_postings_serve(labels, props.values()),
+        )
     }
 
     /// The route for a single-key `=`/`IN` seek (ADR-0614). Read by the
@@ -327,13 +346,10 @@ impl Graph {
         key: &str,
         values: &[Value],
     ) -> EqualityRoute {
-        if self.range_serves_key(labels, key) {
-            EqualityRoute::Declared
-        } else if Self::equality_postings_serve(labels, values.iter()) {
-            EqualityRoute::Postings
-        } else {
-            EqualityRoute::Scan
-        }
+        EqualityRoute::choose(
+            self.range_serves_key(labels, key),
+            Self::equality_postings_serve(labels, values),
+        )
     }
 
     /// Whether the lazy pair a Postings-route serve of `(labels, key)`
@@ -385,27 +401,39 @@ impl Graph {
         let Some((key, value)) = props.first_key_value() else {
             return Vec::new();
         };
-        let Some(gk) = GroupKey::for_property_index(value) else {
+        let Some(gk) = GroupKey::for_equality_probe(value) else {
             return Vec::new();
         };
         let Some((lid, kid)) = self.smallest_serve_pair(labels, key) else {
             return Vec::new();
         };
-        let spec = RecheckSpec {
+        let mut walk = RecheckSpec {
             labels,
             props,
             ts,
             cap,
-        };
-        let mut walk = self.recheck_walk(&spec);
+        }
+        .walk(self);
+        self.postings_equality_each(lid, kid, &gk, |id| walk.visit(id));
+        walk.finish()
+    }
+
+    /// Visit each candidate id in `(lid, kid)`'s lazy equality posting bucket
+    /// for `gk`, stopping early when `visit` returns `Break(())`.
+    pub(super) fn postings_equality_each(
+        &self,
+        lid: LabelId,
+        kid: PropKeyId,
+        gk: &GroupKey,
+        mut visit: impl FnMut(NodeId) -> std::ops::ControlFlow<()>,
+    ) {
         self.with_prop_pair(lid, kid, |st| {
-            for id in st.postings.ids(&gk) {
-                if walk.visit(*id).is_break() {
+            for &id in st.postings.ids(gk) {
+                if visit(id).is_break() {
                     break;
                 }
             }
         });
-        walk.finish()
     }
 
     /// The single-key `=`/`IN` serve from the lazy equality postings

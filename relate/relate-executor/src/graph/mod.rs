@@ -103,6 +103,7 @@ pub use pin::{DetachedPin, PinHandle, SnapshotPin};
 pub use vortex_store::{attach_vortex_store, VortexStore};
 mod range_seek;
 mod rebuild;
+mod recheck;
 mod redo_preflight;
 mod rel_postings;
 pub(crate) use range_seek::{range_holds, EqualityValues, RangeSeek};
@@ -110,6 +111,7 @@ mod restore;
 mod schema_api;
 mod services;
 mod shard;
+mod single_prop_seek;
 // Research-only (speed-of-light kernels), quarantined behind the
 // non-default `research` cargo feature (ADR-0476): absent from every
 // default build and every bundle.

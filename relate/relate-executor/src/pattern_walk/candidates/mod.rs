@@ -25,6 +25,7 @@ use relate_names::SmallName;
 
 use crate::eval::expr_vars;
 use crate::overlay::{intersect_ids, union_ids, ExecGraph};
+use crate::pattern_walk::admit::single_label_single_prop;
 use crate::pattern_walk::PatternMapRole;
 use crate::pattern_walk::{binding, pattern_props, Binding, NodeBinding};
 use crate::row::Row;
@@ -652,7 +653,9 @@ fn binding_arm_stream(
         Admitted::Empty => return Ok(CandidateStream::Ids(Vec::new())),
         // A nameless element has no variable a seek targets: only a scan
         // answers it.
-        Admitted::Scan => return scan_stream(graph, np, props, cap, tail),
+        Admitted::Scan => {
+            return scan_stream(graph, np, Some((row, params)), cap, tail);
+        }
         Admitted::Seek(v) => v,
     };
     // Every conjunct that is a seek on this variable, cheapest first.
@@ -665,7 +668,7 @@ fn binding_arm_stream(
         // the residual conjuncts then apply `=` to every candidate — for a
         // zoned-datetime DST overlap that matches both halves, which an
         // index seek (instant plus zone) does not.
-        return scan_stream(graph, np, || Ok(BTreeMap::new()), cap, tail);
+        return scan_stream(graph, np, None, cap, tail);
     };
     match p.first_answered(graph, plain_want)? {
         Some(Answered::Union(ids)) => return Ok(CandidateStream::Ids(ids)),
@@ -716,7 +719,7 @@ fn binding_arm_stream(
         }
     }
     // No seek served the variable: the scan policy answers it.
-    scan_stream(graph, np, props, cap, tail)
+    scan_stream(graph, np, Some((row, params)), cap, tail)
 }
 
 /// The point ask's arm ([`point_candidates_capped`]): the classification
@@ -782,6 +785,23 @@ fn map_thunk<'a>(
     }
 }
 
+/// Try a single-label single-property point seek, avoiding map evaluation and allocations.
+fn try_single_prop_scan(
+    graph: &ExecGraph<'_>,
+    np: &NodePattern,
+    props: Option<(&Row, &BTreeMap<String, Value>)>,
+    cap: Option<usize>,
+) -> Result<Option<Vec<NodeId>>> {
+    let Some((row, params)) = props else {
+        return Ok(None);
+    };
+    let Some((label, key, val)) = single_label_single_prop(graph, row, np, params)? else {
+        return Ok(None);
+    };
+    let ids = label.with_str(|l| graph.lookup_single_prop_upto(l, key, &val, cap));
+    Ok(Some(ids))
+}
+
 /// The one scan policy, every site that answers a node pattern with a
 /// scan: the label/property lookup a static label conjunction allows
 /// (the caller's property map — the binding arm's nameless arm and
@@ -796,10 +816,17 @@ fn map_thunk<'a>(
 fn scan_stream(
     graph: &ExecGraph<'_>,
     np: &NodePattern,
-    props: impl FnOnce() -> Result<BTreeMap<String, Value>>,
+    props: Option<(&Row, &BTreeMap<String, Value>)>,
     cap: Option<usize>,
     tail: ScanTail,
 ) -> Result<CandidateStream> {
+    let eval_props =
+        |props: Option<(&Row, &BTreeMap<String, Value>)>| -> Result<BTreeMap<String, Value>> {
+            match props {
+                Some((row, params)) => map_thunk(graph, row, np, params)(),
+                None => Ok(BTreeMap::new()),
+            }
+        };
     // One classification of the label-scan shape, the same
     // [`NodePattern::label_scan`] the exactness predicate reads — the
     // two shapes are exclusive, so the `FnOnce` map evaluates at most
@@ -809,15 +836,17 @@ fn scan_stream(
         // Exact arm's list is the whole requirement, the Superset
         // arm's a base the per-candidate check narrows.
         LabelScanShape::Exact | LabelScanShape::Superset => {
-            // Same render-once bridge as the seek loop above.
-            let labels = pattern_labels(np);
             // The streaming tail: the label union itself, never the
             // materialized lookup — a superset the consumer narrows, like
             // every `CandidateStream` scan arm.
             if tail == ScanTail::Stream {
-                return Ok(CandidateStream::LabelUnion(labels));
+                return Ok(CandidateStream::LabelUnion(pattern_labels(np)));
             }
-            if let Some(ids) = graph.lookup_nodes_upto(&labels, &props()?, cap) {
+            if let Some(ids) = try_single_prop_scan(graph, np, props, cap)? {
+                return Ok(CandidateStream::Ids(ids));
+            }
+            let labels = pattern_labels(np);
+            if let Some(ids) = graph.lookup_nodes_upto(&labels, &eval_props(props)?, cap) {
                 return Ok(CandidateStream::Ids(ids));
             }
             // The lookup's one decline is the both-empty shape (no labels, no
@@ -825,7 +854,7 @@ fn scan_stream(
             // so the all-nodes scan below answers it.
         }
         LabelScanShape::Disjunction(arms) => {
-            if let Some(ids) = scan_disjunction_arms(graph, &arms, &props()?, cap)? {
+            if let Some(ids) = scan_disjunction_arms(graph, &arms, &eval_props(props)?, cap)? {
                 return Ok(CandidateStream::Ids(ids));
             }
             let mut labels = Vec::with_capacity(arms.disjuncts().len());

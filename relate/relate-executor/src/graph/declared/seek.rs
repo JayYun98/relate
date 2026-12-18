@@ -10,9 +10,9 @@ use relate_core::{NodeId, Result, Value};
 use relate_ir::BinaryOp;
 use relate_names::{LabelId, PropKeyId};
 
-use super::index_lookup::RecheckSpec;
 use super::index_postings::EqualityRoute;
 use super::order::{self, SpatialSeek, StringIndex, StringSeek};
+use super::recheck::RecheckSpec;
 use super::{intersect_acc, point, text, DrainState};
 use crate::graph::range_seek::cmp_holds;
 use crate::graph::*;
@@ -122,7 +122,11 @@ impl Graph {
         ts: u64,
     ) -> Option<Vec<NodeId>> {
         let slice = values.as_slice();
-        match self.values_equality_route(labels, key, slice) {
+        if labels.len() == 1 && slice.len() == 1 {
+            return self.serve_single_prop_equality(&labels[0], key, &slice[0], ts, None);
+        }
+        let route = self.values_equality_route(labels, key, slice);
+        match route {
             EqualityRoute::Declared => self.lookup_range_values(labels, key, values, ts),
             EqualityRoute::Postings => Some(self.postings_equality_serve(labels, key, values, ts)),
             EqualityRoute::Scan => self.prop_store_equality(labels, key, slice, ts, None),
@@ -201,12 +205,22 @@ impl Graph {
         }
     }
 
+    /// True when a declared RANGE index covers `(lid, kid)`.
+    pub(in crate::graph) fn range_serves_pair(&self, lid: LabelId, kid: PropKeyId) -> bool {
+        self.indexes.range_pairs.contains_key(&(lid, kid))
+    }
+
     /// True when a declared RANGE index covers `(labels, key)` — the
     /// single-key form of [`Self::range_serves_equality`]'s map form,
     /// the WHERE-form seek's half of the route decision.
     pub(crate) fn range_serves_key(&self, labels: &[String], key: &str) -> bool {
-        self.indexed_labels(labels, key, &self.indexes.range_pairs)
-            .is_some()
+        let Some(kid) = self.interner.key_id(key) else {
+            return false;
+        };
+        labels
+            .iter()
+            .filter_map(|l| self.interner.label_id(l))
+            .any(|lid| self.range_serves_pair(lid, kid))
     }
 
     fn range_values_cardinality(
@@ -288,13 +302,13 @@ impl Graph {
         }
         let (_, lid, kid, value) = best?;
         let st = self.indexes.range_pairs.get(&(lid, kid))?;
-        let spec = RecheckSpec {
+        let mut walk = RecheckSpec {
             labels,
             props,
             ts,
             cap: Some(cap),
-        };
-        let mut walk = self.recheck_walk(&spec);
+        }
+        .walk(self);
         order::equality_each(&st, value, |id| walk.visit(id));
         Some(walk.finish())
     }
@@ -326,6 +340,19 @@ impl Graph {
         self.drain_pair(&self.indexes.range_pairs, lid, kid);
         let st = self.indexes.range_pairs.get(&(lid, kid))?;
         Some(order::equality_ids(&st, value))
+    }
+
+    pub(in crate::graph) fn range_equality_each(
+        &self,
+        lid: LabelId,
+        kid: PropKeyId,
+        value: &Value,
+        visit: impl FnMut(NodeId) -> std::ops::ControlFlow<()>,
+    ) -> Option<()> {
+        self.drain_pair(&self.indexes.range_pairs, lid, kid);
+        let st = self.indexes.range_pairs.get(&(lid, kid))?;
+        order::equality_each(&st, value, visit);
+        Some(())
     }
 
     pub(crate) fn lookup_spatial_seek(

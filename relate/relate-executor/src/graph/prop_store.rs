@@ -719,6 +719,26 @@ impl AttachedStore {
     }
 }
 
+/// Whether a candidate resolution consults the attached store: the
+/// ordinary path consults ([`StoreConsult::Consult`]); the equality
+/// serve's per-value fallback rides [`StoreConsult::Bypass`] because its
+/// one whole-list consult already asked and was declined — a typed
+/// policy, not a caller's bare bool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::graph) enum StoreConsult {
+    Consult,
+    Bypass,
+}
+
+/// The store answer's acceptance protocol: the engine's candidate
+/// merge is a two-pointer union over ascending, deduplicated sides,
+/// so an out-of-crate answer that is unsorted or repeats ids would
+/// silently corrupt the merge — decline to the index route.
+fn store_answer(ids: Vec<NodeId>) -> Option<Vec<NodeId>> {
+    let ascending_dedup = ids.windows(2).all(|pair| pair[0] < pair[1]);
+    ascending_dedup.then_some(ids)
+}
+
 impl Graph {
     /// Install an experimental property store (ADR-0665 A/B): point reads
     /// and the equality/aggregate lookups then route to it.
@@ -754,6 +774,20 @@ impl Graph {
             .filter(|store| store.serves_at(ts))
     }
 
+    /// Whether the attached property store preempts a cold lazy pair: when
+    /// store consultation is permitted, the pair has not been built yet, and
+    /// an attached store is actively serving at `ts`.
+    pub(in crate::graph) fn store_preempts_cold_pair(
+        &self,
+        consult: StoreConsult,
+        pair: (LabelId, PropKeyId),
+        ts: u64,
+    ) -> bool {
+        consult == StoreConsult::Consult
+            && !self.prop_pair_built(pair)
+            && self.serving_store(ts).is_some()
+    }
+
     /// [`Self::serving_store`] as an owned handle — the per-statement
     /// resolution's one-time call (ADR-0665 A/B): a statement's read guard
     /// pins the publication epoch, so this answer cannot move while the
@@ -777,7 +811,7 @@ impl Graph {
     /// leaves the lookup to the index route.
     pub(crate) fn prop_store_equality(
         &self,
-        labels: &[String],
+        labels: &[impl AsRef<str>],
         key: &str,
         values: &[Value],
         ts: u64,
@@ -786,14 +820,7 @@ impl Graph {
         let store = self.serving_store(ts)?;
         let (kid, lids) = self.resolved_serving(store, labels, key)?;
         let ids = store.equality(&lids, kid, values, cap)?;
-        // The store answer's acceptance protocol (the folds alignment
-        // and `null_group`'s checked subtraction are the siblings): the
-        // engine's candidate merge is a two-pointer union over ascending,
-        // deduplicated sides, so an out-of-crate answer that is unsorted
-        // or repeats ids would silently corrupt the merge — decline to
-        // the index route, the one answer to a broken store.
-        let ascending_dedup = ids.windows(2).all(|pair| pair[0] < pair[1]);
-        ascending_dedup.then_some(ids)
+        store_answer(ids)
     }
 
     /// The store's aggregate arm for ADR-0611's ladder — the folds rung.
@@ -887,7 +914,7 @@ impl Graph {
     fn resolved_serving(
         &self,
         store: &Arc<dyn PropStore>,
-        labels: &[String],
+        labels: &[impl AsRef<str>],
         key: &str,
     ) -> Option<(PropKeyId, Vec<LabelId>)> {
         // A key no node carries, or one whose values the store does not
@@ -896,13 +923,7 @@ impl Graph {
         if !store.carries(kid) {
             return None;
         }
-        let lids = self.interned_labels(labels)?;
+        let lids = self.intern_labels(labels)?;
         Some((kid, lids))
-    }
-
-    /// The interned ids of every label, or `None` when one was never
-    /// interned (no node carries it, so the answer is empty).
-    fn interned_labels(&self, labels: &[String]) -> Option<Vec<LabelId>> {
-        labels.iter().map(|label| self.label_id(label)).collect()
     }
 }

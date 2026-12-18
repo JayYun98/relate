@@ -26,9 +26,9 @@ impl<'a> ExecGraph<'a> {
     /// [`ExecGraph::lookup_nodes`] for a caller that only needs to know
     /// whether more than `cap` nodes match ([`Graph::lookup_nodes_upto_at`]
     /// carries the contract: at most `cap` ids is the complete answer, a
-    /// longer one only its length). A view with write scratch answers in
-    /// full: a truncated base subset could lose members to the scratch's
-    /// deletions and read as complete.
+    /// longer one only its length). A view whose overlay changes node
+    /// membership answers in full: a truncated base subset could lose members
+    /// to the scratch's deletions and read as complete.
     pub fn lookup_nodes_upto(
         &self,
         labels: &[String],
@@ -39,12 +39,12 @@ impl<'a> ExecGraph<'a> {
         // The base's own answer carries the both-empty policy (its only
         // `None` is the `Unindexed` arm), so the overlay propagates it
         // instead of re-checking the fact beside a handled form of it.
-        let Some(cell) = self.scratch else {
-            // The read-only view: the base answer is already
-            // visibility-filtered at the snapshot and nothing merges into
-            // it, so the capped answer is the view's own.
+        if !self.overlay_changes_node_membership() {
             return self.base.lookup_nodes_upto_at(labels, props, ts, cap);
-        };
+        }
+        let cell = self
+            .scratch
+            .expect("overlay_changes_node_membership requires scratch");
         // A view with write scratch asks the base uncapped: a truncated
         // base subset could lose members to the scratch's deletions.
         let mut ids = self.base.lookup_nodes_upto_at(labels, props, ts, None)?;
@@ -188,7 +188,7 @@ impl<'a> ExecGraph<'a> {
         values: &EqualityValues,
         cap: usize,
     ) -> Option<Vec<NodeId>> {
-        if self.scratch.is_some() {
+        if self.overlay_changes_node_membership() {
             return self.merge_scratch_lookup(
                 labels,
                 key,
@@ -249,27 +249,59 @@ impl<'a> ExecGraph<'a> {
         )
     }
 
-    fn merge_scratch_lookup(
+    pub(crate) fn lookup_single_prop_upto(
         &self,
-        labels: &[String],
+        label: &str,
+        key: &str,
+        value: &Value,
+        cap: Option<usize>,
+    ) -> Vec<NodeId> {
+        if !self.overlay_changes_node_membership() {
+            return self.base.lookup_single_prop_upto_at(
+                label,
+                key,
+                value,
+                self.snapshot_ts(),
+                cap,
+            );
+        }
+        self.merge_scratch_lookup(
+            &[label],
+            key,
+            |v| v.eq_non_null(value),
+            Some(
+                self.base
+                    .lookup_single_prop_upto_at(label, key, value, self.snapshot_ts(), None),
+            ),
+        )
+        .expect("overlay_changes_node_membership is true, base is Some")
+    }
+
+    fn merge_scratch_lookup<S: AsRef<str>>(
+        &self,
+        labels: &[S],
         key: &str,
         pred: impl Fn(&Value) -> bool,
         base: Option<Vec<NodeId>>,
     ) -> Option<Vec<NodeId>> {
+        if !self.overlay_changes_node_membership() {
+            return base;
+        }
         let mut ids = base?;
         ids.retain(|id| self.node_exists(*id));
-        if let Some(cell) = self.scratch {
-            // The same ascending-list merge `lookup_nodes_upto` reads: the
-            // scratch's matches come back ascending and `union_ids` merges
-            // them with the ascending base — no duplicate guard, no closing
-            // re-sort. `node_exists` keeps the one visibility prologue (a
-            // scratch deletion hides the copy).
-            let mut adds = scratch_adds(cell, |n| {
-                Graph::node_carries_labels(n, labels) && n.properties().get(key).is_some_and(&pred)
-            });
-            adds.retain(|id| self.node_exists(*id));
-            ids = union_ids(ids, adds);
-        }
+        let cell = self
+            .scratch
+            .expect("overlay_changes_node_membership requires scratch");
+        // The same ascending-list merge `lookup_nodes_upto` reads: the
+        // scratch's matches come back ascending and `union_ids` merges
+        // them with the ascending base — no duplicate guard, no closing
+        // re-sort. `node_exists` keeps the one visibility prologue (a
+        // scratch deletion hides the copy).
+        let mut adds = scratch_adds(cell, |n| {
+            Graph::node_carries_labels(n, labels) && n.properties().get(key).is_some_and(&pred)
+        });
+        adds.retain(|id| self.node_exists(*id));
+        ids = union_ids(ids, adds);
         Some(ids)
     }
 }
