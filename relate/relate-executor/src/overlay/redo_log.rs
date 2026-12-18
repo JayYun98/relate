@@ -10,13 +10,14 @@
 //! fingerprint follows the same protocol: it is remembered only after a
 //! validation returned `Ok` (ADR-0174).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::mem::size_of;
 use std::sync::Arc;
 
 use relate_catalog::ConstraintDef;
 use relate_core::{NodeId, PropertyMap};
 
+use crate::hash_seed::IdMap;
 use crate::redo::RedoOp;
 
 /// In-log record. A create node is the common case and stays inline: id
@@ -160,15 +161,54 @@ struct FoldTarget {
     billed: u64,
 }
 
+const fn fold_bucket_stride() -> u64 {
+    (size_of::<NodeId>() + size_of::<FoldTarget>() + 1) as u64
+}
+
+/// Explicit lifecycle state machine for [`FoldIndex`]:
+/// - `Empty`: no unsealed `CreateNode` exists yet (`SET`-only statements exit
+///   `try_fold` in one branch without scanning `ops`).
+/// - `Lazy { unsealed_start }`: at least one unsealed `CreateNode` exists at or
+///   after `unsealed_start`, and no additive `SetNodeProp` has arrived yet
+///   (no hashing or map inserts on `CREATE`-only statements).
+/// - `Indexed`: `FoldIndex::nodes` holds the active foldable `CreateNode` slots
+///   since the last seal.
+///
+/// Any retained `IdMap` capacity lives on `FoldIndex::nodes` and is priced by
+/// [`FoldIndex::resident_bytes`] in every state (zero before the first fold).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FoldState {
+    #[default]
+    Empty,
+    Lazy {
+        unsealed_start: usize,
+    },
+    Indexed,
+}
+
+fn apply_fold_op(nodes: &mut IdMap<NodeId, FoldTarget>, idx: usize, live: &LiveRedo) {
+    match live {
+        LiveRedo::CreateNode { id, .. } => {
+            nodes.insert(*id, FoldTarget { idx, billed: 0 });
+        }
+        LiveRedo::Other(op) => {
+            if let Some(id) = op.retires_node_fold() {
+                nodes.remove(&id);
+            }
+        }
+    }
+}
+
 /// Pure index of still-foldable `CreateNode` slots in [`RedoLog::ops`],
 /// tracking each target's slot index and billed property-map bytes.
 /// Snapshotted whole inside [`RedoCursor`] before sealing so rollback
 /// restores targets and billed bytes atomically.
 #[derive(Clone, Debug, Default)]
 struct FoldIndex {
-    /// Active foldable `CreateNode` entries; cleared by [`Self::seal`] so
-    /// operations before a seal boundary cannot be folded into.
-    nodes: HashMap<NodeId, FoldTarget>,
+    /// Active foldable `CreateNode` lifecycle (see [`FoldState`]).
+    state: FoldState,
+    /// Reusable `IdMap` buffer for active foldable `CreateNode` slots (see [`FoldState`]).
+    nodes: IdMap<NodeId, FoldTarget>,
     /// Cumulative property-map heap bytes billed for folded `CreateNode` payloads.
     billed_map_bytes: u64,
 }
@@ -195,38 +235,50 @@ impl FoldSlot<'_> {
 }
 
 impl FoldIndex {
+    /// Clear active targets and return to [`FoldState::Empty`], keeping any
+    /// retained `nodes` capacity in place.
     fn seal(&mut self) {
         self.nodes.clear();
+        self.state = FoldState::Empty;
     }
 
-    fn entry(&mut self, id: NodeId) -> Option<FoldSlot<'_>> {
+    fn entry(&mut self, id: NodeId, ops: &[LiveRedo]) -> Option<FoldSlot<'_>> {
+        match self.state {
+            FoldState::Empty => return None,
+            FoldState::Lazy { unsealed_start } => {
+                for (offset, live) in ops[unsealed_start..].iter().enumerate() {
+                    apply_fold_op(&mut self.nodes, unsealed_start + offset, live);
+                }
+                self.state = FoldState::Indexed;
+            }
+            FoldState::Indexed => {}
+        }
         self.nodes.get_mut(&id).map(|target| FoldSlot {
             target,
             billed_map_bytes: &mut self.billed_map_bytes,
         })
     }
 
-    /// Update the fold map for a newly appended `live` op at `idx`: register
-    /// new `CreateNode`s, and retire any node hit by a delete, property removal,
-    /// or unfolded property set so later sets never reorder ahead of it.
+    /// Update the fold state for a newly appended `live` op at `idx`: record
+    /// the first unsealed `CreateNode` lazily, or maintain `nodes` once folding
+    /// is active.
     fn note_appended(&mut self, idx: usize, live: &LiveRedo) {
-        match live {
-            LiveRedo::CreateNode { id, .. } => {
-                self.nodes.insert(*id, FoldTarget { idx, billed: 0 });
-            }
-            LiveRedo::Other(op) => {
-                if let Some(id) = op.retires_node_fold() {
-                    self.nodes.remove(&id);
+        match self.state {
+            FoldState::Empty => {
+                if matches!(live, LiveRedo::CreateNode { .. }) {
+                    self.state = FoldState::Lazy {
+                        unsealed_start: idx,
+                    };
                 }
             }
+            FoldState::Lazy { .. } => {}
+            FoldState::Indexed => apply_fold_op(&mut self.nodes, idx, live),
         }
     }
 
     fn resident_bytes(&self) -> u64 {
-        crate::memory::vec_heap_exact(
-            self.nodes.capacity(),
-            (size_of::<NodeId>() + size_of::<FoldTarget>()) as u64,
-        ) + self.billed_map_bytes
+        crate::memory::id_map_heap(self.nodes.capacity(), fold_bucket_stride())
+            + self.billed_map_bytes
     }
 }
 
@@ -248,7 +300,7 @@ impl RedoLog {
     fn try_fold(&mut self, op: RedoOp) -> Option<RedoOp> {
         match op {
             RedoOp::SetNodeProp { id, key, value } if !value.is_null() => {
-                let Some(mut slot) = self.state.fold.entry(id) else {
+                let Some(mut slot) = self.state.fold.entry(id, &self.ops) else {
                     return Some(RedoOp::SetNodeProp { id, key, value });
                 };
                 let LiveRedo::CreateNode { properties, .. } = &mut self.ops[slot.idx()] else {
