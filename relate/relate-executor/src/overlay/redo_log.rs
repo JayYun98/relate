@@ -10,7 +10,7 @@
 //! fingerprint follows the same protocol: it is remembered only after a
 //! validation returned `Ok` (ADR-0174).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::sync::Arc;
 
@@ -128,35 +128,148 @@ impl ValidatedCatalog {
     }
 }
 
+/// Cursor-restored validation and fold state.
+#[derive(Clone, Debug, Default)]
+struct RedoState {
+    validated: usize,
+    validated_catalog: Option<ValidatedCatalog>,
+    fold: FoldIndex,
+}
+
+/// Index entry for a still-foldable `CreateNode` in `ops`, tracking both its
+/// slot index and the property-map bytes already billed into `FoldIndex::billed_map_bytes`.
+#[derive(Clone, Copy, Debug)]
+struct FoldTarget {
+    idx: usize,
+    billed: u64,
+}
+
+/// Pure index of still-foldable `CreateNode` slots in [`RedoLog::ops`],
+/// tracking each target's slot index and billed property-map bytes.
+/// Snapshotted whole inside [`RedoCursor`] before sealing so rollback
+/// restores targets and billed bytes atomically.
+#[derive(Clone, Debug, Default)]
+struct FoldIndex {
+    /// Active foldable `CreateNode` entries; cleared by [`Self::seal`] so
+    /// operations before a seal boundary cannot be folded into.
+    nodes: HashMap<NodeId, FoldTarget>,
+    /// Cumulative property-map heap bytes billed for folded `CreateNode` payloads.
+    billed_map_bytes: u64,
+}
+
+/// Mutable handle to one active [`FoldTarget`] and its owning `FoldIndex`'s
+/// byte tally, keeping the signed byte-update invariant inside [`FoldIndex`].
+struct FoldSlot<'a> {
+    target: &'a mut FoldTarget,
+    billed_map_bytes: &'a mut u64,
+}
+
+impl FoldSlot<'_> {
+    fn idx(&self) -> usize {
+        self.target.idx
+    }
+
+    fn bill(&mut self, after: u64) {
+        *self.billed_map_bytes = self
+            .billed_map_bytes
+            .saturating_sub(self.target.billed)
+            .saturating_add(after);
+        self.target.billed = after;
+    }
+}
+
+impl FoldIndex {
+    fn seal(&mut self) {
+        self.nodes.clear();
+    }
+
+    fn entry(&mut self, id: NodeId) -> Option<FoldSlot<'_>> {
+        self.nodes.get_mut(&id).map(|target| FoldSlot {
+            target,
+            billed_map_bytes: &mut self.billed_map_bytes,
+        })
+    }
+
+    /// Update the fold map for a newly appended `live` op at `idx`: register
+    /// new `CreateNode`s, and retire any node hit by a delete, property removal,
+    /// or unfolded property set so later sets never reorder ahead of it.
+    fn note_appended(&mut self, idx: usize, live: &LiveRedo) {
+        match live {
+            LiveRedo::CreateNode { id, .. } => {
+                self.nodes.insert(*id, FoldTarget { idx, billed: 0 });
+            }
+            LiveRedo::Other(op) => {
+                if let Some(id) = op.retires_node_fold() {
+                    self.nodes.remove(&id);
+                }
+            }
+        }
+    }
+
+    fn resident_bytes(&self) -> u64 {
+        crate::memory::vec_heap_exact(
+            self.nodes.capacity(),
+            (size_of::<NodeId>() + size_of::<FoldTarget>()) as u64,
+        ) + self.billed_map_bytes
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct RedoLog {
     ops: Vec<LiveRedo>,
     /// Ascending positions in `ops` of the catalog ops
     /// ([`RedoOp::is_catalog`]), so schema overlays replay only those.
     catalog: Vec<usize>,
-    /// `ops[..validated]` passed constraint validation. Never exceeds
-    /// `ops.len()`: `push` only grows `ops`, `take` resets both, and
-    /// `mark_validated` accepts only an end `unvalidated` handed out.
-    validated: usize,
-    /// The catalog the last successful validation ran against
-    /// (ADR-0174); `None` until the first one. The first validation needs
-    /// no diff: its slice holds every write the scratch has made, each
-    /// checked against the full current catalog.
-    validated_catalog: Option<ValidatedCatalog>,
+    state: RedoState,
 }
 
 impl RedoLog {
-    pub(super) fn push(&mut self, op: RedoOp) {
-        if op.is_catalog() {
-            self.catalog.push(self.ops.len());
+    /// Attempt to fold an additive (`!value.is_null()`) `SetNodeProp` into its
+    /// unsealed `CreateNode` in `self.ops`. Returns `None` when folded, or
+    /// `Some(op)` to append. Null sets and `RemoveNodeProp` never fold so
+    /// `RedoLog::mentions(PropertyKey)` preserves key mentions and later sets
+    /// cannot reorder ahead of a removal.
+    fn try_fold(&mut self, op: RedoOp) -> Option<RedoOp> {
+        match op {
+            RedoOp::SetNodeProp { id, key, value } if !value.is_null() => {
+                let Some(mut slot) = self.state.fold.entry(id) else {
+                    return Some(RedoOp::SetNodeProp { id, key, value });
+                };
+                let LiveRedo::CreateNode { properties, .. } = &mut self.ops[slot.idx()] else {
+                    unreachable!("a fold target's slot is its CreateNode");
+                };
+                let props = Arc::make_mut(properties);
+                props.insert(key, value);
+                if relate_core::tokens::workspace_accounting() {
+                    slot.bill(crate::workspace::created_property_delta(props));
+                }
+                None
+            }
+            other => Some(other),
         }
-        self.ops.push(LiveRedo::from_op(op));
     }
 
-    /// Bytes of the reserved redo buffer. Create slots are the compact
-    /// record; the buffer is what stays resident while the statement runs.
+    pub(super) fn push(&mut self, op: RedoOp) {
+        let Some(op) = self.try_fold(op) else {
+            return;
+        };
+
+        let is_catalog = op.is_catalog();
+        let idx = self.ops.len();
+        let live = LiveRedo::from_op(op);
+        self.state.fold.note_appended(idx, &live);
+        self.ops.push(live);
+        if is_catalog {
+            self.catalog.push(idx);
+            self.state.fold.seal();
+        }
+    }
+
+    /// Resident bytes of the redo log: op slots, the created-node fold index,
+    /// and property maps owned in place via folding.
     pub(super) fn reserved_bytes(&self) -> u64 {
-        self.ops.capacity() as u64 * size_of::<LiveRedo>() as u64
+        crate::memory::vec_heap_exact(self.ops.capacity(), size_of::<LiveRedo>() as u64)
+            + self.state.fold.resident_bytes()
     }
 
     pub(super) fn len(&self) -> usize {
@@ -210,6 +323,10 @@ impl RedoLog {
     /// the end — a broken cursor, never an empty read: the one caller (the
     /// commit-cap tally) refuses it, because reading it as nothing would
     /// silently undercount. `from == len` is an ordinary empty delta.
+    ///
+    /// Reads never advance the fold floor: the immutability frontier is
+    /// sealed exclusively by mutating boundaries ([`Self::cursor`],
+    /// [`Self::mark_validated`], and catalog ops).
     pub(super) fn ops_since(&self, from: usize) -> Option<Vec<RedoOp>> {
         (from <= self.ops.len()).then(|| self.ops[from..].iter().map(LiveRedo::to_op).collect())
     }
@@ -227,13 +344,13 @@ impl RedoLog {
     /// position just past them: the `end` to mark once they validate.
     pub(super) fn unvalidated(&self) -> (Vec<RedoOp>, usize) {
         debug_assert!(
-            self.validated <= self.ops.len(),
+            self.state.validated <= self.ops.len(),
             "validation cursor {} past the redo log ({} ops)",
-            self.validated,
+            self.state.validated,
             self.ops.len()
         );
         (
-            self.ops[self.validated..]
+            self.ops[self.state.validated..]
                 .iter()
                 .map(LiveRedo::to_op)
                 .collect(),
@@ -245,24 +362,25 @@ impl RedoLog {
     /// [`Self::unvalidated`] returned, after that slice validated `Ok`.
     pub(super) fn mark_validated(&mut self, end: usize) {
         debug_assert!(
-            self.validated <= end && end <= self.ops.len(),
+            self.state.validated <= end && end <= self.ops.len(),
             "mark_validated({end}) outside {}..={}",
-            self.validated,
+            self.state.validated,
             self.ops.len()
         );
-        self.validated = end;
+        self.state.validated = end;
+        self.state.fold.seal();
     }
 
     /// The catalog the last successful validation ran against (ADR-0174).
     pub(super) fn validated_catalog(&self) -> Option<&ValidatedCatalog> {
-        self.validated_catalog.as_ref()
+        self.state.validated_catalog.as_ref()
     }
 
     /// Remember `catalog` as what the scratch's validations have checked,
     /// after one returned `Ok` (ADR-0174) — the validate-then-mark
     /// protocol of [`Self::mark_validated`].
     pub(super) fn remember_validated_catalog(&mut self, catalog: ValidatedCatalog) {
-        self.validated_catalog = Some(catalog);
+        self.state.validated_catalog = Some(catalog);
     }
 
     /// Cursor a rollback restores. The op vec stays with the live log so a
@@ -270,12 +388,12 @@ impl RedoLog {
     /// copy — and so per-batch capture is O(1) in the accumulated ops, not
     /// a quadratic by-value copy on the no-sink path where each batch
     /// re-captures over an ever-growing log.
-    pub(super) fn cursor(&self) -> RedoCursor {
+    pub(super) fn cursor(&mut self) -> RedoCursor {
+        let prev_state = self.state.clone();
+        self.state.fold.seal();
         RedoCursor {
             len: self.ops.len(),
-            catalog: self.catalog.clone(),
-            validated: self.validated,
-            validated_catalog: self.validated_catalog.clone(),
+            state: prev_state,
         }
     }
 
@@ -298,9 +416,8 @@ impl RedoLog {
             self.ops.len()
         );
         self.ops.truncate(cursor.len);
-        self.catalog = cursor.catalog;
-        self.validated = cursor.validated;
-        self.validated_catalog = cursor.validated_catalog;
+        self.state = cursor.state;
+        self.catalog.retain(|&i| i < cursor.len);
     }
 }
 
@@ -309,9 +426,7 @@ impl RedoLog {
 #[derive(Clone, Debug)]
 pub(super) struct RedoCursor {
     len: usize,
-    catalog: Vec<usize>,
-    validated: usize,
-    validated_catalog: Option<ValidatedCatalog>,
+    state: RedoState,
 }
 
 #[cfg(test)]

@@ -7,9 +7,10 @@ use std::sync::atomic::AtomicUsize;
 use super::test_support::run_write;
 use super::ExecGraph;
 use crate::exec::test_support::{
-    exec_write_batched, exec_write_uncommitted, write_scratch, ApplySink,
+    exec_write_batched, exec_write_uncommitted, exec_write_with_params, write_scratch, ApplySink,
 };
 use crate::graph::Graph;
+use crate::redo::RedoOp;
 use relate_core::Value;
 
 #[test]
@@ -166,4 +167,42 @@ fn add_labels_to_a_missing_node_counts_no_label() {
     let view = ExecGraph::write(&g, &scratch);
     view.add_labels(999, &["Ghost".into()]);
     assert_eq!(view.stats().labels_added, 0);
+}
+
+#[test]
+fn unwind_create_set_folds_into_create_node_matching_inline_create() {
+    let g = Graph::default();
+
+    let mut rows = Vec::new();
+    for i in 1..=3 {
+        let mut map = BTreeMap::new();
+        map.insert("id".to_string(), Value::Int(i));
+        map.insert(
+            "name".to_string(),
+            Value::String(format!("item_{i}").into()),
+        );
+        rows.push(Value::map(map));
+    }
+    let mut params = BTreeMap::new();
+    params.insert("rows".to_string(), Value::List(rows.into()));
+
+    let queries = [
+        "UNWIND $rows AS r CREATE (n:Kind) SET n = r",
+        "UNWIND $rows AS r CREATE (n:Kind {id: r.id, name: r.name})",
+    ];
+
+    for cypher in queries {
+        let scratch = write_scratch(&g);
+        let res = exec_write_with_params(&g, &scratch, cypher, &params).unwrap();
+
+        assert_eq!(res.stats.nodes_created, 3);
+        assert_eq!(res.stats.properties_set, 6);
+        assert_eq!(res.stats.properties_written, 6);
+
+        let ops = scratch.borrow().redo_ops();
+        assert_eq!(ops.len(), 3);
+        for op in &ops {
+            assert!(matches!(op, RedoOp::CreateNode { .. }));
+        }
+    }
 }
