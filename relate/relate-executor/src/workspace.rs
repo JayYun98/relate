@@ -462,11 +462,9 @@ pub(crate) fn group_map_bytes(groups: &IndexMap<Vec<GroupKey>, Vec<Row>>) -> u64
 }
 
 /// Scratch the statement created. Property values use [`owned_heap`], so a
-/// string still owned by the graph is not billed again. The property map
-/// and the redo log are charged for the slots they reserve, not for a
-/// `BTreeMap` leaf or a catalog-sized record. Redo shares the map `Arc`;
-/// the container is still this statement's, so it is charged without a
-/// strong-count check.
+/// string still owned by the graph is not billed again. Covers created
+/// entities, adjacency, and property state only — redo is excluded so each
+/// reader adds `RedoLog::reserved_bytes()` where its own figure wants it.
 pub(crate) fn scratch_created_bytes(
     nodes: &HashMap<NodeId, Node>,
     rels: &HashMap<RelId, Relationship>,
@@ -474,7 +472,6 @@ pub(crate) fn scratch_created_bytes(
     created_rels: &HashSet<RelId>,
     out_adj: &HashMap<NodeId, Vec<RelId>>,
     in_adj: &HashMap<NodeId, Vec<RelId>>,
-    redo_bytes: u64,
 ) -> u64 {
     let mut bytes = buffer_bytes(created_nodes.len(), size_of::<NodeId>() as u64);
     bytes += buffer_bytes(created_rels.len(), size_of::<RelId>() as u64);
@@ -490,7 +487,6 @@ pub(crate) fn scratch_created_bytes(
     }
     bytes += adj_map_bytes(out_adj);
     bytes += adj_map_bytes(in_adj);
-    bytes += redo_bytes;
     bytes
 }
 

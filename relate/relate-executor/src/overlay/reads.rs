@@ -145,6 +145,38 @@ impl ExecGraph<'_> {
             .resolve(None, || self.base.rel_at(id, self.snapshot_ts()))
     }
 
+    pub(crate) fn refreshed_node(&self, id: NodeId) -> Option<Node> {
+        match self.node_prologue(id, Clone::clone) {
+            ScratchAnswer::Deleted => Some(Node::new(
+                id,
+                Arc::new(Vec::new()),
+                crate::store::empty_properties(),
+            )),
+            ScratchAnswer::Answered(fresh) => Some(fresh),
+            ScratchAnswer::Snapshot => None,
+        }
+    }
+
+    pub(crate) fn refreshed_rel(
+        &self,
+        id: RelId,
+        start: NodeId,
+        end: NodeId,
+        rel_type: &str,
+    ) -> Option<Relationship> {
+        match self.rel_prologue(id, Clone::clone) {
+            ScratchAnswer::Deleted => Some(Relationship::new(
+                id,
+                start,
+                end,
+                rel_type.to_string(),
+                crate::store::empty_properties(),
+            )),
+            ScratchAnswer::Answered(fresh) => Some(fresh),
+            ScratchAnswer::Snapshot => None,
+        }
+    }
+
     pub fn rel_ends(&self, id: RelId) -> Option<(NodeId, NodeId)> {
         self.rel_prologue(id, |r| Some((r.start, r.end)))
             .resolve(None, || self.base.rel_ends_at(id, self.snapshot_ts()))

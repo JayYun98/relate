@@ -503,6 +503,11 @@ impl<'a> ExecGraph<'a> {
             .is_some_and(|cell| cell.borrow().changes_node_membership())
     }
 
+    pub(crate) fn overlay_touches_entities(&self) -> bool {
+        self.scratch
+            .is_some_and(|cell| cell.borrow().touches_entities())
+    }
+
     pub(crate) fn snapshot_ts(&self) -> u64 {
         self.scratch
             .map(|s| s.borrow().snapshot_ts())
@@ -833,6 +838,7 @@ impl<'a> ExecGraph<'a> {
 }
 
 mod adjacency;
+mod batch;
 mod catalog;
 mod label_probe;
 mod materialize;
