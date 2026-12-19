@@ -280,6 +280,7 @@ impl<'a> ClauseVisitor<'a> for ExprNameSink<'_> {
 struct OuterNameSink {
     mentioned: BTreeSet<SmallName>,
     bound: BTreeSet<SmallName>,
+    expands_scope: bool,
 }
 
 impl<'a> ClauseVisitor<'a> for OuterNameSink {
@@ -294,6 +295,17 @@ impl<'a> ClauseVisitor<'a> for OuterNameSink {
         self.bound.extend(clause_anchor_names(clause));
         self.mentioned
             .extend(call_import_vars(clause).iter().cloned());
+        if clause.projects_star()
+            || matches!(
+                clause,
+                Clause::CallSubquery {
+                    scope: crate::CallScope::Wildcard,
+                    ..
+                } | Clause::Catalog(_)
+            )
+        {
+            self.expands_scope = true;
+        }
         ControlFlow::Continue(())
     }
 
@@ -302,6 +314,33 @@ impl<'a> ClauseVisitor<'a> for OuterNameSink {
             expr_var_names(expr, &mut self.mentioned);
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// Which outer bindings an expression subquery body may read:
+/// - [`Self::All`]: at least one clause expands the whole scope (`WITH *`,
+///   `RETURN *`, `CALL (*) { … }`) or carries parser-level expressions lowered
+///   at runtime ([`Clause::Catalog`], e.g. `SHOW … WHERE …` / `SHOW SETTINGS`),
+///   so every outer binding must remain visible.
+/// - [`Self::Named`]: no such clause is present, so only outer bindings named
+///   in the set can be read by the body.
+#[derive(Debug, PartialEq, Eq)]
+pub enum OuterRefs {
+    All,
+    Named(BTreeSet<SmallName>),
+}
+
+/// Which outer bindings `query` may read, collected in one descent:
+/// [`OuterRefs::All`] if any clause expands the whole scope (`WITH *`,
+/// `RETURN *`, `CALL (*) { … }`) or is a [`Clause::Catalog`] whose expressions
+/// are lowered at runtime, otherwise [`OuterRefs::Named`] with every variable
+/// name the body mentions ([`exists_outer_vars`]).
+pub fn subquery_outer_refs(query: &Query) -> OuterRefs {
+    let sink = outer_name_sink(query);
+    if sink.expands_scope {
+        OuterRefs::All
+    } else {
+        OuterRefs::Named(sink.mentioned)
     }
 }
 

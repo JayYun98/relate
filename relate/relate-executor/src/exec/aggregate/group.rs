@@ -25,6 +25,38 @@ use super::seed::{base_role, ItemRole, SeedStore, Taken};
 use super::stream::discover;
 use super::table::{GroupTable, Landing};
 
+/// How a keyless aggregating `WITH` (no explicit `GROUP BY` and no
+/// non-aggregating key items) behaves over an empty input:
+/// - [`Self::Identity`]: emit the single phantom identity row (top-level
+///   queries and `CALL` subqueries).
+/// - [`Self::Drop`]: emit zero rows (expression subqueries `COLLECT` /
+///   `COUNT` / `EXISTS` with at least one outer non-value binding, where
+///   outer bindings act as implicit grouping keys without being rewritten
+///   onto `WITH` items or hashed per row).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum EmptyKeylessAgg {
+    #[default]
+    Identity,
+    Drop,
+}
+
+/// The implicit grouping key expressions of a projection with no explicit
+/// `GROUP BY`: every non-aggregating projection item (`*` included).
+fn implicit_key_exprs(items: &[Projection]) -> impl Iterator<Item = &Expr> {
+    items
+        .iter()
+        .filter(|p| !is_agg_expr(&p.expr))
+        .map(|p| &p.expr)
+}
+
+/// Whether an implicit-grouping projection (`group_by == None`) has no
+/// grouping keys — the one keyless-aggregation predicate shared by
+/// [`Aggregation::open`], `ProjectionClass::group_subclauses`, and the
+/// `MATCH`-fold guard in `match_arm`.
+pub(crate) fn is_implicitly_keyless(items: &[Projection]) -> bool {
+    implicit_key_exprs(items).next().is_none()
+}
+
 /// ADR-0453's one WHERE split, one mode: an aggregating path whose WHERE
 /// carries aggregate calls takes it as HAVING — evaluated once per group
 /// through [`agg_eval`] (aggregate calls fold the group, non-aggregate
@@ -65,6 +97,11 @@ pub(crate) struct GroupSubclauses<'a> {
     /// The star-excluded VALUE bindings — the projection class's own
     /// set, empty when nothing is excluded.
     pub star_excluded: &'a HashSet<String>,
+    /// Whether a keyless aggregation over an empty input emits the phantom
+    /// identity row ([`EmptyKeylessAgg::Identity`]) or zero rows
+    /// ([`EmptyKeylessAgg::Drop`], for aggregating `WITH` inside an
+    /// expression subquery with outer non-value bindings).
+    pub empty_keyless_agg: EmptyKeylessAgg,
 }
 
 impl<'a> GroupSubclauses<'a> {
@@ -91,6 +128,7 @@ impl<'a> GroupSubclauses<'a> {
             where_mode: None,
             import_scope: None,
             star_excluded: super::super::scope::empty_name_set(),
+            empty_keyless_agg: EmptyKeylessAgg::Identity,
         }
     }
 }
@@ -151,11 +189,7 @@ impl<'a> Aggregation<'a> {
             graph,
             match group_by {
                 Some(keys) => keys.iter().map(Cow::Borrowed).collect(),
-                None => items
-                    .iter()
-                    .filter(|p| !is_agg_expr(&p.expr))
-                    .map(|p| Cow::Borrowed(&p.expr))
-                    .collect(),
+                None => implicit_key_exprs(items).map(Cow::Borrowed).collect(),
             },
             rows,
             subclauses.star_excluded,
@@ -209,8 +243,13 @@ impl<'a> Aggregation<'a> {
         // empty set: seed it here, through the same charge sequence a row
         // landing pays, and every input row lands in it — the empty input
         // keeps the seed as its phantom group (the ADR-0453 import scope's
-        // stand-in) and no post-loop insertion is needed.
-        if keyless {
+        // stand-in) and no post-loop insertion is needed. When
+        // `empty_keyless_agg` is `Drop` (an expression subquery's
+        // aggregating `WITH` with outer bindings), skip the pre-seeded
+        // group so 0 input rows emit 0 output rows while >= 1 input rows
+        // still land into a single keyless group without hashing outer
+        // variables.
+        if keyless && this.subclauses.empty_keyless_agg == EmptyKeylessAgg::Identity {
             this.groups.open_keyless(graph, &mut this.bill)?;
         }
         Ok(this)
@@ -297,6 +336,7 @@ impl<'a> Aggregation<'a> {
             where_mode,
             import_scope,
             star_excluded: _,
+            empty_keyless_agg: _,
         } = &subclauses;
         let having = where_mode.and_then(WhereMode::having);
         let mut out = Vec::new();

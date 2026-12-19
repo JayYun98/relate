@@ -17,7 +17,8 @@ use crate::overlay::ExecGraph;
 use crate::row::Row;
 
 use super::agg_fold::FoldedResult;
-use super::classification::ClassSlots;
+use super::aggregate::EmptyKeylessAgg;
+use super::classification::{ClassSlots, ProjectionFields};
 use super::dispatch::ClauseCarrier;
 use super::ladder_facts::{LadderFacts, MatchClauseInputs, MatchOperator};
 use super::match_chain::{open_match_consumer, Landing, MatchConsumer};
@@ -39,6 +40,7 @@ pub(super) struct MatchArm<'a> {
     pub(super) streamed: Option<StreamedClause>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn exec_match_arm<'a>(
     ctx: ExecCtx<'a>,
     mut rows: Vec<Row>,
@@ -46,6 +48,7 @@ pub(super) fn exec_match_arm<'a>(
     i: usize,
     slots: &'a ClassSlots<'a>,
     scope: Scope<'_>,
+    empty_keyless_agg: EmptyKeylessAgg,
     profile: Option<PlanMetricsSite<'a>>,
 ) -> Result<MatchArm<'a>> {
     let value_scope = ctx.value_scope();
@@ -85,6 +88,7 @@ pub(super) fn exec_match_arm<'a>(
                 slots,
                 i,
                 scope,
+                empty_keyless_agg,
                 profile.map(|site| ParkedRecord::at(site, i)),
             )?
         };
@@ -111,9 +115,18 @@ pub(super) fn exec_match_arm<'a>(
             out.carrier = ClauseCarrier::held(rows);
         }
     } else {
+        // An expression subquery with outer bindings drops a keyless
+        // aggregating `WITH` on empty input instead of emitting the phantom
+        // identity row (`EmptyKeylessAgg::Drop`). Decline folded-MATCH fast
+        // paths for that shape so `open_match_fold` (which honors
+        // `EmptyKeylessAgg`) handles the stream instead.
+        let skip_folds_for_empty_keyless_with = clauses
+            .get(i + 1)
+            .and_then(ProjectionFields::from_clause)
+            .is_some_and(|fields| fields.drops_empty_keyless_agg(empty_keyless_agg));
         let wcoj_planned = matches!(planned_strategy, Some(MatchStrategy::WcojIntersect(_)))
             && !super::join::intersect::wcoj_disabled();
-        let wcoj_folded = if !optional && wcoj_planned {
+        let wcoj_folded = if !optional && wcoj_planned && !skip_folds_for_empty_keyless_with {
             super::join::wcoj_entry::try_fold_wcoj_count(
                 ctx.at_clause_offset(i),
                 &rows,
@@ -127,7 +140,7 @@ pub(super) fn exec_match_arm<'a>(
             planned_strategy == Some(&MatchStrategy::HashJoinCrossClause) && !hash_join_disabled();
         let folded = if let Some(folded) = wcoj_folded {
             Some((folded, None))
-        } else if !optional && !skip_folds_for_join {
+        } else if !optional && !skip_folds_for_join && !skip_folds_for_empty_keyless_with {
             try_match_folds(graph, &rows, &clauses[i..], params, value_scope)?
         } else {
             None
@@ -175,9 +188,16 @@ pub(super) fn exec_match_arm<'a>(
             }
             None => {
                 if !optional && wcoj_planned {
-                    if let Some(fused_arm) =
-                        try_fused_wcoj_arm(ctx, &rows, clauses, i, slots, scope, profile)?
-                    {
+                    if let Some(fused_arm) = try_fused_wcoj_arm(
+                        ctx,
+                        &rows,
+                        clauses,
+                        i,
+                        slots,
+                        scope,
+                        empty_keyless_agg,
+                        profile,
+                    )? {
                         return Ok(fused_arm);
                     }
                 }
@@ -187,7 +207,17 @@ pub(super) fn exec_match_arm<'a>(
                     patterns,
                     where_clause: where_clause.as_ref(),
                 };
-                let tail = open_match_tail(ctx, clauses, i, &clause, &rows, slots, scope, profile)?;
+                let tail = open_match_tail(
+                    ctx,
+                    clauses,
+                    i,
+                    &clause,
+                    &rows,
+                    slots,
+                    scope,
+                    empty_keyless_agg,
+                    profile,
+                )?;
                 let mut ladder_facts = None;
                 let landed =
                     run_and_land_tail(graph, tail, &clauses[i + 1..], 0, &mut out, |run_mode| {
@@ -244,6 +274,7 @@ fn open_match_tail<'a>(
     entering: &[Row],
     slots: &'a ClassSlots<'a>,
     scope: Scope<'_>,
+    empty_keyless_agg: EmptyKeylessAgg,
     profile: Option<PlanMetricsSite<'a>>,
 ) -> Result<MatchTailPlan<'a>> {
     let ExecCtx { graph, params, .. } = ctx;
@@ -267,6 +298,7 @@ fn open_match_tail<'a>(
             slots,
             last_idx,
             scope,
+            empty_keyless_agg,
             profile.map(|site| ParkedRecord::at(site, last_idx)),
         )? {
             return Ok(MatchTailPlan::Consumer(Box::new(consumer)));
@@ -373,6 +405,7 @@ fn try_fused_wcoj_arm<'a>(
     i: usize,
     slots: &'a ClassSlots<'a>,
     scope: Scope<'_>,
+    empty_keyless_agg: EmptyKeylessAgg,
     profile: Option<PlanMetricsSite<'a>>,
 ) -> Result<Option<MatchArm<'a>>> {
     let [entering] = rows else {
@@ -408,6 +441,7 @@ fn try_fused_wcoj_arm<'a>(
         rows,
         slots,
         scope,
+        empty_keyless_agg,
         profile,
     )?;
 

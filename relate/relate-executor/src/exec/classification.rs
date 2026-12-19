@@ -15,9 +15,17 @@ use crate::overlay::ExecGraph;
 use crate::row::Row;
 use relate_ir::{Clause, Expr, OrderItem, Projection};
 
-use super::aggregate::GroupSubclauses;
+use super::aggregate::{is_implicitly_keyless, EmptyKeylessAgg, GroupSubclauses};
 use super::order::{resolve_page_bounds, OrderKeys, PageBounds};
 use super::scope::{has_star_item, is_star_item, projection_names};
+
+/// Whether a projection clause is an intermediate `WITH` or a terminal
+/// `RETURN`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectionKind {
+    With,
+    Return,
+}
 
 /// One projection's (`RETURN` / `WITH`) borrowed field bundle, so helpers
 /// over a projection read named fields instead of positional parameters
@@ -25,6 +33,7 @@ use super::scope::{has_star_item, is_star_item, projection_names};
 /// `None` for `RETURN`, the `WITH`'s own filter otherwise.
 #[derive(Clone, Copy)]
 pub(crate) struct ProjectionFields<'a> {
+    pub kind: ProjectionKind,
     pub distinct: bool,
     pub items: &'a [Projection],
     pub group_by: Option<&'a [Expr]>,
@@ -41,7 +50,7 @@ impl<'a> ProjectionFields<'a> {
     /// cap/sink/liveness sites consult this instead of re-destructuring the
     /// same seven fields.
     pub(crate) fn from_clause(clause: &'a Clause) -> Option<Self> {
-        let (distinct, group_by, items, order, skip, limit, where_clause) = match clause {
+        let (kind, distinct, group_by, items, order, skip, limit, where_clause) = match clause {
             Clause::Return {
                 distinct,
                 group_by,
@@ -49,7 +58,16 @@ impl<'a> ProjectionFields<'a> {
                 order,
                 skip,
                 limit,
-            } => (*distinct, group_by, items, order, skip, limit, None),
+            } => (
+                ProjectionKind::Return,
+                *distinct,
+                group_by,
+                items,
+                order,
+                skip,
+                limit,
+                None,
+            ),
             Clause::With {
                 distinct,
                 group_by,
@@ -60,6 +78,7 @@ impl<'a> ProjectionFields<'a> {
                 where_clause,
                 ..
             } => (
+                ProjectionKind::With,
                 *distinct,
                 group_by,
                 items,
@@ -71,6 +90,7 @@ impl<'a> ProjectionFields<'a> {
             _ => return None,
         };
         Some(Self {
+            kind,
             distinct,
             items,
             group_by: group_by.as_deref(),
@@ -92,6 +112,17 @@ impl<'a> ProjectionFields<'a> {
     /// Whether any projected item aggregates.
     pub(crate) fn items_aggregate(&self) -> bool {
         self.items.iter().any(|p| is_agg_expr(&p.expr))
+    }
+
+    /// Whether this projection is a keyless aggregating `WITH` that drops
+    /// the phantom identity row on empty input under `policy` — the single
+    /// predicate shared by [`ProjectionClass::group_subclauses`] and the
+    /// `MATCH`-fold guard in `match_arm`.
+    pub(crate) fn drops_empty_keyless_agg(&self, policy: EmptyKeylessAgg) -> bool {
+        policy == EmptyKeylessAgg::Drop
+            && self.kind == ProjectionKind::With
+            && self.group_by.is_none()
+            && is_implicitly_keyless(self.items)
     }
 
     /// [`Self::from_clause`] for the arm that has already matched a
@@ -358,6 +389,9 @@ pub(crate) struct ProjectionClass<'a> {
     /// off the one plan instead of threading it through every signature.
     /// Empty means nothing is excluded.
     pub(crate) star_excluded: HashSet<String>,
+    /// Policy for keyless aggregating `WITH` over an empty input, passed
+    /// explicitly at classification time.
+    empty_keyless_agg: EmptyKeylessAgg,
 }
 
 /// Whether a projection takes the eager pre-projection page: `SKIP`/`LIMIT`
@@ -403,6 +437,7 @@ impl<'a> ProjectionClass<'a> {
         fields: &ProjectionFields<'a>,
         shape: ProjectionShape,
         star_excluded: &HashSet<String>,
+        empty_keyless_agg: EmptyKeylessAgg,
     ) -> Self {
         let aggregating = shape.aggregating();
         // ADR-0453's one WHERE split and the HAVING form's parked column
@@ -454,6 +489,7 @@ impl<'a> ProjectionClass<'a> {
             out_names,
             value_slots,
             star_excluded: star_excluded.clone(),
+            empty_keyless_agg,
         }
     }
 
@@ -474,11 +510,17 @@ impl<'a> ProjectionClass<'a> {
         &'b self,
         import_scope: Option<std::borrow::Cow<'b, Row>>,
     ) -> GroupSubclauses<'b> {
+        let empty_keyless_agg = if self.fields.drops_empty_keyless_agg(self.empty_keyless_agg) {
+            EmptyKeylessAgg::Drop
+        } else {
+            EmptyKeylessAgg::Identity
+        };
         GroupSubclauses {
             order: &self.order_keys,
             where_mode: self.where_mode.as_ref(),
             import_scope,
             star_excluded: &self.star_excluded,
+            empty_keyless_agg,
         }
     }
 

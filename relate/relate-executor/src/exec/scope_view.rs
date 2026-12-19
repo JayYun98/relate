@@ -94,10 +94,11 @@ impl<'a> Scope<'a> {
     }
 
     /// The imports a projection or fold carries across its boundary:
-    /// absent when the scope carries nothing, so a consumer that takes an
+    /// absent when the scope carries no bindings, so a consumer that takes an
     /// optional row never re-derives "empty means nothing to carry".
     pub(crate) fn import_row(self) -> Option<&'a Row> {
-        (!self.is_empty()).then(|| self.bindings())
+        let bindings = self.bindings();
+        (!bindings.is_empty()).then_some(bindings)
     }
 
     /// Re-attach the scope's bindings into `rows`.

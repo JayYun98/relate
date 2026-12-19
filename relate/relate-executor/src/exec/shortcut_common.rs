@@ -16,7 +16,8 @@ use crate::group_key::{row_key, GroupKey};
 use crate::overlay::{ExecGraph, RetainedTotal};
 use crate::row::Row;
 
-use super::classification::ProjectionFields;
+use super::aggregate::EmptyKeylessAgg;
+use super::classification::{ProjectionFields, ProjectionKind};
 use super::order::park_order_keys;
 use super::pattern_policies::node_occurrence_counts;
 use super::project::{classed, project_classed, return_result, ProjectionInput};
@@ -281,6 +282,7 @@ pub(super) fn finish_grouped_rows(
     // them back by, so the two cannot drift apart as two derived plans
     // could.
     let fields = ProjectionFields {
+        kind: ProjectionKind::Return,
         items: &identity,
         distinct: false,
         group_by: None,
@@ -289,7 +291,7 @@ pub(super) fn finish_grouped_rows(
         limit: page.limit,
         where_clause: None,
     };
-    let class = classed(ctx.graph, &fields, scope)?;
+    let class = classed(ctx.graph, &fields, scope, EmptyKeylessAgg::Identity)?;
     for row in &mut grouped {
         park_order_keys(&class.order_keys, row, |expr, scope| {
             crate::eval::eval(ctx.graph, scope, expr, ctx.params)
