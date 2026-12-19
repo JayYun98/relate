@@ -683,3 +683,134 @@ fn post_projection_subclause_accepts_compound_properties_of_grouped_variable() {
         );
     }
 }
+
+#[test]
+fn order_by_restates_a_complex_explicit_grouping_key() {
+    let mut c = connection();
+    c.query(
+        "CREATE (:G {p: 1, x: 20, q: 100}), \
+                (:G {p: 1, x: 20, q: 50}), \
+                (:G {p: 1, x: 5, q: 10}), \
+                (:G {p: -1, x: 1, q: 7}), \
+                (:G {p: 2, x: 1, q: 3})",
+    )
+    .unwrap();
+
+    // ORDER BY referencing a complex explicit GROUP BY key verbatim (`a.x + 1`).
+    let q1 = "MATCH (a:G) \
+              WITH a.p AS p, a.p + sum(a.q) AS value \
+                GROUP BY p, a.x + 1 \
+                ORDER BY p ASCENDING, a.x + 1 ASCENDING \
+                WHERE a.p > 0 \
+              RETURN value, p";
+    c.query(&format!("EXPLAIN {q1}")).unwrap();
+    let r = c.query(q1).unwrap();
+    assert_eq!(
+        r.rows,
+        vec![
+            vec![Value::Int(11), Value::Int(1)],
+            vec![Value::Int(151), Value::Int(1)],
+            vec![Value::Int(5), Value::Int(2)],
+        ]
+    );
+
+    // WHERE referencing a complex explicit GROUP BY key verbatim (`a.x > 10`).
+    let q_where = "MATCH (a:G) \
+                   WITH a.p AS p, sum(a.q) AS total \
+                     GROUP BY p, a.x > 10 \
+                     WHERE a.x > 10 \
+                   RETURN p, total";
+    c.query(&format!("EXPLAIN {q_where}")).unwrap();
+    let r = c.query(q_where).unwrap();
+    assert_eq!(r.rows, vec![vec![Value::Int(1), Value::Int(150)]]);
+
+    // Negative cases: non-grouping ORDER BY / WHERE references stay rejected.
+    for query in [
+        "MATCH (a:G) WITH a.p AS p, sum(a.q) AS value GROUP BY p, a.x + 1 ORDER BY a.x RETURN value, p",
+        "MATCH (a:G) WITH a.p AS p, sum(a.q) AS value GROUP BY p, a.x + 1 ORDER BY (a.x + 1) + 1 RETURN value, p",
+        "MATCH (a:G) WITH a.p AS p, sum(a.q) AS value GROUP BY p, a.x + 1 ORDER BY a.q RETURN value, p",
+        "MATCH (a:G) WITH a.p AS p, sum(a.q) AS total GROUP BY p, a.x > 10 WHERE a.x > 5 RETURN p, total",
+    ] {
+        let err = err_text(c.query(query));
+        assert!(
+            err.contains("UndefinedVariable"),
+            "{query}: expected UndefinedVariable, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn star_with_explicit_group_by_covering_keys() {
+    let mut c = connection();
+
+    // Pure zero-aggregate `RETURN * GROUP BY a, b` where explicit keys cover `*`.
+    let q2 = "WITH 1 AS a, 2 AS b RETURN * GROUP BY a, b";
+    c.query(&format!("EXPLAIN {q2}")).unwrap();
+    let r = c.query(q2).unwrap();
+    assert_eq!(r.header.columns, vec!["a", "b"]);
+    assert_eq!(r.rows, vec![vec![Value::Int(1), Value::Int(2)]]);
+
+    let r = c
+        .query(
+            "UNWIND [[1, 2], [1, 2], [3, 4]] AS pair \
+             WITH pair[0] AS a, pair[1] AS b \
+             RETURN * GROUP BY a, b ORDER BY a",
+        )
+        .unwrap();
+    assert_eq!(
+        r.rows,
+        vec![
+            vec![Value::Int(1), Value::Int(2)],
+            vec![Value::Int(3), Value::Int(4)],
+        ]
+    );
+
+    // `RETURN *, 10 AS x, count(*) AS cnt GROUP BY x, y ORDER BY x` where `10 AS x`
+    // shadows incoming `x` and `y` covers the surviving `*` variable.
+    let q3 = "WITH 1 AS x, 2 AS y RETURN *, 10 AS x, count(*) AS cnt GROUP BY x, y ORDER BY x";
+    c.query(&format!("EXPLAIN {q3}")).unwrap();
+    let r = c.query(q3).unwrap();
+    assert_eq!(r.header.columns, vec!["cnt", "x", "y"]);
+    assert_eq!(
+        r.rows,
+        vec![vec![Value::Int(1), Value::Int(10), Value::Int(2)]]
+    );
+
+    let r = c
+        .query(
+            "UNWIND [{x: 1, y: 2}, {x: 9, y: 2}, {x: 3, y: 4}] AS row \
+             WITH row.x AS x, row.y AS y \
+             RETURN *, 10 AS x, count(*) AS cnt GROUP BY x, y ORDER BY y",
+        )
+        .unwrap();
+    assert_eq!(r.header.columns, vec!["cnt", "x", "y"]);
+    assert_eq!(
+        r.rows,
+        vec![
+            vec![Value::Int(2), Value::Int(10), Value::Int(2)],
+            vec![Value::Int(1), Value::Int(10), Value::Int(4)],
+        ]
+    );
+
+    // Negative cases: uncovered `*` variables and mixed zero-aggregate `WITH *, n GROUP BY n`
+    // (CollectListConcat s23) stay rejected.
+    for query in [
+        "WITH 1 AS a, 2 AS b RETURN * GROUP BY a",
+        "WITH 1 AS x, 2 AS y, 3 AS z RETURN *, 10 AS x, count(*) AS cnt GROUP BY x, y",
+        "WITH 1 AS x, 2 AS y RETURN *, x + 1 AS x, count(*) AS cnt GROUP BY y",
+        "MATCH (n) WITH *, n GROUP BY n RETURN n",
+    ] {
+        let err = err_text(c.query(query));
+        assert!(
+            err.contains("AmbiguousAggregationExpression"),
+            "{query}: expected AmbiguousAggregationExpression, got: {err}"
+        );
+    }
+
+    // Undefined GROUP BY variable stays rejected.
+    let err = err_text(c.query("WITH 1 AS a RETURN * GROUP BY a, missing"));
+    assert!(
+        err.contains("UndefinedVariable"),
+        "expected UndefinedVariable, got: {err}"
+    );
+}
