@@ -684,3 +684,131 @@ fn the_streamed_schema_check_admits_only_rows_of_the_first_rows_keys() {
     assert!(!same_schema(&first, &row(&["i", "k"])));
     assert!(!same_schema(&first, &row(&["i", "j", "k"])));
 }
+
+mod importing_with {
+    use super::*;
+
+    #[test]
+    fn identity_aliases_preserve_outer_values() {
+        let store = Graph::default();
+        let graph = ExecGraph::read(&store);
+
+        let cases = [
+            (
+                "WITH 1 AS a CALL { WITH a AS a RETURN a + 10 AS x } RETURN a, x",
+                vec![vec![Value::Int(1), Value::Int(11)]],
+            ),
+            (
+                "WITH 1 AS a CALL { WITH a AS a WITH DISTINCT a AS a RETURN a + 1 AS x } RETURN a, x",
+                vec![vec![Value::Int(1), Value::Int(2)]],
+            ),
+            (
+                "WITH 1 AS a CALL { WITH a AS a WITH a AS a RETURN 1 AS x } RETURN a, x",
+                vec![vec![Value::Int(1), Value::Int(1)]],
+            ),
+            (
+                "WITH 1 AS x, 2 AS a \
+                 CALL { \
+                   WITH x AS x \
+                   WITH x AS x, 2 AS y \
+                   WITH x AS x, y AS y \
+                   RETURN x + y AS y \
+                 } \
+                 WITH a AS a, x AS x, y AS y \
+                 RETURN a, x, y",
+                vec![vec![Value::Int(2), Value::Int(1), Value::Int(3)]],
+            ),
+        ];
+
+        for (query, expected) in cases {
+            assert_eq!(exec_cypher_on(&graph, query).rows, expected, "{query}");
+        }
+    }
+
+    #[test]
+    fn nested_call_with_scope_clause() {
+        let store = Graph::default();
+        exec_autocommit(
+            &store,
+            "CREATE (:Item {prop: 'abcdef'}), (:Item {prop: 'hi'})",
+        )
+        .unwrap();
+        let graph = ExecGraph::read(&store);
+
+        let query = "WITH 5 AS lower \
+                     CALL (lower) { \
+                       UNWIND [1, 2] AS x \
+                       CALL { \
+                         WITH lower AS lower, x AS x \
+                         MATCH (label:Item) \
+                         WITH label AS label, lower AS lower, x AS x \
+                           WHERE size(label.prop) > lower \
+                         RETURN label.prop AS out \
+                       } \
+                       RETURN out AS out \
+                     } \
+                     RETURN out AS out";
+        assert_eq!(
+            exec_cypher_on(&graph, query).rows,
+            vec![
+                vec![Value::String("abcdef".into())],
+                vec![Value::String("abcdef".into())],
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_forms_rejected_at_engine_boundary() {
+        let store = Graph::default();
+        let graph = ExecGraph::read(&store);
+
+        let bad_queries = [
+            "WITH 1 AS a CALL { WITH a AS b RETURN b } RETURN a, b",
+            "WITH 1 AS a CALL { WITH a + 1 AS a RETURN a AS x } RETURN a, x",
+            "WITH 1 AS a CALL { WITH DISTINCT a AS a RETURN 1 AS x } RETURN a, x",
+        ];
+
+        for bad in bad_queries {
+            let err = try_exec_cypher_on(&graph, bad)
+                .err()
+                .unwrap_or_else(|| panic!("expected InvalidImportingWith for {bad}"));
+            assert!(
+                err.to_string().contains("InvalidImportingWith"),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn in_transactions_and_write_contexts() {
+        let store = Graph::default();
+
+        let cases = [
+            (
+                "UNWIND [1, 2, 3] AS a \
+                 CALL { WITH a AS a RETURN a * 10 AS x } IN TRANSACTIONS OF 2 ROWS ON ERROR CONTINUE \
+                 RETURN a, x ORDER BY a",
+                vec![
+                    vec![Value::Int(1), Value::Int(10)],
+                    vec![Value::Int(2), Value::Int(20)],
+                    vec![Value::Int(3), Value::Int(30)],
+                ],
+            ),
+            (
+                "WITH 4 AS a \
+                 FOREACH (i IN [1] | CREATE (:Seen {v: a})) \
+                 CALL { WITH a AS a RETURN a + 1 AS x } \
+                 RETURN a, x",
+                vec![vec![Value::Int(4), Value::Int(5)]],
+            ),
+        ];
+
+        for (query, expected) in cases {
+            assert_eq!(
+                exec_autocommit(&store, query).unwrap().rows,
+                expected,
+                "{query}"
+            );
+        }
+    }
+}
