@@ -9,7 +9,7 @@ use std::mem::size_of;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
-use crate::graph::{EntityId, QueryStats};
+use crate::graph::QueryStats;
 use crate::redo::RedoOp;
 use relate_core::tokens::WorkspaceCharge;
 use relate_core::{Node, NodeId, RelId, Relationship, Result};
@@ -111,6 +111,7 @@ pub struct WriteScratch {
     /// transaction (ADR-0797). Transaction-spanning, so it lives beside the
     /// log rather than in the per-statement state.
     pub(super) existence_deferral: ExistenceDeferral,
+    pub(super) progress: Option<Arc<relate_engine_api::LiveQueryProgress>>,
 }
 
 /// Where a scratch stands on commit-deferred property-existence checks
@@ -168,6 +169,7 @@ impl Clone for WriteScratch {
             catalog_epoch: self.catalog_epoch,
             unique_specs: self.unique_specs.clone(),
             existence_deferral: self.existence_deferral,
+            progress: self.progress.clone(),
         };
         // One walk, and only while a ledger is installed. Later writes add
         // a delta on top of this total.
@@ -189,14 +191,15 @@ impl WriteScratch {
             node_id_alloc,
             rel_id_alloc,
             0,
+            None,
         )
     }
 
-    /// Build a scratch at `snapshot_ts` carrying `statement` and
-    /// `existence_deferral` at `catalog_epoch` — the one constructor
+    /// Build a scratch at `snapshot_ts` carrying `statement`,
+    /// `existence_deferral` and optional `progress` at `catalog_epoch` — the one constructor
     /// [`Self::new`] and [`Self::rebase`] share, so the rebase survivor set
     /// is exactly the [`StatementState`], the transaction-spanning
-    /// existence deferral and the epoch handed over here.
+    /// existence deferral, the epoch and the progress handle handed over here.
     fn with_statement(
         snapshot_ts: u64,
         statement: StatementState,
@@ -204,6 +207,7 @@ impl WriteScratch {
         node_id_alloc: Arc<AtomicU64>,
         rel_id_alloc: Arc<AtomicU64>,
         catalog_epoch: u64,
+        progress: Option<Arc<relate_engine_api::LiveQueryProgress>>,
     ) -> Self {
         Self {
             batch: PerBatchState::new(snapshot_ts),
@@ -215,6 +219,7 @@ impl WriteScratch {
             catalog_epoch,
             unique_specs: None,
             existence_deferral,
+            progress,
         }
     }
 
@@ -390,6 +395,7 @@ impl WriteScratch {
         statement.created_rels.clear();
         let node_id_alloc = Arc::clone(&self.node_id_alloc);
         let rel_id_alloc = Arc::clone(&self.rel_id_alloc);
+        let progress = self.progress.clone();
         *self = Self::with_statement(
             new_ts,
             statement,
@@ -397,6 +403,7 @@ impl WriteScratch {
             node_id_alloc,
             rel_id_alloc,
             self.catalog_epoch + 1,
+            progress,
         );
     }
 
@@ -483,6 +490,13 @@ impl WriteScratch {
         std::mem::take(&mut self.statement.notifications)
     }
 
+    pub(crate) fn set_progress(
+        &mut self,
+        progress: Option<Arc<relate_engine_api::LiveQueryProgress>>,
+    ) {
+        self.progress = progress;
+    }
+
     /// The statement-entry reset of the statement-spanning state: the
     /// ADR-0309 mutation counters and the ADR-0402 applied-change count
     /// restart together, as one unit, because both describe one statement
@@ -512,21 +526,49 @@ impl WriteScratch {
                 properties,
                 ..
             } => {
-                self.statement.stats.node_labels_added += distinct_labels(labels).len() as i64;
+                let label_count = distinct_labels(labels).len();
+                self.statement.stats.node_labels_added += label_count as i64;
                 self.statement.stats.properties_written += properties.len() as i64;
                 self.statement.created_nodes.insert(*id);
                 self.batch.created_nodes.insert(*id);
+                if let Some(p) = &self.progress {
+                    p.add_nodes_created(1);
+                    p.add_labels_added(label_count as u64);
+                    p.add_properties_set(properties.len() as u64);
+                }
             }
             RedoOp::CreateRel { id, properties, .. } => {
                 self.statement.stats.properties_written += properties.len() as i64;
                 self.statement.created_rels.insert(*id);
                 self.batch.created_rels.insert(*id);
+                if let Some(p) = &self.progress {
+                    p.add_relationships_created(1);
+                    p.add_properties_set(properties.len() as u64);
+                }
+            }
+            RedoOp::DeleteNode { .. } => {
+                if let Some(p) = &self.progress {
+                    p.add_nodes_deleted(1);
+                }
+            }
+            RedoOp::DeleteRel { .. } => {
+                if let Some(p) = &self.progress {
+                    p.add_relationships_deleted(1);
+                }
             }
             RedoOp::AddLabels { labels, .. } => {
-                self.statement.stats.node_labels_added += distinct_labels(labels).len() as i64;
+                let count = distinct_labels(labels).len();
+                self.statement.stats.node_labels_added += count as i64;
+                if let Some(p) = &self.progress {
+                    p.add_labels_added(count as u64);
+                }
             }
             RedoOp::RemoveLabels { labels, .. } => {
-                self.statement.stats.node_labels_removed += distinct_labels(labels).len() as i64;
+                let count = distinct_labels(labels).len();
+                self.statement.stats.node_labels_removed += count as i64;
+                if let Some(p) = &self.progress {
+                    p.add_labels_removed(count as u64);
+                }
             }
             // One write per pushed property op: `set_prop_core` pushes a
             // Set op for a non-null value and a Remove op for a null over
@@ -536,14 +578,15 @@ impl WriteScratch {
             | RedoOp::SetRelProp { .. }
             | RedoOp::RemoveRelProp { .. } => {
                 self.statement.stats.properties_written += 1;
+                if let Some(p) = &self.progress {
+                    p.add_properties_set(1);
+                }
             }
             // Deletions count no property write or label change (ADR-0309);
             // the catalog ops carry their own counters
             // (`overlay/catalog.rs`) and the store-level ops touch no
             // entity.
-            RedoOp::DeleteNode { .. }
-            | RedoOp::DeleteRel { .. }
-            | RedoOp::CreateIndex { .. }
+            RedoOp::CreateIndex { .. }
             | RedoOp::DropIndex { .. }
             | RedoOp::CreateConstraint { .. }
             | RedoOp::DropConstraint { .. }
@@ -641,157 +684,10 @@ impl WriteScratch {
     pub(super) fn alloc_rel(&self) -> Result<RelId> {
         crate::graph::alloc_exhaustible_id(self.rel_id_alloc.as_ref(), "relationship")
     }
-
-    /// Pre-batch state for `CALL { … } IN TRANSACTIONS`. The rollback image is
-    /// the whole scratch state as of here, in three parts: the per-batch maps
-    /// (the one embedded [`PerBatchState`] capture), the statement-spanning
-    /// [`StatementState`] (its ADR-0309 counters **and** its applied-change
-    /// count, so a rolled-back batch restores both), and the redo log
-    /// positionally — a cursor, not a second op vec — so per-batch capture is
-    /// O(1) in the accumulated ops (a by-value copy would be quadratic on the
-    /// no-sink path, where each batch re-captures over an ever-growing log).
-    /// Id allocators stay on the live scratch so a rolled-back batch does not
-    /// hand the same id out again; they are not part of the image.
-    ///
-    /// The pipelined write batch does not use this: its per-statement rollback
-    /// is [`Self::mark_statement`], which the batch's CREATE-only eligibility
-    /// rule makes exact at O(statement) instead of O(batch).
-    pub fn checkpoint(&mut self) -> ScratchCheckpoint {
-        ScratchCheckpoint {
-            batch: self.batch.clone(),
-            statement: self.statement.clone(),
-            redo: self.redo.cursor(),
-        }
-    }
-
-    /// Roll back to a captured [`Self::checkpoint`]: the per-batch state and
-    /// the statement-spanning state restores as one, and the redo log truncates
-    /// to its captured position (the live log's ops stay with the live log).
-    /// Because the applied-change count rides the restored [`StatementState`],
-    /// a batch that rolled back applied nothing — a statement whose every batch
-    /// failed is still a zero-effect write (ADR-0402 Decision 2) — and the
-    /// restore never has to derive that from how many ops the truncation
-    /// dropped.
-    pub fn restore(&mut self, checkpoint: ScratchCheckpoint) {
-        self.batch = checkpoint.batch;
-        self.statement = checkpoint.statement;
-        self.redo.restore_cursor(checkpoint.redo);
-        self.catalog_epoch += 1;
-        self.sync_workspace_best_effort();
-    }
-
-    /// Pre-statement mark for the pipelined write batch (ADR-0642): the redo
-    /// cursor and the statement-spanning state as of the statement's entry.
-    /// Cheap by construction — O(statement), never a copy of the batch image —
-    /// because the batch admits only CREATE-only statements, so the entries a
-    /// failed statement can have added are exactly the ids its own
-    /// [`StatementState::created_nodes`] / `created_rels` recorded at the redo
-    /// funnel.
-    pub fn mark_statement(&mut self) -> StatementMark {
-        StatementMark {
-            redo: self.redo.cursor(),
-            statement: self.statement.clone(),
-        }
-    }
-
-    /// Roll back to a [`Self::mark_statement`]: drop the entities the failed
-    /// statement created, truncate the redo to the mark's cursor and put the
-    /// statement-spanning state back. The batch's other entries — the earlier
-    /// statements' rows — are untouched, so a failing batched statement loses
-    /// only its own writes.
-    ///
-    /// The lazy equality indexes keep their postings for the dropped ids: they
-    /// are additions-only supersets every seek re-verifies on its view
-    /// (ADR-0172 §3), which is the same state a delete leaves behind.
-    ///
-    /// A redo this mark cannot invert is refused, not half-applied: the
-    /// statement's entries stay where they are and the caller fails the batch,
-    /// so a rollback that could not finish never leaves partial writes to be
-    /// committed with the batch — the durability lie the batch's whole
-    /// failure contract exists to avoid.
-    pub fn rollback_statement(&mut self, mark: StatementMark) -> Result<()> {
-        // The batch admits CREATE-only statements, so the only non-create ops
-        // a statement appends are the property defaults and label changes the
-        // engine makes for the entities it just created — and dropping those
-        // entities undoes those ops with them. Anything else is a redo this
-        // mark cannot invert.
-        let created: HashSet<EntityId> = self
-            .statement
-            .created_nodes
-            .iter()
-            .map(|id| EntityId::Node(*id))
-            .chain(
-                self.statement
-                    .created_rels
-                    .iter()
-                    .map(|id| EntityId::Rel(*id)),
-            )
-            .collect();
-        for op in self.redo.ops_after(&mark.redo) {
-            if !invertible_by_dropping_creates(&op, &created) {
-                return Err(relate_core::Error::storage(
-                    "a batched statement's redo holds an op its rollback cannot invert",
-                ));
-            }
-        }
-        let created_rels = std::mem::take(&mut self.statement.created_rels);
-        let created_nodes = std::mem::take(&mut self.statement.created_nodes);
-        // The bulk adjacency pass before the per-entity undo: one retain per
-        // map, never a scan per dropped id.
-        self.batch.drop_adjacency(&created_rels);
-        for id in created_rels {
-            self.batch.uncreate_rel(id);
-        }
-        for id in created_nodes {
-            self.batch.uncreate_node(id);
-        }
-        self.redo.restore_cursor(mark.redo);
-        self.catalog_epoch += 1;
-        self.statement = mark.statement;
-        self.sync_workspace_best_effort();
-        Ok(())
-    }
 }
 
-/// Whether dropping the statement's created entities undoes `op`: a create is
-/// the entity itself, and a property or label op is undone by the same drop
-/// when it names one of them — which is the only target a CREATE-only
-/// statement's defaults can reach.
-pub(super) fn invertible_by_dropping_creates(op: &RedoOp, created: &HashSet<EntityId>) -> bool {
-    match op {
-        RedoOp::CreateNode { .. } | RedoOp::CreateRel { .. } => true,
-        RedoOp::SetNodeProp { id, .. }
-        | RedoOp::RemoveNodeProp { id, .. }
-        | RedoOp::AddLabels { id, .. }
-        | RedoOp::RemoveLabels { id, .. } => created.contains(&EntityId::Node(*id)),
-        RedoOp::SetRelProp { id, .. } | RedoOp::RemoveRelProp { id, .. } => {
-            created.contains(&EntityId::Rel(*id))
-        }
-        _ => false,
-    }
-}
+mod rollback;
 
-/// The pipelined write batch's pre-statement rollback image
-/// ([`WriteScratch::mark_statement`]): the redo cursor and the
-/// statement-spanning state as of the statement's entry. Opaque to the facade,
-/// which marks once per batched statement and rolls back when it fails.
-pub struct StatementMark {
-    redo: super::redo_log::RedoCursor,
-    statement: StatementState,
-}
-
-/// Rollback image of a [`WriteScratch`]: its two state halves — the per-batch
-/// state (via the one embedded capture) and the statement-spanning state
-/// ([`StatementState`]: counters and applied count as of the capture) — plus
-/// the redo log's positional cursor. Cloning the maps is shallow once node and
-/// relationship payloads are `Arc`s; the redo ops stay with the live log, and
-/// the id allocators are not captured (they never roll back).
-///
-/// Opaque to the facade, which captures one per `CALL { … } IN TRANSACTIONS`
-/// batch and restores it when that batch fails. Its clone is O(batch), so it
-/// is a per-batch image — never a per-statement one ([`StatementMark`]).
-pub struct ScratchCheckpoint {
-    batch: PerBatchState,
-    statement: StatementState,
-    redo: super::redo_log::RedoCursor,
-}
+#[cfg(test)]
+pub(crate) use rollback::invertible_by_dropping_creates;
+pub use rollback::{ScratchCheckpoint, StatementMark};

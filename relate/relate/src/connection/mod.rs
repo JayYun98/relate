@@ -36,7 +36,7 @@ pub use outcome::{Executed, ExecutionFailure};
 pub use stream::StreamEvent;
 pub(crate) use txn::TxnSlot;
 #[cfg(test)]
-pub(crate) use txn::{BatchCommitAction, TxnHealth, TxnKind, TxnMode};
+pub(crate) use txn::{BatchCommitAction, Terminates, TxnHealth, TxnKind, TxnMode};
 
 /// Test hook for the processing-memory load test (ADR-0333). Unset in
 /// production, so admission does not sleep. A positive value holds the
@@ -601,7 +601,7 @@ impl Connection {
     }
 
     fn pull_local_alive(&self, kind: PullKind, id: i64) -> bool {
-        let view = Self::statement_view(&self.inner.graph, self.overlay_scratch());
+        let view = self.statement_view(&self.inner.graph, self.overlay_scratch());
         match kind {
             PullKind::Node => view.node_exists(id),
             PullKind::Rel => view.rel_exists(id),

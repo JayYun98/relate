@@ -17,6 +17,16 @@ use crate::overlay::ExecGraph;
 use crate::redo::RedoOp;
 use crate::row::Row;
 
+/// The fallback no-op query progress used when no live tracker is attached.
+static NOOP_PROGRESS: relate_engine_api::LiveQueryProgress =
+    relate_engine_api::LiveQueryProgress::new();
+
+fn progress_or_noop(
+    p: Option<&std::sync::Arc<relate_engine_api::LiveQueryProgress>>,
+) -> &relate_engine_api::LiveQueryProgress {
+    p.map(std::sync::Arc::as_ref).unwrap_or(&NOOP_PROGRESS)
+}
+
 /// Statement-level context threaded through clause execution: the
 /// statement's source text (which feeds `SHOW TRANSACTIONS`'
 /// `currentQuery` column) and the connection's authenticated principal
@@ -34,6 +44,8 @@ pub(crate) struct QueryCtx<'a> {
     /// everywhere else (tests, nested execution, explicit transactions),
     /// where batching keeps the accumulate-in-scratch semantics.
     pub batch_commit: Option<&'a dyn BatchCommit>,
+    pub tx_registry: Option<&'a dyn relate_engine_api::TransactionRegistry>,
+    pub query_progress: Option<&'a std::sync::Arc<relate_engine_api::LiveQueryProgress>>,
 }
 
 // The PROFILE phase clocks (LABS-448) — the thread-locals behind
@@ -195,6 +207,8 @@ impl<'a> QueryCtx<'a> {
             query_text,
             principal: None,
             batch_commit: None,
+            tx_registry: None,
+            query_progress: None,
         }
     }
 
@@ -208,6 +222,71 @@ impl<'a> QueryCtx<'a> {
     pub(crate) fn with_batch_commit(mut self, sink: Option<&'a dyn BatchCommit>) -> Self {
         self.batch_commit = sink;
         self
+    }
+
+    pub(crate) fn with_tx_registry(
+        mut self,
+        registry: Option<&'a dyn relate_engine_api::TransactionRegistry>,
+    ) -> Self {
+        self.tx_registry = registry;
+        self
+    }
+
+    pub(crate) fn with_query_progress(
+        mut self,
+        progress: Option<&'a std::sync::Arc<relate_engine_api::LiveQueryProgress>>,
+    ) -> Self {
+        self.query_progress = progress;
+        self
+    }
+
+    pub(crate) fn progress(&self) -> &relate_engine_api::LiveQueryProgress {
+        progress_or_noop(self.query_progress)
+    }
+
+    /// Build a thread-shareable worker context by exhaustively destructuring `self`,
+    /// dropping the `!Sync` `batch_commit` sink.
+    pub(crate) fn for_worker(&self) -> WorkerQueryCtx<'a> {
+        let QueryCtx {
+            query_text,
+            principal,
+            batch_commit: _,
+            tx_registry,
+            query_progress,
+        } = *self;
+        WorkerQueryCtx {
+            query_text,
+            principal,
+            tx_registry,
+            query_progress,
+        }
+    }
+}
+
+/// The `Sync` subset of [`QueryCtx`] safe to hand across worker threads
+/// in parallel union arms (ADR-0737).
+///
+/// Dropped fields:
+/// - `batch_commit`: the `&dyn BatchCommit` trait object is `!Sync` and
+///   carries write-scratch transaction commit state; parallel arms run only
+///   read-only stages (`arms_run_parallel`), so no batch commit can occur.
+#[derive(Clone, Copy)]
+pub(crate) struct WorkerQueryCtx<'a> {
+    pub query_text: &'a str,
+    pub principal: Option<&'a str>,
+    pub tx_registry: Option<&'a dyn relate_engine_api::TransactionRegistry>,
+    pub query_progress: Option<&'a std::sync::Arc<relate_engine_api::LiveQueryProgress>>,
+}
+
+impl<'a> WorkerQueryCtx<'a> {
+    pub(crate) fn into_query_ctx(self) -> QueryCtx<'a> {
+        QueryCtx {
+            query_text: self.query_text,
+            principal: self.principal,
+            batch_commit: None,
+            tx_registry: self.tx_registry,
+            query_progress: self.query_progress,
+        }
     }
 }
 
@@ -265,6 +344,7 @@ pub(crate) struct ExecCtx<'a> {
     /// every admission question the same), so the field carries the
     /// row, never a nullable mode.
     pub scope_consts: &'a Row,
+    pub query_progress: Option<&'a std::sync::Arc<relate_engine_api::LiveQueryProgress>>,
     strategies: Option<PartStrategies<'a>>,
 }
 
@@ -289,6 +369,7 @@ impl<'a> ExecCtx<'a> {
             principal: None,
             scope_consts: empty_row(),
             strategies: None,
+            query_progress: None,
         }
     }
 
@@ -308,6 +389,18 @@ impl<'a> ExecCtx<'a> {
     pub(crate) fn with_scope_consts(mut self, scope_consts: &'a Row) -> Self {
         self.scope_consts = scope_consts;
         self
+    }
+
+    pub(crate) fn with_query_progress(
+        mut self,
+        progress: Option<&'a std::sync::Arc<relate_engine_api::LiveQueryProgress>>,
+    ) -> Self {
+        self.query_progress = progress;
+        self
+    }
+
+    pub(crate) fn progress(&self) -> &relate_engine_api::LiveQueryProgress {
+        progress_or_noop(self.query_progress)
     }
 
     /// The context a VALUE-scoped entry runs under: the scope-constant
@@ -336,12 +429,14 @@ impl<'a> ExecCtx<'a> {
             principal,
             scope_consts,
             strategies,
+            query_progress,
         } = self;
         WorkerCtx {
             params,
             principal,
             scope_consts,
             strategies,
+            query_progress,
         }
     }
 
@@ -408,6 +503,7 @@ pub(crate) struct WorkerCtx<'a> {
     principal: Option<&'a str>,
     scope_consts: &'a Row,
     strategies: Option<PartStrategies<'a>>,
+    query_progress: Option<&'a std::sync::Arc<relate_engine_api::LiveQueryProgress>>,
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -423,6 +519,7 @@ impl<'a> WorkerCtx<'a> {
             .with_principal(self.principal)
             .with_scope_consts(self.scope_consts)
             .with_strategies(self.strategies)
+            .with_query_progress(self.query_progress)
     }
 }
 

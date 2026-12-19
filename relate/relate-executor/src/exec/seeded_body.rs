@@ -351,14 +351,15 @@ pub(crate) fn execute_query_seeded_in_scope(
     );
     let parallel_results = if can_parallel_arms {
         let stage_importing = entry.scope.scope_row();
-        let query_text = qctx.query_text;
-        let principal = qctx.principal;
+        let worker_qctx = qctx.for_worker();
         let graph_work = graph
             .base()
             .approx_node_count()
             .saturating_add(graph.base().pattern_all_rel_rows());
         super::union::try_run_union_arms_parallel(
-            ExecCtx::new(graph, params).with_principal(principal),
+            ExecCtx::new(graph, params)
+                .with_principal(worker_qctx.principal)
+                .with_query_progress(worker_qctx.query_progress),
             part_count,
             graph_work,
             |worker_ctx, part_idx| {
@@ -366,7 +367,7 @@ pub(crate) fn execute_query_seeded_in_scope(
                 // definitions, so every arm's entry is the stage's own.
                 run_part(
                     worker_ctx,
-                    QueryCtx::new(query_text).with_principal(principal),
+                    worker_qctx.into_query_ctx(),
                     &query.parts[part_idx],
                     PartEntry {
                         seeds: seeds.clone(),

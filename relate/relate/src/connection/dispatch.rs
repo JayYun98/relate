@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use web_time::Instant;
 
@@ -29,6 +30,14 @@ use crate::plan_coherence::Coherent;
 use crate::procedures::plan_mutates_store;
 use crate::{CancelToken, QueryResult, Result, Value};
 
+struct StatementRun<'a> {
+    params: &'a BTreeMap<String, Value>,
+    cypher: &'a str,
+    token: &'a CancelToken,
+    profile_metrics: Option<&'a dyn PlanMetricsSink>,
+    query_progress: Option<&'a Arc<relate_engine_api::LiveQueryProgress>>,
+}
+
 impl Connection {
     /// Build the [`ExecRequest`] shared across auto-commit write, snapshot
     /// read, and explicit-transaction execution arms.
@@ -38,6 +47,7 @@ impl Connection {
         params: &'a BTreeMap<String, Value>,
         cypher: &'a str,
         profile_metrics: Option<&'a dyn PlanMetricsSink>,
+        query_progress: Option<&'a Arc<relate_engine_api::LiveQueryProgress>>,
     ) -> ExecRequest<'a> {
         ExecRequest {
             plan,
@@ -47,6 +57,8 @@ impl Connection {
             batch_commit: None,
             plan_metrics: profile_metrics,
             physical: None,
+            tx_registry: Some(self.inner.tx_registry.as_ref()),
+            query_progress,
         }
     }
     /// The query body, run on the connection's worker thread (ADR-0259).
@@ -88,13 +100,47 @@ impl Connection {
         let parse_plan_ns =
             crate::commit_timing::elapsed_nanos(facts.timing_on.then_some(facts.started));
         let logical = facts.plan.logical.as_ref();
+        let (query_guard, open_txn) = match self.txn.open().map(|b| &**b) {
+            Some(txn) if txn.is_explicit() => (
+                self.inner.tx_registry.enter_explicit_query(
+                    txn.registry_id().expect("explicit txn is registered"),
+                    cypher,
+                    params.clone(),
+                    token.clone(),
+                ),
+                Some(txn),
+            ),
+            other => (
+                self.inner.tx_registry.enter_autocommit_query(
+                    facts.stamp.namespace.as_str(),
+                    self.principal.as_deref(),
+                    cypher,
+                    params.clone(),
+                    token.clone(),
+                ),
+                other,
+            ),
+        };
+        let run = StatementRun {
+            params,
+            cypher,
+            token,
+            profile_metrics,
+            query_progress: Some(query_guard.progress()),
+        };
         let arm = if let Err(e) = self.run_checkpoint_call(facts.stamp.calls_checkpoint) {
             ArmRun::NotAdmitted(Err(e))
-        } else if let Some(txn) = self.txn.open() {
-            self.txn_arm(txn, facts, params, cypher, token, profile_metrics)
+        } else if let Some(txn) = open_txn {
+            self.txn_arm(txn, facts, &run)
                 .unwrap_or_else(ArmRun::Refused)
         } else if self.auto_commit_write(facts.stamp.write_route) {
-            let request = self.exec_request(logical, params, cypher, profile_metrics);
+            let request = self.exec_request(
+                logical,
+                run.params,
+                run.cypher,
+                run.profile_metrics,
+                run.query_progress,
+            );
             match commit_write(&self.inner, &request, &facts.plan, parse_plan_ns, token) {
                 Ok(Coherent::Ready((result, seq))) => {
                     ArmRun::NotAdmitted(Ok(ArmOutput::committed((result, seq))))
@@ -103,7 +149,7 @@ impl Connection {
                 Err(e) => ArmRun::NotAdmitted(Err(e)),
             }
         } else {
-            match self.query_read(facts, params, cypher, token, profile_metrics, stream) {
+            match self.query_read(facts, &run, stream) {
                 Ok(Coherent::Ready(arm)) => arm,
                 Ok(Coherent::StalePlan) => return Coherent::StalePlan,
                 Err(e) => ArmRun::Refused(e),
@@ -160,10 +206,7 @@ impl Connection {
     fn query_read(
         &self,
         facts: &AdmittedFacts,
-        params: &BTreeMap<String, Value>,
-        cypher: &str,
-        token: &CancelToken,
-        profile_metrics: Option<&dyn PlanMetricsSink>,
+        run: &StatementRun<'_>,
         stream: Option<&mut relate_executor::StreamSink<'_>>,
     ) -> Result<Coherent<ArmRun>> {
         let (admin, namespace) = (facts.admin, facts.stamp.namespace);
@@ -184,8 +227,13 @@ impl Connection {
         };
         #[cfg(test)]
         self.inner.pause_admitted_read();
-        let mut request =
-            self.exec_request(facts.plan.logical.as_ref(), params, cypher, profile_metrics);
+        let mut request = self.exec_request(
+            facts.plan.logical.as_ref(),
+            run.params,
+            run.cypher,
+            run.profile_metrics,
+            run.query_progress,
+        );
         if !self.txn.is_open() {
             request.physical = facts.plan.physical.as_deref();
         }
@@ -194,7 +242,7 @@ impl Connection {
             snapshot_ts: pin.ts(),
             schema: &schema,
             request,
-            cancel: Some(token),
+            cancel: Some(run.token),
             ontology_document: ontology_document.as_deref(),
         };
         let result = match stream {
@@ -210,10 +258,7 @@ impl Connection {
         &self,
         txn: &OpenTxn,
         facts: &AdmittedFacts,
-        params: &BTreeMap<String, Value>,
-        cypher: &str,
-        token: &CancelToken,
-        profile_metrics: Option<&dyn PlanMetricsSink>,
+        run: &StatementRun<'_>,
     ) -> Result<ArmRun> {
         let logical = facts.plan.logical.as_ref();
         let shared = &self.inner;
@@ -236,25 +281,28 @@ impl Connection {
                     target,
                     schema: &schema,
                     mix_class: facts.stamp.mix_class,
-                    profile_metrics,
+                    profile_metrics: run.profile_metrics,
+                    query_progress: run.query_progress,
                 },
                 logical,
-                params,
-                cypher,
-                token,
+                run.params,
+                run.cypher,
+                run.token,
             )
             .map(ArmOutput::read),
         ))
     }
 
     pub(super) fn statement_view<'a>(
+        &'a self,
         target: &'a Graph,
         scratch: Option<&'a RefCell<WriteScratch>>,
     ) -> ExecGraph<'a> {
-        match scratch {
+        let view = match scratch {
             Some(scratch) if target.namespace().is_writable() => ExecGraph::write(target, scratch),
             _ => ExecGraph::read_at(target, target.commit_ts()),
-        }
+        };
+        view.with_tx_registry(Some(self.inner.tx_registry.as_ref()))
     }
 
     pub(super) fn notification_view<'a>(
@@ -263,7 +311,7 @@ impl Connection {
         facts: &RenderFacts<'_>,
     ) -> ExecGraph<'a> {
         let target = self.dispatch_target(facts.admin, facts.namespace);
-        Self::statement_view(target, self.overlay_scratch())
+        self.statement_view(target, self.overlay_scratch())
     }
 
     fn dispatch_target(

@@ -117,7 +117,8 @@ fn run_on_scratch<'t, T>(
     ));
     let view = ExecGraph::write(&shared.graph, &scratch)
         .with_cancel(Some(cancel))
-        .with_ontology_document(ontology_document);
+        .with_ontology_document(ontology_document)
+        .with_tx_registry(Some(shared.tx_registry.as_ref()));
     let out = f(&view)?;
     let (ops, workspace) = scratch.borrow_mut().take_redo_with_workspace()?;
     let final_ts = scratch.borrow().snapshot_ts();

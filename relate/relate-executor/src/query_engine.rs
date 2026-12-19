@@ -64,8 +64,15 @@ impl DerefMut for InMemoryQueryEngine {
 /// trait requests carry no PROFILE or batch-commit sink, so both stay off.
 fn exec_request<'a>(statement: &StatementContext<'a>) -> ExecRequest<'a> {
     ExecRequest {
+        plan: statement.plan,
+        params: statement.params,
+        query_text: statement.query_text,
         principal: statement.principal,
-        ..ExecRequest::new(statement.plan, statement.params, statement.query_text)
+        batch_commit: None,
+        plan_metrics: None,
+        physical: None,
+        tx_registry: statement.tx_registry,
+        query_progress: statement.query_progress,
     }
 }
 
@@ -115,7 +122,8 @@ impl WritableQueryEngine for InMemoryQueryEngine {
     }
 
     fn execute_write(&self, request: WriteRequest<'_, Self::Scratch>) -> Result<QueryResult> {
-        let view = ExecGraph::write(&self.graph, request.scratch);
+        let view = ExecGraph::write(&self.graph, request.scratch)
+            .with_tx_registry(request.statement.tx_registry);
         self.execute(&view, &exec_request(&request.statement))
     }
 

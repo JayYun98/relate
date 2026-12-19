@@ -45,6 +45,17 @@ fn distinct_labels(labels: &[String]) -> Vec<&str> {
         .collect()
 }
 
+/// RAII guard detaching live query progress from the write scratch when dropped.
+pub(crate) struct QueryProgressGuard<'g, 'a> {
+    graph: &'g ExecGraph<'a>,
+}
+
+impl Drop for QueryProgressGuard<'_, '_> {
+    fn drop(&mut self) {
+        self.graph.set_query_progress(None);
+    }
+}
+
 /// Read view of committed graph plus optional overlay (ADR-0016).
 pub struct ExecGraph<'a> {
     base: &'a Graph,
@@ -119,6 +130,8 @@ pub struct ExecGraph<'a> {
     /// and the compact records answer as before. A cell like its
     /// neighbours: single-threaded executor access.
     serving_store: std::cell::OnceCell<Option<std::sync::Arc<dyn crate::graph::PropStore>>>,
+    /// ADR-0948: store-wide live transaction registry for SHOW/TERMINATE TRANSACTIONS.
+    tx_registry: Option<&'a dyn relate_engine_api::TransactionRegistry>,
 }
 
 /// Sampling mask for cooperative cancellation checks on hot per-row loops
@@ -341,6 +354,7 @@ impl<'a> ExecGraph<'a> {
             spelled: SpelledNames::default(),
             active_values: ActiveValueStack::default(),
             serving_store: std::cell::OnceCell::new(),
+            tx_registry: None,
         }
     }
 
@@ -388,6 +402,19 @@ impl<'a> ExecGraph<'a> {
     pub fn with_transaction_metadata(mut self, metadata: &'a TxMetadata) -> Self {
         self.transaction_metadata = Some(metadata);
         self
+    }
+
+    /// Attach the live transaction registry (ADR-0948).
+    pub fn with_tx_registry(
+        mut self,
+        registry: Option<&'a dyn relate_engine_api::TransactionRegistry>,
+    ) -> Self {
+        self.tx_registry = registry;
+        self
+    }
+
+    pub(crate) fn tx_registry(&self) -> Option<&'a dyn relate_engine_api::TransactionRegistry> {
+        self.tx_registry
     }
 
     /// The metadata slot of the transaction this view runs in.
@@ -587,6 +614,25 @@ impl<'a> ExecGraph<'a> {
         self.spelled.reset();
         crate::exec::declare_plan_names(self, plan);
         Row::new()
+    }
+
+    /// Attach live query progress counters to the write scratch if one is open.
+    pub(crate) fn set_query_progress(
+        &self,
+        progress: Option<std::sync::Arc<relate_engine_api::LiveQueryProgress>>,
+    ) {
+        if let Some(scratch) = self.scratch {
+            scratch.borrow_mut().set_progress(progress);
+        }
+    }
+
+    /// Attach live query progress counters and return an RAII guard that detaches them on drop.
+    pub(crate) fn attach_query_progress(
+        &self,
+        progress: Option<std::sync::Arc<relate_engine_api::LiveQueryProgress>>,
+    ) -> QueryProgressGuard<'_, 'a> {
+        self.set_query_progress(progress);
+        QueryProgressGuard { graph: self }
     }
 
     /// Record names the statement declares: the `__`-prefixed ones are the

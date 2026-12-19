@@ -101,8 +101,8 @@ pub use construct::{
 pub use constructor_name::{accepts_pattern, clock_kind, constructor_kind, is_constructor};
 pub use format::format_pattern;
 pub use parse::{
-    datetime_from_epoch, datetime_from_epoch_millis, padded_iso_date_value, parse_iso,
-    parse_pattern, parse_stored_iso,
+    datetime_from_epoch, datetime_from_epoch_millis, datetime_from_epoch_nanos,
+    padded_iso_date_value, parse_iso, parse_pattern, parse_stored_iso,
 };
 pub use truncate::{truncate, truncate_now};
 pub use zone::{
@@ -658,6 +658,15 @@ fn split_seconds(nanos: i128) -> (i128, i128) {
         nanos.div_euclid(NANOS_PER_SECOND),
         nanos.rem_euclid(NANOS_PER_SECOND),
     )
+}
+
+/// Checked floored decomposition of wide nanoseconds into `(seconds, sub_second_nanos)`,
+/// mapping out-of-range values to a temporal range error.
+pub(super) fn split_seconds_checked(nanos: i128) -> crate::Result<(i64, u32)> {
+    let (secs, sub) = split_seconds(nanos);
+    let seconds = i64::try_from(secs).map_err(|_| range_err())?;
+    let sub_nanos = u32::try_from(sub).map_err(|_| range_err())?;
+    Ok((seconds, sub_nanos))
 }
 
 /// `n` is always a within-day nanosecond count (rem_euclid at the call sites),

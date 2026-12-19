@@ -188,51 +188,71 @@ impl<T, E> TxnSlot<T, E> {
 }
 
 /// Phase-specific transaction kind data: `Explicit` carries its read-only
-/// flag and mixing history; `Batch` carries only its active statement rollback
+/// flag, mixing history, and registry handle; `Batch` carries only its active statement rollback
 /// pre-state (never `read_only` or `mix_class`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum TxnKind<Pre = Box<BatchPreState>> {
+pub(crate) enum TxnKind<Pre = Box<BatchPreState>, Reg = crate::tx_registry::ExplicitTxnRegistration>
+{
     Explicit {
         read_only: bool,
         mix_class: MixClass,
+        registration: Reg,
     },
     Batch {
         pre_state: Option<Pre>,
     },
 }
 
-impl<Pre> TxnKind<Pre> {
-    pub(crate) fn explicit(read_only: bool) -> Self {
+impl<Pre, Reg> TxnKind<Pre, Reg> {
+    pub(crate) fn explicit(read_only: bool, registration: Reg) -> Self {
         Self::Explicit {
             read_only,
             mix_class: MixClass::None,
+            registration,
         }
     }
 
     pub(crate) fn batch() -> Self {
         Self::Batch { pre_state: None }
     }
+}
 
-    fn mode(&self) -> TxnMode {
-        match self {
-            Self::Explicit { .. } => TxnMode::Explicit,
-            Self::Batch { .. } => TxnMode::Batch,
-        }
+pub(crate) trait Terminates {
+    fn is_terminated(&self) -> bool;
+    fn registry_id(&self) -> u64 {
+        0
+    }
+}
+
+impl Terminates for crate::tx_registry::ExplicitTxnRegistration {
+    fn is_terminated(&self) -> bool {
+        self.is_terminated()
+    }
+
+    fn registry_id(&self) -> u64 {
+        self.registry_id()
     }
 }
 
 /// Health of an open transaction: either `Active` with its kind-specific state,
-/// or terminally `Failed(E)` with no active statement pre-state.
+/// or terminally `Failed { error: E, registration: Option<Reg> }` with no active statement pre-state.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum TxnHealth<Pre = Box<BatchPreState>, E = Error> {
-    Active(TxnKind<Pre>),
-    Failed(E),
+pub(crate) enum TxnHealth<
+    Pre = Box<BatchPreState>,
+    E = Error,
+    Reg = crate::tx_registry::ExplicitTxnRegistration,
+> {
+    Active(TxnKind<Pre, Reg>),
+    Failed { error: E, registration: Option<Reg> },
 }
 
-impl<Pre, E> TxnHealth<Pre, E> {
+impl<Pre, E, Reg> TxnHealth<Pre, E, Reg> {
     #[cfg(test)]
-    pub(crate) fn explicit(read_only: bool) -> Self {
-        Self::Active(TxnKind::explicit(read_only))
+    pub(crate) fn explicit(read_only: bool) -> Self
+    where
+        Reg: Default,
+    {
+        Self::Active(TxnKind::explicit(read_only, Reg::default()))
     }
 
     #[cfg(test)]
@@ -250,10 +270,14 @@ impl<Pre, E> TxnHealth<Pre, E> {
         )
     }
 
+    pub(crate) fn is_explicit(&self) -> bool {
+        matches!(self, Self::Active(TxnKind::Explicit { .. }))
+    }
+
     pub(crate) fn mix_class(&self) -> MixClass {
         match self {
             Self::Active(TxnKind::Explicit { mix_class, .. }) => *mix_class,
-            Self::Active(TxnKind::Batch { .. }) | Self::Failed(_) => MixClass::None,
+            Self::Active(TxnKind::Batch { .. }) | Self::Failed { .. } => MixClass::None,
         }
     }
 
@@ -269,7 +293,7 @@ impl<Pre, E> TxnHealth<Pre, E> {
     pub(crate) fn refuse_if_failed(&self) -> std::result::Result<(), &E> {
         match self {
             Self::Active(_) => Ok(()),
-            Self::Failed(error) => Err(error),
+            Self::Failed { error, .. } => Err(error),
         }
     }
 
@@ -285,27 +309,72 @@ impl<Pre, E> TxnHealth<Pre, E> {
             Self::Active(TxnKind::Batch { pre_state }) => {
                 *pre_state = None;
             }
-            Self::Failed(_) => {}
+            Self::Failed { .. } => {}
         }
     }
 
     pub(crate) fn abort_statement(
         &mut self,
-        explicit_err: impl FnOnce() -> E,
+        explicit_err: impl FnOnce(bool) -> E,
         rollback_batch: impl FnOnce(Pre) -> std::result::Result<(), E>,
-    ) {
-        match self {
-            Self::Active(TxnKind::Explicit { .. }) => {
-                *self = Self::Failed(explicit_err());
+    ) where
+        Reg: Terminates,
+    {
+        match std::mem::replace(self, Self::Active(TxnKind::batch())) {
+            Self::Active(TxnKind::Explicit { registration, .. }) => {
+                let is_term = registration.is_terminated();
+                *self = Self::Failed {
+                    error: explicit_err(is_term),
+                    registration: Some(registration),
+                };
             }
             Self::Active(TxnKind::Batch { pre_state }) => {
-                if let Some(pre) = pre_state.take() {
+                if let Some(pre) = pre_state {
                     if let Err(error) = rollback_batch(pre) {
-                        *self = Self::Failed(error);
+                        *self = Self::Failed {
+                            error,
+                            registration: None,
+                        };
+                        return;
                     }
                 }
+                *self = Self::Active(TxnKind::batch());
             }
-            Self::Failed(_) => {}
+            failed @ Self::Failed { .. } => {
+                *self = failed;
+            }
+        }
+    }
+}
+
+impl<Pre, E, Reg: Terminates> TxnHealth<Pre, E, Reg> {
+    pub(crate) fn registry_id(&self) -> Option<u64> {
+        match self {
+            Self::Active(TxnKind::Explicit { registration, .. }) => {
+                Some(registration.registry_id())
+            }
+            Self::Failed {
+                registration: Some(registration),
+                ..
+            } => Some(registration.registry_id()),
+            Self::Active(TxnKind::Batch { .. })
+            | Self::Failed {
+                registration: None, ..
+            } => None,
+        }
+    }
+
+    pub(crate) fn is_terminated(&self) -> bool {
+        match self {
+            Self::Active(TxnKind::Explicit { registration, .. }) => registration.is_terminated(),
+            Self::Failed {
+                registration: Some(registration),
+                ..
+            } => registration.is_terminated(),
+            Self::Active(TxnKind::Batch { .. })
+            | Self::Failed {
+                registration: None, ..
+            } => false,
         }
     }
 }
@@ -314,7 +383,7 @@ impl<Pre, E> TxnHealth<Pre, E> {
 /// write batch (ADR-0642) that runs on the same overlay state.
 pub(crate) struct OpenTxn {
     health: RefCell<TxnHealth>,
-    txn_id: u64,
+    pub(crate) txn_id: u64,
     /// The transaction's write overlay; `pull_local_alive` and `dispatch`
     /// in the parent module read it too.
     pub(super) scratch: RefCell<WriteScratch>,
@@ -354,6 +423,14 @@ impl OpenTxn {
         self.health.borrow().is_read_only()
     }
 
+    pub(crate) fn is_explicit(&self) -> bool {
+        self.health.borrow().is_explicit()
+    }
+
+    pub(crate) fn registry_id(&self) -> Option<u64> {
+        self.health.borrow().registry_id()
+    }
+
     /// The mixing class a successful statement of this transaction
     /// performed (ADR-0667) — the history half of the mixing gate.
     pub(crate) fn mix_class_performed(&self) -> MixClass {
@@ -390,10 +467,11 @@ impl OpenTxn {
     /// The failed-transaction gate: the one spelling of the refusal
     /// every statement path raises before touching a failed transaction.
     pub(super) fn refuse_if_failed(&self) -> Result<()> {
-        self.health
-            .borrow()
-            .refuse_if_failed()
-            .map_err(Clone::clone)
+        let health = self.health.borrow();
+        if health.is_terminated() {
+            return Err(Error::cancelled());
+        }
+        health.refuse_if_failed().map_err(Clone::clone)
     }
 
     /// ADR-0642: capture the batch statement's pre-state before it runs, so
@@ -410,7 +488,13 @@ impl OpenTxn {
     /// The one statement-failure epilogue (ADR-0642, ADR-0028).
     fn abort_statement(&self) {
         self.health.borrow_mut().abort_statement(
-            || Error::semantic("transaction failed; rollback required"),
+            |is_terminated| {
+                if is_terminated {
+                    Error::cancelled()
+                } else {
+                    Error::semantic("transaction failed; rollback required")
+                }
+            },
             |pre| {
                 let BatchPreState { mark, tally } = *pre;
                 self.scratch.borrow_mut().rollback_statement(mark)?;
@@ -458,6 +542,7 @@ pub(super) struct TxnRun<'a> {
     /// `DispatchCtx` holds for the dispatch epilogue, already coerced to
     /// the sink trait in `run_query` (the one coercion site).
     pub(super) profile_metrics: Option<&'a dyn relate_executor::PlanMetricsSink>,
+    pub(super) query_progress: Option<&'a Arc<relate_engine_api::LiveQueryProgress>>,
 }
 
 impl Connection {
@@ -490,7 +575,7 @@ impl Connection {
 
     fn begin_explicit(&mut self, read_only: bool) -> Result<()> {
         self.commit_write_batch()?;
-        self.begin_with(TxnKind::explicit(read_only))
+        self.begin_mode(TxnMode::Explicit, read_only)
     }
 
     /// Whether the open transaction was started read-only
@@ -502,9 +587,8 @@ impl Connection {
     /// Open the connection's one transaction state: the explicit-transaction
     /// `begin` and the pipelined batch's lazy open (ADR-0642) share every step
     /// except their initial [`TxnKind`] and [`TxnSlot`] target variant.
-    fn begin_with(&mut self, kind: TxnKind) -> Result<()> {
+    fn begin_mode(&mut self, mode: TxnMode, read_only: bool) -> Result<()> {
         let _read = self.inner.read_guard()?;
-        let mode = kind.mode();
         let reserved = self
             .txn
             .reserve_install(mode)
@@ -523,15 +607,29 @@ impl Connection {
         if mode.defers_existence() {
             scratch.defer_existence_to_commit();
         }
+        let clock = TransactionClock::begin();
+        let metadata = TxMetadata::default();
+        let kind = match mode {
+            TxnMode::Explicit => {
+                let registration = self.inner.tx_registry.register_explicit(
+                    self.namespace.as_str(),
+                    self.principal.as_deref(),
+                    clock.epoch_nanos(),
+                    metadata.clone(),
+                );
+                TxnKind::explicit(read_only, registration)
+            }
+            TxnMode::Batch => TxnKind::batch(),
+        };
         reserved.install(Box::new(OpenTxn {
             health: RefCell::new(TxnHealth::Active(kind)),
             txn_id,
             scratch: RefCell::new(scratch),
             pin,
             ontology_document: self.inner.ontology.get(),
-            metadata: TxMetadata::default(),
+            metadata,
             cap_tally: RefCell::new(PayloadTally::default()),
-            clock: TransactionClock::begin(),
+            clock,
         }));
         Ok(())
     }
@@ -596,7 +694,7 @@ impl Connection {
         if !matches!(self.txn, TxnSlot::BatchArmed) || self.inner.commit_gate.checks() {
             return Ok(());
         }
-        self.begin_with(TxnKind::batch())
+        self.begin_mode(TxnMode::Batch, false)
     }
 
     /// Whether this statement runs as an auto-commit write — the routing
@@ -660,13 +758,20 @@ impl Connection {
             // ontology readers override it with the overlay's pending
             // op (read-own-writes, ADR-0667), so a `set` or `drop` this
             // transaction pushed is what they serve.
-            let view = Self::statement_view(run.target, Some(&txn.scratch))
+            let view = self
+                .statement_view(run.target, Some(&txn.scratch))
                 .with_schema(run.schema)
                 .with_cancel(Some(token))
                 .with_ontology_document(txn.ontology_document.as_deref())
                 .with_transaction_clock(txn.clock)
                 .with_transaction_metadata(&txn.metadata);
-            let request = self.exec_request(logical, params, cypher, run.profile_metrics);
+            let request = self.exec_request(
+                logical,
+                params,
+                cypher,
+                run.profile_metrics,
+                run.query_progress,
+            );
             run.target.execute(&view, &request)
         };
         // The statement's redo is the transaction's, and the transaction
