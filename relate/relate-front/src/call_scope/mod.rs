@@ -588,13 +588,8 @@ fn reject_naked_call_shape(csq: &CallSubqueryClause) -> Result<(), EngineError> 
     // `brace_wrapped`; the braced statement is the nested CALL's body.
     let braced = union_chain(&csq.statement).any(|arm| {
         arm.brace_wrapped
-            || matches!(
-                arm.clauses.as_slice(),
-                [Clause::CallSubquery(inner), Clause::Return(_)]
-                    if matches!(inner.scope, CallScope::Wildcard)
-                        && inner.statement.brace_wrapped
-                        && inner.statement.union.is_some()
-            )
+            || relate_parser::composite_union_arm_inner(arm)
+                .is_some_and(|inner| inner.brace_wrapped)
     });
     if conditional {
         return Err(EngineError::semantic(

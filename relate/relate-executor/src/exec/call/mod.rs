@@ -46,12 +46,31 @@ pub(crate) struct SubquerySpec<'a> {
     pub query: &'a Query,
     pub optional: bool,
     pub scope: &'a relate_ir::CallScope,
+    pub origin: &'a relate_ir::CallOrigin,
     /// The local-callable parameter-import contract the clause's origin
     /// carries (empty for every call without typed parameters —
     /// user-written, plain-synthesized, or a local-callable site whose
     /// parameters all declare no type): the declared types the import
     /// binding checks per row.
     pub typed_imports: &'a [relate_ir::ScopeImport],
+    /// True when this `CALL (*)` is the parser's synthetic wrapper around a
+    /// brace-enclosed composite query (`CallOrigin::BracedBlock`): its
+    /// output rows replace the outer row rather than merging into it, and
+    /// its final projection may re-bind outer names without exclusion.
+    pub braced_block: bool,
+}
+
+impl<'a> SubquerySpec<'a> {
+    pub(super) fn call_imports<'s>(
+        &self,
+        imported: Option<&'s HashSet<String>>,
+    ) -> CallImports<'s> {
+        if self.braced_block {
+            CallImports::BracedBlock
+        } else {
+            CallImports::of(imported)
+        }
+    }
 }
 
 /// The seed row of one outer row for a `CALL (vars) { … }` body — the
@@ -210,6 +229,20 @@ fn scope_imports(scope: &relate_ir::CallScope, seed: &BodySeed) -> Option<HashSe
     scope.has_scope_clause().then(|| seed.key_set())
 }
 
+fn emit_body_row(
+    spec: &SubquerySpec<'_>,
+    outer: &Row,
+    columns: &[String],
+    values: &[Value],
+    excluded: &HashSet<String>,
+) -> Row {
+    if spec.braced_block {
+        project_row(columns, values).collect()
+    } else {
+        merge_body_export(outer, columns, values, excluded)
+    }
+}
+
 /// The one row-merge policy of both subquery paths: the body's export
 /// overlays the outer row except for the `excluded` column names, which
 /// always keep the outer row's own value. Both paths pass their import
@@ -269,7 +302,7 @@ pub(crate) fn call_subquery_row(
     // only its arms' leading imports, so it has no exclusion set either
     // (its arms' exports are never pass-throughs).
     let imported = scope_imports(spec.scope, &seed);
-    let imports = CallImports::of(imported.as_ref());
+    let imports = spec.call_imports(imported.as_ref());
     // The one CALL-body scope construction — the shared fast path
     // (`call/feed.rs`) and the null-pad path take the same one: the
     // import set alone decides the form.
@@ -285,8 +318,11 @@ pub(crate) fn call_subquery_row(
     let mut produced = Vec::new();
     for values in result.rows {
         // Exclusion is by column name: imported bindings pass through from
-        // the outer row instead of being overwritten by the body's export.
-        produced.push(merge_body_export(
+        // the outer row instead of being overwritten by the body's export
+        // (except for a braced composite block, whose output replaces the
+        // outer row).
+        produced.push(emit_body_row(
+            spec,
             outer,
             &result.columns,
             &values,
@@ -349,10 +385,11 @@ pub(crate) fn call_export_columns(
     graph: &ExecGraph<'_>,
     query: &Query,
     scope: &relate_ir::CallScope,
+    origin: &relate_ir::CallOrigin,
     outer: &Row,
 ) -> Result<Vec<String>> {
     let pre_call = visible_keys(graph, outer);
-    relate_planner::call_subquery_export_columns(query, scope, &pre_call)
+    relate_planner::call_subquery_export_columns(query, scope, origin, &pre_call)
 }
 
 /// A body's final-stage terminal `RETURN` projection — read by the `IN
@@ -378,7 +415,7 @@ fn plain_per_row_projection(items: &[Projection]) -> bool {
 }
 
 fn null_pad_call_row(graph: &ExecGraph<'_>, mut row: Row, spec: &SubquerySpec<'_>) -> Result<Row> {
-    let columns = call_export_columns(graph, spec.query, spec.scope, &row)?;
+    let columns = call_export_columns(graph, spec.query, spec.scope, spec.origin, &row)?;
     pad_null_columns(&mut row, &columns);
     Ok(row)
 }
@@ -416,7 +453,12 @@ fn concluding_call_columns(
     // part by construction, so the last clause is the only position the
     // conclusion rule ever reads. Empty means no concluding CALL result.
     match clauses.last() {
-        Some(Clause::CallSubquery { query, scope, .. }) => {
+        Some(Clause::CallSubquery {
+            query,
+            scope,
+            origin,
+            ..
+        }) => {
             // Derive the scope standing BEFORE the concluding CALL from
             // the preceding clauses + NEXT seed columns (and any enclosing
             // scope bindings), never from the post-CALL `rows`: after the
@@ -430,7 +472,7 @@ fn concluding_call_columns(
             )?;
             // A unit/write-only body exports nothing (empty vec): pass-through
             // outer rows must not leak as column-less result rows.
-            relate_planner::call_subquery_export_columns(query, scope, &pre_call)
+            relate_planner::call_subquery_export_columns(query, scope, origin, &pre_call)
         }
         Some(Clause::Call { yield_items, .. }) => {
             // The procedure call must CONCLUDE the part: a call an update

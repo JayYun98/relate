@@ -278,22 +278,31 @@ impl<'a> Parser<'a> {
         ))))
     }
 
-    /// Checks that `stmt` and every UNION-chained branch after it ends in a
-    /// `RETURN` clause with exactly one item and that the item isn't `*`.
+    /// Checks that the final stage of `stmt` — every `UNION` arm, every
+    /// `WHEN`/`ELSE` conditional branch, and every braced composite arm —
+    /// ends in a `RETURN` clause with exactly one non-`*` item.
     pub(in crate::parser) fn check_collect_return_shape(
         &self,
         stmt: &Statement,
     ) -> ParseResult<()> {
         let bad_shape = || self.error("A COLLECT subquery must end with a single return column");
-        let mut current = stmt;
+        let mut current = stmt.tail_stage();
         loop {
-            // CIP-213: the "must end with a single return column" rule
-            // applies to this arm's *true* terminal stage -- see
-            // [`Statement::tail_stage`].
-            let tail = current.tail_stage();
-            match tail.clauses.last() {
-                Some(Clause::Return(rc)) if rc.items.len() == 1 && !rc.items[0].all => {}
-                _ => return Err(bad_shape()),
+            if let Some(inner) = Self::composite_union_arm_inner(current) {
+                self.check_collect_return_shape(inner)?;
+            } else {
+                match current.clauses.as_slice() {
+                    [.., Clause::Return(rc)] if rc.items.len() == 1 && !rc.items[0].all => {}
+                    [.., Clause::Conditional(cc)] => {
+                        for branch in &cc.branches {
+                            self.check_collect_return_shape(&branch.body)?;
+                        }
+                        if let Some(else_body) = &cc.else_body {
+                            self.check_collect_return_shape(else_body)?;
+                        }
+                    }
+                    _ => return Err(bad_shape()),
+                }
             }
             match &current.union {
                 Some(next) => current = &next.statement,

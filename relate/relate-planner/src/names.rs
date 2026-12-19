@@ -69,25 +69,31 @@ fn push_missing_imports(items: &mut Vec<Projection>, imported: &[String]) {
 /// module already owns the import/export name computation.
 pub fn query_with_persistent_imports(query: &Query, imported: &[String]) -> Query {
     let mut query = query.clone();
+    push_imports_through_query(&mut query, imported, false);
+    query
+}
+
+fn push_imports_through_query(query: &mut Query, imported: &[String], exports_tail: bool) {
     // The NEXT-stage rule is a property of the query, not of each part:
     // decide it once outside the part walk.
-    let has_next = query.next.is_some();
+    let exports_stage = query.next.is_some() || exports_tail;
     for part in &mut query.parts {
-        push_imports_through_stage(part, imported, has_next);
+        push_imports_through_stage(part, imported, exports_stage);
     }
     if let Some(next) = &mut query.next {
-        **next = query_with_persistent_imports(next, imported);
+        push_imports_through_query(next, imported, exports_tail);
     }
-    query
 }
 
 /// Push the imported names through one stage's projections: every `WITH`
 /// keeps them (so a later clause still reads an import), and — when the
 /// stage feeds a `NEXT` — its terminal projection exports them so the next
 /// stage's seed carries them. A stage's terminal projection may be a
-/// conditional part rather than a `RETURN` (CIP-135), so the export side
-/// recurses into each branch body's own stage (REL8-2028: `EXISTS { WHEN …
-/// THEN … NEXT RETURN <import> … }`).
+/// conditional part rather than a `RETURN`, so the walk always recurses
+/// into each branch body's full `NEXT` chain (preserving imports across
+/// internal `WITH`/`NEXT` stages while exporting them from the branch's
+/// final stage only when the conditional itself feeds a following clause
+/// or `NEXT`).
 fn push_imports_through_stage(part: &mut SingleQuery, imported: &[String], exports: bool) {
     let last_idx = part.clauses.len().saturating_sub(1);
     for (idx, clause) in part.clauses.iter_mut().enumerate() {
@@ -96,15 +102,14 @@ fn push_imports_through_stage(part: &mut SingleQuery, imported: &[String], expor
             Clause::Conditional {
                 branches,
                 else_query,
-            } if idx < last_idx || exports => {
+            } => {
+                let exports_branch = idx < last_idx || exports;
                 let bodies = branches
                     .iter_mut()
                     .map(|(_, body)| body)
                     .chain(else_query.iter_mut().map(|body| &mut **body));
                 for body in bodies {
-                    for part in &mut body.parts {
-                        push_imports_through_stage(part, imported, true);
-                    }
+                    push_imports_through_query(body, imported, exports_branch);
                 }
             }
             _ => {}
@@ -227,6 +232,15 @@ pub(crate) fn part_output_names(
             }
             Clause::Conditional { branches, .. } => {
                 names = conditional_output_names(branches, names, excluded_imports)?;
+            }
+            Clause::CallSubquery {
+                query,
+                scope,
+                origin,
+                ..
+            } if matches!(origin, relate_ir::CallOrigin::BracedBlock) => {
+                names = call_subquery_export_columns(query, scope, origin, &names)?;
+                trailing_call_added = names.clone();
             }
             Clause::Finish => return Ok(Vec::new()),
             other => {
@@ -373,8 +387,12 @@ pub fn scope_names_before_return(
 pub fn call_subquery_export_columns(
     query: &Query,
     scope: &relate_ir::CallScope,
+    origin: &relate_ir::CallOrigin,
     visible: &[String],
 ) -> Result<Vec<String>> {
+    if matches!(origin, relate_ir::CallOrigin::BracedBlock) {
+        return query_output_names_with_seed(query, visible.to_vec(), no_excluded_imports());
+    }
     let incoming = scope.body_incoming_names(&query.parts, visible);
     let excluded_imports: HashSet<String> = call_import_exclusions(scope, &incoming)
         .into_iter()
@@ -510,8 +528,19 @@ pub(crate) fn clause_bindings(
     incoming: impl FnOnce() -> Vec<String>,
 ) -> Result<Vec<String>> {
     let mut introduced = Vec::new();
-    if let Clause::CallSubquery { query, scope, .. } = clause {
-        introduced.extend(call_subquery_export_columns(query, scope, &incoming())?);
+    if let Clause::CallSubquery {
+        query,
+        scope,
+        origin,
+        ..
+    } = clause
+    {
+        introduced.extend(call_subquery_export_columns(
+            query,
+            scope,
+            origin,
+            &incoming(),
+        )?);
     }
     shallow_clause_bindings(clause, &mut |name| introduced.push(name));
     Ok(introduced)

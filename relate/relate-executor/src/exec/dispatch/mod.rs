@@ -425,7 +425,9 @@ impl<'a> ClauseLoop<'a, '_, '_> {
                     query,
                     optional: *optional,
                     scope,
+                    origin,
                     typed_imports,
+                    braced_block: matches!(origin, relate_ir::CallOrigin::BracedBlock),
                 };
                 if let Some(tx) = in_transactions.as_ref() {
                     let out =
