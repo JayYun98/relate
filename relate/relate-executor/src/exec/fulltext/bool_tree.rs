@@ -97,25 +97,37 @@ impl EvalGroup {
             .any(|c| c.occur == Occur::Must && !c.node.can_match(live))
     }
 
-    /// The leaves every admitted document must match: the `Must` spine, in
-    /// query order. A `Must` leaf is required; a `Must` group requires the
-    /// leaves of its own `Must` clauses (a group with none - a pure
-    /// `Should` group - requires no particular leaf, only that some
-    /// alternative matches); a `Should` or `MustNot` clause requires
-    /// nothing. [`Self::has_unsatisfiable_must`] and [`Self::can_match`]
-    /// walk the same spine for the narrower question of whether it can
-    /// still be satisfied.
-    pub(super) fn required_leaves(&self) -> Vec<usize> {
+    /// A mandatory OR group with only one live alternative also requires
+    /// that alternative. Preserve the evaluation tree for scoring.
+    pub(super) fn required_leaves(&self, live: impl Fn(usize) -> bool) -> Vec<usize> {
         let mut required = Vec::new();
-        self.collect_required(&mut required);
+        self.collect_required(&mut required, &live);
         required
     }
 
-    fn collect_required(&self, required: &mut Vec<usize>) {
-        for clause in self.clauses.iter().filter(|c| c.occur == Occur::Must) {
-            match &clause.node {
-                EvalNode::Leaf(leaf) => required.push(*leaf),
-                EvalNode::Group(group) => group.collect_required(required),
+    fn collect_required(&self, required: &mut Vec<usize>, live: &impl Fn(usize) -> bool) {
+        let mut must = self
+            .clauses
+            .iter()
+            .filter(|c| c.occur == Occur::Must)
+            .peekable();
+        if must.peek().is_some() {
+            for clause in must {
+                match &clause.node {
+                    EvalNode::Leaf(leaf) => required.push(*leaf),
+                    EvalNode::Group(group) => group.collect_required(required, live),
+                }
+            }
+        } else {
+            let mut possible = self
+                .clauses
+                .iter()
+                .filter(|c| c.occur == Occur::Should && c.node.can_match(live));
+            if let (Some(clause), None) = (possible.next(), possible.next()) {
+                match &clause.node {
+                    EvalNode::Leaf(leaf) => required.push(*leaf),
+                    EvalNode::Group(group) => group.collect_required(required, live),
+                }
             }
         }
     }

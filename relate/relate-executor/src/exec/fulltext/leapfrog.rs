@@ -212,7 +212,7 @@ fn rarest_first(eval: &EvalGroup, cursors: &[Cursor<'_>]) -> Option<Rarest> {
         by_leaf[cursor.leaf].push(at);
     }
     let mut leaves = Vec::new();
-    for leaf in eval.required_leaves() {
+    for leaf in eval.required_leaves(|i| by_leaf.get(i).is_some_and(|a| !a.is_empty())) {
         // `rank_streamed` ends a scan whose required leaf has no cursor
         // before any candidate stream opens, so every required leaf is here.
         let at = by_leaf

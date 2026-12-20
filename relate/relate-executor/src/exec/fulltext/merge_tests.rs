@@ -385,3 +385,23 @@ fn a_matchless_leapfrog_observes_cancellation() {
         "{reads} postings read before the poll"
     );
 }
+
+#[test]
+fn sole_live_alternative_drives_the_intersection() {
+    let g = skewed_store();
+    let graph = ExecGraph::read(&g);
+    for q in [
+        "common AND (lone OR missing)",
+        "common AND (missing OR (lone OR absent))",
+        "common AND (lone^2 OR absent)",
+    ] {
+        let cost = scan_with(&graph, "sk", q, Join::Cost);
+        assert_eq!(cost.2, scan_with(&graph, "sk", q, Join::Sequential).2);
+        assert_eq!((cost.0, cost.1), (2, 1));
+    }
+    let q = "common AND (lone OR needle)";
+    assert_eq!(
+        scan_with(&graph, "sk", q, Join::Cost).2,
+        scan_with(&graph, "sk", q, Join::Sequential).2
+    );
+}
