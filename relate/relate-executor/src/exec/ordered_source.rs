@@ -69,7 +69,25 @@ fn ordered_property_cursor(
     }
     let mut best = OrderedWalkStart::Open;
     for conjunct in conjuncts {
-        let Some((side, candidate)) = parse_property_bound(conjunct, var, key, params) else {
+        let bound = match conjunct {
+            // A prefix is a lower bound, not an equality. Keep the residual test.
+            Expr::Binary {
+                op: relate_ir::BinaryOp::StartsWith,
+                left,
+                right,
+            } if matches!(direction, Extremum::Min)
+                && crate::eval::key_of(left, var) == Some(key) =>
+            {
+                match right.seek_value(params) {
+                    Some(value @ Value::String(_)) => {
+                        Some((BoundSide::Lower, OrderedWalkStart::Inclusive(value)))
+                    }
+                    _ => None,
+                }
+            }
+            _ => parse_property_bound(conjunct, var, key, params),
+        };
+        let Some((side, candidate)) = bound else {
             continue;
         };
         let applies = matches!(

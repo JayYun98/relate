@@ -549,6 +549,8 @@ fn string_range_index_supports_deep_cursor_pages() {
         }
     };
     for template in [
+        "MATCH (n:LABEL) WHERE n.s STARTS WITH 'k48' RETURN n.j ORDER BY n.s LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.s STARTS WITH 'k4' AND n.s >= 'k46' RETURN n.j ORDER BY n.s LIMIT 5",
         "MATCH (n:LABEL) WHERE n.s > 'k45' RETURN n.j ORDER BY n.s LIMIT 5",
         "MATCH (n:LABEL) WHERE n.s >= 'k45' RETURN n.j ORDER BY n.s LIMIT 5",
         "MATCH (n:LABEL) WHERE 'k45' < n.s RETURN n.j ORDER BY n.s LIMIT 5",
