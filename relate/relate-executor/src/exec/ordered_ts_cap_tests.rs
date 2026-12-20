@@ -422,3 +422,23 @@ fn order_by_rel_ts_desc_limit_declines_when_alias_shadows_rel_var() {
         vec![10]
     );
 }
+
+#[test]
+fn ordered_timestamp_cap_preserves_late_projection_errors() {
+    let g = Graph::default();
+    super::test_support::exec_autocommit(
+        &g,
+        "CREATE (a:A)-[:R {ts:2}]->(:B {x:1}), (a)-[:R {ts:1}]->(:B {x:0})",
+    )
+    .unwrap();
+    for tail in [
+        "RETURN 1 / b.x AS v ORDER BY r.ts DESC LIMIT 1",
+        "WITH 1 / b.x AS v ORDER BY r.ts DESC LIMIT 1 RETURN v",
+    ] {
+        let err =
+            super::test_support::exec_autocommit(&g, &format!("MATCH (a:A)-[r:R]->(b) {tail}"))
+                .err()
+                .expect("late projection error");
+        assert!(err.to_string().contains("zero"), "{err}");
+    }
+}

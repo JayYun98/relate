@@ -417,6 +417,21 @@ pub(crate) fn ordered_limit_cap(
     let Some((start_np, rp, ty)) = ordered_expand_pattern(patterns, rel_var) else {
         return Ok(None);
     };
+    // ORDER BY must surface projection errors even beyond the requested page.
+    let mut extra = Vec::new();
+    if !s
+        .items
+        .iter()
+        .all(|item| relate_ir::collect_safe_element_vars(&item.expr, rel_var, &mut extra))
+        || extra.iter().any(|v| {
+            !patterns[0]
+                .nodes
+                .iter()
+                .any(|n| n.variable.as_ref() == Some(v))
+        })
+    {
+        return Ok(None);
+    }
     if let Some(rows) = entering {
         if !ordered_stream_upholds(graph, start_np, rp, ty, params, rows)? {
             return Ok(None);
