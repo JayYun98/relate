@@ -578,32 +578,35 @@ fn expand_rel(
                 );
             }
         }
-        match crate::pattern_walk::binding(&path.nodes[rel_idx + 1], &row) {
-            crate::pattern_walk::Binding::Mismatch => return Ok(()),
-            crate::pattern_walk::Binding::Bound(target) => {
-                return super::expand_into::expand_into_hop(
-                    pm,
-                    rel_idx,
-                    from,
-                    target,
-                    rp.direction,
-                    row,
-                    used,
-                    &mut |row2, used2| {
-                        match_node(
-                            pm,
-                            rel_idx + 1,
-                            row2,
-                            used2,
-                            Some(target),
-                            path_len + 1,
-                            sink,
-                        )?;
-                        Ok(sink.halted())
-                    },
-                );
-            }
-            crate::pattern_walk::Binding::Unbound(_) | crate::pattern_walk::Binding::Anonymous => {}
+        let target = match crate::pattern_walk::binding(&path.nodes[rel_idx + 1], &row) {
+            Binding::Mismatch => return Ok(()),
+            Binding::Bound(id) => Some(id),
+            // A comma-joined continuation carries relationships from prior patterns.
+            Binding::Unbound(var) if used.len() == 0 => pm.probe.singleton_target(var),
+            Binding::Unbound(_) | Binding::Anonymous => None,
+        };
+        if let Some(target) = target {
+            return super::expand_into::expand_into_hop(
+                pm,
+                rel_idx,
+                from,
+                target,
+                rp.direction,
+                row,
+                used,
+                &mut |row2, used2| {
+                    match_node(
+                        pm,
+                        rel_idx + 1,
+                        row2,
+                        used2,
+                        Some(target),
+                        path_len + 1,
+                        sink,
+                    )?;
+                    Ok(sink.halted())
+                },
+            );
         }
     }
     walk(

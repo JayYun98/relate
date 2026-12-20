@@ -16,7 +16,7 @@ use crate::row::Row;
 use super::pushdown::Residual;
 use super::semi_mask::SemiMask;
 use super::statement_errors::ends_the_statement;
-use crate::pattern_walk::{leaf_seek, pattern_props, Seek, ServedIds};
+use crate::pattern_walk::{bound_node, leaf_seek, pattern_props, Seek, ServedIds};
 
 /// One far node's probe, from the cardinality decision through the built set.
 enum Probe {
@@ -47,6 +47,8 @@ pub(crate) struct FarProbe {
     /// until then: borrowing it on every neighbor regressed Q22 by about 18%
     /// when no set was installed. Written only from [`Self::materialize`].
     filtering: Cell<bool>,
+    /// Skipping edges to other nodes must not skip a relationship predicate.
+    can_expand_into: bool,
     /// Optional SemiMask SIP prefilter on a shared join variable.
     semi_mask: Option<(SmallName, Rc<SemiMask>)>,
 }
@@ -115,7 +117,12 @@ impl FarProbe {
                 },
             );
         }
+        let can_expand_into = !nodes.is_empty()
+            && matches!(path.rels.as_slice(), [rel] if rel.is_plain_one_hop())
+            && bound_node(&path.nodes[0], row).is_some()
+            && !graph.overlay_touches_entities();
         Ok(Self {
+            can_expand_into,
             nodes,
             filtering: Cell::new(false),
             semi_mask: None,
@@ -172,6 +179,26 @@ impl FarProbe {
             };
         }
         true
+    }
+
+    /// A materialized singleton constrains the hop, but is not a binding:
+    /// the destination still goes through the usual node and residual checks.
+    pub(super) fn singleton_target(&self, var: &SmallName) -> Option<NodeId> {
+        if !self.can_expand_into || !self.filtering.get() {
+            return None;
+        }
+        let node = var.with_str(|name| self.nodes.get(name))?;
+        if !matches!(node.seeks.as_slice(), [seek] if seek.is_range_equality()) {
+            return None;
+        }
+        let state = node.state.borrow();
+        let Probe::Ready(Some(ids)) = &*state else {
+            return None;
+        };
+        match ids.as_slice() {
+            [id] => Some(*id),
+            _ => None,
+        }
     }
 
     pub(crate) fn rejects(&self, var: &str, id: NodeId) -> bool {

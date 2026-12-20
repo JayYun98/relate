@@ -1,9 +1,10 @@
-//! Parity and decline-gate tests for the `O(1)` CSR degree fast path on
-//! single-hop bound-anchor `COUNT { ... }` subqueries (`subquery_one_hop`).
+//! Degree and indexed expansion tests for correlated one-hop `COUNT { ... }`.
 
 use relate_core::{NodeId, Result, Value};
 
-use super::test_support::{try_exec_cypher_on, write_scratch, Builder};
+use super::test_support::{
+    exec_autocommit, profiled_memos, try_exec_cypher_on, write_scratch, Builder,
+};
 use crate::graph::Graph;
 use crate::overlay::ExecGraph;
 
@@ -140,4 +141,100 @@ fn one_hop_count_subquery_preserves_fallible_return_error() {
         div_err.is_err(),
         "fallible RETURN must still raise division-by-zero"
     );
+}
+
+#[test]
+fn indexed_target_uses_the_smaller_frontier_for_correlated_count() {
+    let g = Graph::default();
+    exec_autocommit(
+        &g,
+        "CREATE (a:A {x:0}) WITH a UNWIND range(1,2048) AS i CREATE (a)-[:R {ts:i}]->(:B {x:i})",
+    )
+    .unwrap();
+    exec_autocommit(&g, "CREATE RANGE INDEX ib FOR (b:B) ON (b.x)").unwrap();
+
+    for body in [
+        "(a)-[:R]->(b:B) WHERE b.x=1",
+        "(a)-[:R]->(b:B {x:1})",
+        "(a)-[:R]->(b:B) WHERE 1=b.x",
+    ] {
+        let query = format!("MATCH (a:A) RETURN COUNT {{ {body} }} AS c");
+        let (rows, records, _) = profiled_memos(&g, &query);
+        assert_eq!(rows, vec![vec![Value::Int(1)]], "{query}");
+        let walks: u64 = records.iter().map(|r| r.reads.neighbor_walks).sum();
+        assert_eq!(walks, 1, "{query}");
+        assert!(
+            records.iter().any(|r| r.expand_into.reversed == 1),
+            "{query}"
+        );
+    }
+    let (rows, records, _) = profiled_memos(
+        &g,
+        "MATCH (a:A) RETURN COUNT { (a)-[:R]->(b:B) WHERE b.x=4097 } AS c",
+    );
+    assert_eq!(rows, vec![vec![Value::Int(0)]]);
+    assert!(records.iter().all(|r| r.reads.neighbor_walks == 0));
+}
+
+#[test]
+fn indexed_count_keeps_parallel_edges_duplicate_keys_and_outer_rows() {
+    let g = Graph::default();
+    exec_autocommit(
+        &g,
+        "CREATE (a:A {id:1}), (z:A {id:2}), (b:B {x:1}), (c:B {x:2}), (d:B {x:2}), \
+         (a)-[:R]->(b), (a)-[:R]->(b), (a)-[:R]->(c), (a)-[:R]->(d), \
+         (z)-[:R]->(c), (z)-[:S]->(b)",
+    )
+    .unwrap();
+    exec_autocommit(&g, "CREATE RANGE INDEX ib FOR (b:B) ON (b.x)").unwrap();
+    let read = ExecGraph::read(&g);
+    let query = "MATCH (a:A) RETURN a.id AS id, COUNT { (a)-[:R]->(b:B) WHERE b.x=1 } AS single, \
+                 COUNT { (a)-[:R]->(b:B {x:2}) } AS duplicates, \
+                 COUNT { (a)-[:R]->(b:B) WHERE b.x=null } AS absent ORDER BY id";
+    let expected = vec![
+        vec![Value::Int(1), Value::Int(2), Value::Int(2), Value::Int(0)],
+        vec![Value::Int(2), Value::Int(0), Value::Int(1), Value::Int(0)],
+    ];
+    assert_eq!(run_cypher_on(&read, query).unwrap(), expected);
+    let null_anchor = "OPTIONAL MATCH (a:Missing) RETURN COUNT { (a)-[:R]->(b:B {x:1}) } AS c";
+    assert_eq!(
+        run_cypher_on(&read, null_anchor).unwrap(),
+        vec![vec![Value::Int(0)]]
+    );
+
+    let scratch = write_scratch(&g);
+    let tx = ExecGraph::write(&g, &scratch);
+    run_cypher_on(&tx, "MATCH (a:A {id:2}) CREATE (a)-[:R]->(:B {x:1})").unwrap();
+    let mut changed = expected.clone();
+    changed[1][1] = Value::Int(1);
+    assert_eq!(run_cypher_on(&tx, query).unwrap(), changed);
+    assert_eq!(run_cypher_on(&read, query).unwrap(), expected);
+}
+
+#[test]
+fn indexed_count_checks_loops_residuals_and_fallible_expressions() {
+    let g = Graph::default();
+    exec_autocommit(
+        &g,
+        "CREATE (a:A:B {x:1}), (a)-[:R]->(a), (a)-[:R]->(:B {x:2})",
+    )
+    .unwrap();
+    exec_autocommit(&g, "CREATE RANGE INDEX ib FOR (b:B) ON (b.x)").unwrap();
+    let read = ExecGraph::read(&g);
+    let query = "MATCH (a:A) RETURN COUNT { (a)-[:R]-(b:B {x:1}) } AS loops, \
+                 COUNT { (a)-[:R]->(b:B {x:1}) WHERE b.x=2 } AS rejected";
+    assert_eq!(
+        run_cypher_on(&read, query).unwrap(),
+        vec![vec![Value::Int(1), Value::Int(0)]]
+    );
+    let error = run_cypher_on(
+        &read,
+        "MATCH (a:A) RETURN COUNT { MATCH (a)-[:R]->(b:B {x:2}) RETURN 1/0 AS v } AS c",
+    );
+    assert!(matches!(
+        error,
+        Err(relate_core::Error::Arithmetic(
+            relate_core::ArithmeticFailure::DivisionByZero
+        ))
+    ));
 }

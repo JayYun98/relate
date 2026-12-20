@@ -1,6 +1,6 @@
-//! Composable `ExpandInto` for bound-both-ends 1-hop relationship expansion.
+//! Composable `ExpandInto` for fixed-endpoint 1-hop relationship expansion.
 //!
-//! When both ends of a fixed 1-hop relationship are row-bound, `expand_into_hop`
+//! When both endpoint ids are known, `expand_into_hop`
 //! probes the smaller-degree side (flipping the scan direction when the target has
 //! smaller typed degree) and verifies connectivity in O(1) via relationship endpoints
 //! before property evaluation or row cloning.
@@ -13,7 +13,7 @@ use crate::row::Row;
 
 use super::expand::{admit_candidate, PathMatch};
 
-/// Expand a fixed 1-hop relationship between two pre-bound nodes (`from` and `target`).
+/// Expand a fixed 1-hop relationship between two known nodes (`from` and `target`).
 ///
 /// Probes the smaller-degree side, checks relationship endpoints in O(1), and runs
 /// the canonical `admit_candidate` with `from` and `dir` so relationship properties,
