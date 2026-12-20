@@ -212,6 +212,17 @@ pub(super) enum Source<'a> {
 }
 
 impl<'a> Source<'a> {
+    /// A restricted stream may consume several inner entries per yielded
+    /// document, including a final unsuccessful probe.
+    pub(super) fn next_counted(&mut self) -> (Option<(u32, f64)>, u64) {
+        let entry = self.next();
+        let reads = match self {
+            Self::Restricted(inner) => inner.take_reads(),
+            _ => u64::from(entry.is_some()),
+        };
+        (entry, reads)
+    }
+
     /// This stream narrowed to the `allowed` documents (ascending).
     pub(super) fn restricted_to(self, allowed: &'a [u32]) -> Self {
         Source::Restricted(Restricted::new(self, allowed))

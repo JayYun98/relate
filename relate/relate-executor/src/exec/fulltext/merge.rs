@@ -52,7 +52,15 @@ struct Frontier {
 
 impl Frontier {
     fn new(cursors: &mut [Cursor<'_>]) -> Self {
-        let heads: Vec<Option<(u32, f64)>> = cursors.iter_mut().map(|c| c.stream.next()).collect();
+        let mut reads = 0;
+        let heads: Vec<_> = cursors
+            .iter_mut()
+            .map(|c| {
+                let (entry, cost) = c.stream.next_counted();
+                reads += cost;
+                entry
+            })
+            .collect();
         let heap = (heads.len() >= HEAP_FROM).then(|| {
             heads
                 .iter()
@@ -60,11 +68,7 @@ impl Frontier {
                 .filter_map(|(at, head)| head.map(|(doc, _)| Reverse((doc, at))))
                 .collect()
         });
-        Self {
-            heads,
-            heap,
-            reads: 0,
-        }
+        Self { heads, heap, reads }
     }
 
     /// The smallest document any cursor sits on, with `(cursor, addend)` pairs
@@ -99,9 +103,10 @@ impl Frontier {
             }
             min_doc
         };
-        *reads += at_doc.len() as u64;
+
         for &(at, _) in at_doc.iter() {
-            let next = cursors[at].stream.next();
+            let (next, cost) = cursors[at].stream.next_counted();
+            *reads += cost;
             heads[at] = next;
             if let (Some(heap), Some((next_doc, _))) = (&mut *heap, next) {
                 heap.push(Reverse((next_doc, at)));
@@ -131,7 +136,12 @@ impl Candidates {
     /// reading a document: a required leaf none of whose sources has one
     /// (the sequential frontier's positioning read finds a phrase whose
     /// terms never line up).
-    fn open(scan: &Scan<'_, '_>, cursors: &mut [Cursor<'_>], join: Join) -> Option<Self> {
+    fn open(
+        scan: &Scan<'_, '_>,
+        cursors: &mut [Cursor<'_>],
+        join: Join,
+        work: &mut crate::metrics::FulltextScanCounters,
+    ) -> Option<Self> {
         if let Some(leapfrog) = Leapfrog::plan(scan.eval_root, cursors, join) {
             return Some(Self::Leapfrog(leapfrog));
         }
@@ -144,6 +154,14 @@ impl Candidates {
                 .zip(&frontier.heads)
                 .any(|(c, head)| c.leaf == leaf && head.is_some())
         });
+        if unsatisfiable
+            && !scan.filters.is_empty()
+            && cursors
+                .iter()
+                .any(|c| matches!(c.stream, super::scoring::Source::Restricted(_)))
+        {
+            work.postings_read += frontier.reads;
+        }
         (!unsatisfiable).then_some(Self::Frontier(frontier))
     }
 
@@ -303,7 +321,7 @@ fn merge(
     work: &mut crate::metrics::FulltextScanCounters,
     join: Join,
 ) -> Result<()> {
-    let Some(mut candidates) = Candidates::open(scan, cursors, join) else {
+    let Some(mut candidates) = Candidates::open(scan, cursors, join, work) else {
         return Ok(());
     };
     let kind = scan.detail.entity_kind();

@@ -385,3 +385,33 @@ fn a_matchless_leapfrog_observes_cancellation() {
         "{reads} postings read before the poll"
     );
 }
+
+#[test]
+fn restricted_frontier_counts_inner_reads_like_leapfrog() {
+    let g = skewed_store();
+    let graph = ExecGraph::read(&g);
+    let memo = CorpusMemo::new(&graph);
+    let scan = resolve_analyzers(&graph, "sk", None).unwrap();
+    let filters = [super::PreparedSearchFilter::Ids {
+        ids: [1999].into_iter().collect(),
+    }];
+    let run = |join| {
+        let _ = take_docs_scored();
+        let rows = rank_joined(
+            &memo,
+            &graph,
+            &scan,
+            "+lone +common comm*",
+            TopWindow::new(0, 1),
+            &filters,
+            join,
+        )
+        .unwrap();
+        let n = fulltext_scan_counters().postings_read;
+        let _ = take_docs_scored();
+        (rows, n)
+    };
+    let sequential = run(Join::Sequential);
+    assert_eq!(sequential.1, 2002);
+    assert_eq!(sequential, run(Join::Leapfrog));
+}
