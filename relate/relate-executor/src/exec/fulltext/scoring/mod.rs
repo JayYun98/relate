@@ -45,7 +45,11 @@ pub(super) fn bm25_idf(n: f64, df: f64) -> f64 {
 /// Lucene's calibrated BM25 term/phrase contribution (`weight = 1.0` for
 /// exact terms and phrases).
 pub(super) fn bm25_score(weight: f64, idf: f64, tf: f64, dl: f64, avgdl: f64) -> f64 {
-    weight * idf * tf / (tf + K1 * (1.0 - B + B * dl / avgdl))
+    weight * idf * tf / bm25_denominator(tf, dl, avgdl)
+}
+
+fn bm25_denominator(tf: f64, dl: f64, avgdl: f64) -> f64 {
+    tf + K1 * (1.0 - B + B * dl / avgdl)
 }
 
 /// Lucene's `FuzzyQuery` default cap on the terms one fuzzy clause expands
@@ -228,6 +232,24 @@ impl<'a> Source<'a> {
             Source::Restricted(restricted) => restricted.seekable_df(),
             Source::Union(_) | Source::Phrase(_) => None,
         }
+    }
+
+    /// Bound the unconsumed part of an exact term's block. Maximize
+    /// the numerator and minimize the denominator independently (tf and
+    /// dl both at least one). This keeps even rounded operations monotone.
+    pub(super) fn block_upper(&self, end: u32) -> f64 {
+        let Source::Weighted {
+            postings,
+            weight,
+            idf,
+            avgdl,
+            ..
+        } = self
+        else {
+            return f64::INFINITY;
+        };
+        let tf = f64::from(postings.max_tf_before(end));
+        weight * idf * tf / bm25_denominator(1.0, 1.0, *avgdl)
     }
 
     /// The first remaining entry whose document is `>= target`: a posting

@@ -123,19 +123,20 @@ fn scan_and_heap_frontiers_agree_across_the_cursor_threshold() {
 type Scanned = (u64, u64, Vec<(i64, u64)>);
 
 fn scan_with(graph: &ExecGraph<'_>, index: &str, query: &str, join: Join) -> Scanned {
+    scan_window(graph, index, query, join, TopWindow::new(0, 5000))
+}
+
+fn scan_window(
+    graph: &ExecGraph<'_>,
+    index: &str,
+    query: &str,
+    join: Join,
+    window: TopWindow,
+) -> Scanned {
     let memo = CorpusMemo::new(graph);
     let scan = resolve_analyzers(graph, index, None).unwrap();
     let _ = take_docs_scored();
-    let rows = rank_joined(
-        &memo,
-        graph,
-        &scan,
-        query,
-        TopWindow::new(0, 5000),
-        &[],
-        join,
-    )
-    .unwrap();
+    let rows = rank_joined(&memo, graph, &scan, query, window, &[], join).unwrap();
     let counters = fulltext_scan_counters();
     let _ = take_docs_scored();
     let bits = rows.iter().map(|&(id, s)| (id, s.to_bits())).collect();
@@ -384,4 +385,106 @@ fn a_matchless_leapfrog_observes_cancellation() {
         reads < 2 * crate::overlay::CANCEL_SAMPLE_INTERVAL as u64,
         "{reads} postings read before the poll"
     );
+}
+
+#[test]
+fn block_max_or_preserves_window_bits_and_only_skips_losing_blocks() {
+    for winner in [1, 2048, 4096] {
+        let g = Graph::default();
+        exec_autocommit(&g, "CREATE FULLTEXT INDEX ft FOR (d:Doc) ON EACH [d.t]").unwrap();
+        exec_autocommit(&g, &format!(
+            "UNWIND range(1,4096) AS i CREATE (:Doc {{t: CASE WHEN i={winner} \
+             THEN 'common common text needle' WHEN i%2=0 THEN 'common text' ELSE 'common other' END}})"
+        )).unwrap();
+        let graph = ExecGraph::read(&g);
+        for query in [
+            "common OR needle",
+            "needle OR common",
+            "common OR text",
+            "text OR needle",
+        ] {
+            for (skip, k) in [(0, 1), (0, 10), (0, 100), (1, 10)] {
+                let run = |join| scan_window(&graph, "ft", query, join, TopWindow::new(skip, k));
+                let (reads, docs, expected) = run(Join::Sequential);
+                let (actual_reads, actual_docs, actual) = run(Join::Cost);
+                assert_eq!(actual, expected, "{winner} {query} {skip} {k}");
+                assert!(actual_reads <= reads && actual_docs <= docs);
+                if query == "common OR needle" && k == 1 {
+                    eprintln!("winner={winner} k=1 postings {reads}->{actual_reads}, docs {docs}->{actual_docs}");
+                    assert_eq!((reads, docs), (4097, 4096));
+                    if winner < 4096 {
+                        assert!(actual_reads < reads && actual_docs < docs);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn block_max_or_keeps_ties_and_ineligible_queries_on_the_full_scan() {
+    let g = skewed_store();
+    let graph = ExecGraph::read(&g);
+    for (index, query) in [
+        ("sk", "half OR odd"),
+        ("sk", "common OR needl*"),
+        ("sk", "common OR needle~1"),
+        ("sk", "common OR needle^3"),
+        ("sk", "common OR (needle)"),
+        ("sk", "common OR needle OR twin"),
+        ("sk2", "common OR needle"),
+        ("sk", "common OR absent"),
+        ("sk", "common OR \"needle pin\""),
+    ] {
+        let run = |join| scan_window(&graph, index, query, join, TopWindow::new(0, 1));
+        assert_eq!(run(Join::Cost), run(Join::Sequential), "{query}");
+    }
+}
+
+#[test]
+fn block_max_or_resumes_at_a_late_better_hit() {
+    use crate::exec::test_support::profiled_params;
+    use relate_core::Value;
+    let g = Graph::default();
+    exec_autocommit(&g, "CREATE FULLTEXT INDEX ft FOR (d:Doc) ON EACH [d.t]").unwrap();
+    exec_autocommit(
+        &g,
+        "UNWIND range(1,4096) AS i CREATE (:Doc {t: CASE \
+        WHEN i<=100 THEN 'common needle' WHEN i=3900 THEN 'needle needle needle' \
+        ELSE 'common' END})",
+    )
+    .unwrap();
+    let graph = ExecGraph::read(&g);
+    for k in [1, 10, 100] {
+        let run = |join| scan_window(&graph, "ft", "common OR needle", join, TopWindow::new(0, k));
+        let (reads, docs, expected) = run(Join::Sequential);
+        let (pruned, scored, rows) = run(Join::Cost);
+        assert_eq!(rows, expected);
+        assert_eq!(rows.len(), k);
+        assert!(pruned < reads / 2 && scored < docs / 2);
+        let params = [("q".into(), Value::String("needle OR common".into()))].into();
+        for operand in ["'common OR needle'", "$q"] {
+            let records = profiled_params(&g, &format!(
+                "MATCH (n:Doc) SEARCH n IN (FULLTEXT INDEX ft FOR {operand} LIMIT {k}) SCORE AS s RETURN s"
+            ), &params);
+            let scan = records
+                .iter()
+                .map(|r| r.fulltext_scan)
+                .find(|s| s.ran())
+                .expect("PROFILE fulltext scan");
+            assert_eq!((scan.postings_read, scan.docs_scored), (pruned, scored));
+        }
+    }
+}
+
+#[test]
+fn block_max_or_does_not_prune_equal_bounds() {
+    let g = Graph::default();
+    exec_autocommit(&g, "CREATE FULLTEXT INDEX ft FOR (d:Doc) ON EACH [d.t]").unwrap();
+    exec_autocommit(&g, "UNWIND range(1,512) AS i CREATE (:Doc {t: 'common'})").unwrap();
+    let graph = ExecGraph::read(&g);
+    let run = |join| scan_window(&graph, "ft", "common OR common", join, TopWindow::new(0, 1));
+    let actual = run(Join::Cost);
+    assert_eq!(actual, run(Join::Sequential));
+    assert_eq!((actual.0, actual.1), (1024, 512));
 }

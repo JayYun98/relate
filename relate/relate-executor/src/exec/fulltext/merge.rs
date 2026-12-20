@@ -21,7 +21,7 @@ use relate_core::Result;
 
 use super::bool_tree::{compile, Cursor, EvalGroup, LeafScores};
 use super::leapfrog::{Join, Leapfrog};
-use super::query::Group;
+use super::query::{Group, Node, Occur, Target};
 use super::restrict::allowed_docs;
 use super::{DocHeap, DOC_HEAP_SLOT_BYTES};
 use crate::exec::candidates::TopWindow;
@@ -110,11 +110,65 @@ impl Frontier {
         Some(doc)
     }
 
+    /// The prefetched head already has a score. The rest of its block
+    /// is bounded from the posting offsets without scoring any entries.
+    fn skip_losing_blocks(
+        &mut self,
+        graph: &ExecGraph<'_>,
+        cursors: &mut [Cursor<'_>],
+        floor: f64,
+    ) -> Result<()> {
+        debug_assert!(self.heap.is_none());
+        while let Some(first) = self.heads.iter().flatten().map(|h| h.0).min() {
+            let Some(end) = first.checked_add(BLOCK_DOCS) else {
+                break;
+            };
+            let mut upper = 0.0;
+            for (head, cursor) in self.heads.iter().zip(cursors.iter()) {
+                if let Some((doc, score)) = *head {
+                    if doc < end {
+                        upper += score.max(cursor.stream.block_upper(end));
+                    }
+                }
+            }
+            // Equal scores can still enter on id.
+            if upper >= floor {
+                break;
+            }
+            graph.cancel_tick()?;
+            for (head, cursor) in self.heads.iter_mut().zip(cursors.iter_mut()) {
+                if head.is_some_and(|(doc, _)| doc < end) {
+                    // Count the discarded head here; the replacement is
+                    // counted when consumed, just as in take_next.
+                    self.reads += 1;
+                    *head = cursor.stream.next_ge(end).0;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn push_head(heads: &[Option<(u32, f64)>], at_doc: &mut Vec<(usize, f64)>, at: usize) {
         let (_, addend) =
             heads[at].expect("a cursor popped from the heap carries its head in `heads`");
         at_doc.push((at, addend));
     }
+}
+
+const BLOCK_DOCS: u32 = 128;
+
+/// Two exact alternatives, one stream each. Their scores add in cursor
+/// order with no field, group or boost arithmetic beyond that sum.
+fn exact_pair(scan: &Scan<'_, '_>, cursors: &[Cursor<'_>]) -> bool {
+    scan.filters.is_empty()
+        && scan.corpus.fields.len() == 1
+        && cursors.len() == 2
+        && scan.group.boost == 1.0
+        && scan.group.clauses.len() == 2
+        && scan.group.clauses.iter().all(|c| {
+            c.occur == Occur::Should
+                && matches!(&c.node, Node::Leaf(leaf) if leaf.boost == 1.0 && matches!(leaf.target, Target::Term(_)))
+        })
 }
 
 /// The documents a merge visits, ascending, each with every matching
@@ -123,6 +177,7 @@ impl Frontier {
 /// and cost call for.
 enum Candidates {
     Frontier(Frontier),
+    BlockMax { frontier: Frontier, remaining: u32 },
     Leapfrog(Leapfrog),
 }
 
@@ -138,6 +193,12 @@ impl Candidates {
         // The cursors on one document come out in cursor order, which is
         // query order.
         let frontier = Frontier::new(cursors);
+        if join == Join::Cost && exact_pair(scan, cursors) {
+            return Some(Self::BlockMax {
+                frontier,
+                remaining: BLOCK_DOCS,
+            });
+        }
         let unsatisfiable = scan.eval_root.has_unsatisfiable_must(&|leaf| {
             cursors
                 .iter()
@@ -147,18 +208,31 @@ impl Candidates {
         (!unsatisfiable).then_some(Self::Frontier(frontier))
     }
 
-    /// The next document, its pairs in `at_doc`. Only the leapfrog polls
-    /// cancellation here: its rounds can run long without yielding a
-    /// document; the frontier yields one per step and, as before, leaves the
-    /// poll to the window offer.
+    /// The next document, its pairs in `at_doc`. Both seeking paths
+    /// poll cancellation while skipping documents.
     fn take_next(
         &mut self,
         graph: &ExecGraph<'_>,
+        window: &TopWindow,
         cursors: &mut [Cursor<'_>],
         at_doc: &mut Vec<(usize, f64)>,
     ) -> Result<Option<u32>> {
         match self {
             Self::Frontier(frontier) => Ok(frontier.take_next(cursors, at_doc)),
+            Self::BlockMax {
+                frontier,
+                remaining,
+            } => {
+                // Amortize one failed bound check over a batch of hits.
+                if *remaining == 0 {
+                    if let Some(floor) = window.score_floor() {
+                        frontier.skip_losing_blocks(graph, cursors, floor)?;
+                    }
+                    *remaining = BLOCK_DOCS;
+                }
+                *remaining -= 1;
+                Ok(frontier.take_next(cursors, at_doc))
+            }
             Self::Leapfrog(leapfrog) => leapfrog.take_next(graph, cursors, at_doc),
         }
     }
@@ -166,7 +240,7 @@ impl Candidates {
     /// The posting entries the streams have yielded.
     fn reads(&self) -> u64 {
         match self {
-            Self::Frontier(frontier) => frontier.reads,
+            Self::Frontier(frontier) | Self::BlockMax { frontier, .. } => frontier.reads,
             Self::Leapfrog(leapfrog) => leapfrog.reads(),
         }
     }
@@ -212,6 +286,7 @@ pub(super) fn rank_streamed(
             graph,
             detail,
             corpus,
+            group,
             eval_root: &compiled.eval,
             leaf_boosts: &compiled.leaf_boosts,
             filters,
@@ -234,6 +309,7 @@ struct Scan<'a, 'g> {
     graph: &'a ExecGraph<'g>,
     detail: &'a IndexDetailSpec,
     corpus: &'a Corpus,
+    group: &'a Group,
     eval_root: &'a EvalGroup,
     leaf_boosts: &'a [f64],
     filters: &'a [PreparedSearchFilter<'a>],
@@ -312,7 +388,7 @@ fn merge(
     // The candidate loop: fold, evaluate and offer every document either
     // stream yields.
     let offered: Result<()> = (|| {
-        while let Some(doc) = candidates.take_next(scan.graph, cursors, &mut at_doc)? {
+        while let Some(doc) = candidates.take_next(scan.graph, window, cursors, &mut at_doc)? {
             leaf_scores.clear();
             {
                 let mut fold = DocFold::new(scan.leaf_boosts, &mut leaf_scores);

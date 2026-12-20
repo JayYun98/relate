@@ -506,6 +506,15 @@ impl TopWindow {
         Self::new(0, limit)
     }
 
+    /// A score below this cannot enter, even with the best possible id.
+    /// SKIP slots count toward filling the window too.
+    pub(super) fn score_floor(&self) -> Option<f64> {
+        if self.worst_first.len() < self.window {
+            return None;
+        }
+        self.worst_first.peek().map(|worst| worst.0.score)
+    }
+
     /// The admission decision for `(score, id)`: what the window would do
     /// with it — `None` drops it. The window has room, or the candidate
     /// beats the worst retained entry; equal `(score, id)` pairs never

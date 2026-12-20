@@ -110,6 +110,20 @@ fn first_at_or_after(postings: &[Posting], doc: u32) -> usize {
 }
 
 impl DocTfIter<'_> {
+    /// Upper bound on any remaining posting's tf before `end`. The end
+    /// offsets give total occurrences; every other posting owns at least
+    /// one. Probe only the block's headers, never the positions.
+    pub(crate) fn max_tf_before(&self, end: u32) -> u32 {
+        let rest = self.postings.as_slice();
+        let Some(first) = rest.first().filter(|p| p.doc < end) else {
+            return 0;
+        };
+        // Strictly ascending document ids cap the number of headers.
+        let block = &rest[..rest.len().min((end - first.doc) as usize)];
+        let count = first_at_or_after(block, end);
+        block[count - 1].pos_end - self.prev_end - (count - 1) as u32
+    }
+
     /// Skip every remaining posting whose document is below `doc`, so the
     /// next entry is the first at or past it (a binary search over the
     /// remaining headers, the `tf` of the entries after the skip unchanged:
