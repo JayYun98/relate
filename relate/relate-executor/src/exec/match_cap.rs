@@ -263,6 +263,18 @@ pub(crate) fn order_rel_ts_desc_var<'a>(
     items: &'a [Projection],
 ) -> Option<&'a SmallName> {
     let item = order.first()?;
+    if let [_, tie] = order {
+        let var = rel_var_of_ts(&item.expr)?;
+        if item.ascending
+            || tie.ascending
+            || relate_ir::id_call_variable(&tie.expr) != Some(var)
+            || var.with_str(|name| is_shadowed_by_projection(items, name))
+        {
+            return None;
+        }
+        // cmp_ts_desc breaks equal timestamps by descending relationship ID.
+        return Some(var);
+    }
     if order.len() != 1 || item.ascending {
         return None;
     }
@@ -414,6 +426,20 @@ pub(crate) fn ordered_limit_cap(
     let Some(rel_var) = order_rel_ts_desc_var(s.order, s.items) else {
         return Ok(None);
     };
+    if s.order.len() == 2 {
+        let [pattern] = patterns else { return Ok(None) };
+        let mut extra = Vec::new();
+        if !s
+            .items
+            .iter()
+            .all(|item| relate_ir::collect_safe_element_vars(&item.expr, rel_var, &mut extra))
+            || extra
+                .iter()
+                .any(|v| !pattern.nodes.iter().any(|n| n.variable.as_ref() == Some(v)))
+        {
+            return Ok(None);
+        }
+    }
     let Some((start_np, rp, ty)) = ordered_expand_pattern(patterns, rel_var) else {
         return Ok(None);
     };

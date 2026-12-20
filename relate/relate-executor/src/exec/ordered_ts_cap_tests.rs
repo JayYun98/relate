@@ -422,3 +422,25 @@ fn order_by_rel_ts_desc_limit_declines_when_alias_shadows_rel_var() {
         vec![10]
     );
 }
+
+#[test]
+fn break_timestamp_ties_by_descending_rel_id() {
+    let g = Graph::default();
+    super::test_support::exec_autocommit(
+        &g,
+        "CREATE (a:A) WITH a UNWIND range(1,40) AS i CREATE (a)-[:R {ts:1}]->(:B)",
+    )
+    .unwrap();
+    take_neighbor_walks();
+    let page = exec_cypher(
+        &g,
+        "MATCH (a:A)-[r:R]->(b) RETURN id(r) ORDER BY r.ts DESC,id(r) DESC SKIP 1 LIMIT 2",
+    );
+    assert_eq!(take_neighbor_walks(), 3);
+    assert_eq!(ts_col(&page), vec![38, 37]);
+    let asc = exec_cypher(
+        &g,
+        "MATCH (a:A)-[r:R]->(b) RETURN id(r) ORDER BY r.ts DESC,id(r) ASC LIMIT 2",
+    );
+    assert_eq!(ts_col(&asc), vec![0, 1]);
+}
