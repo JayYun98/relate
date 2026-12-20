@@ -288,7 +288,10 @@ pub(super) fn parse_property_bound(
         BinaryOp::Eq => (BoundSide::Both, true),
         _ => return None,
     };
-    let value = bound.seek_value(params)?;
+    let value = match bound.seek_value(params)? {
+        Value::Float(f) => Value::Int(relate_model::canonical_key::f64_exact_i64(f)?),
+        other => other,
+    };
     let start = OrderedWalkStart::from_bound(value, inclusive)?;
     Some((side, start))
 }

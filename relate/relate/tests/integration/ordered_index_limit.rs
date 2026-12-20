@@ -74,6 +74,24 @@ fn check(c: &mut relate::Connection, template: &str, reads_wanted: Reads) {
     }
 }
 
+#[test]
+fn integral_floats_seed_integer_windows_without_rounding() {
+    let mut c = seeded();
+    check(
+        &mut c,
+        "MATCH (n:LABEL) WHERE n.k >= 46.0 RETURN n.j ORDER BY n.k,n.j LIMIT 3",
+        Reads::AtMost(8),
+    );
+    check(
+        &mut c,
+        "MATCH (n:LABEL) WHERE n.k < 2.5 RETURN n.j ORDER BY n.k DESC,n.j LIMIT 3",
+        Reads::Any,
+    );
+    let q = "MATCH (n:Ranked) WHERE id(n) >= 398.0 RETURN id(n) ORDER BY id(n) LIMIT 2";
+    assert_eq!(column_ints(&mut c, q), vec![398, 399]);
+    assert!(reads(&mut c, q) <= 64);
+}
+
 /// A page past the last row reads every posted node and answers nothing.
 #[test]
 fn a_page_past_the_end_walks_the_whole_index() {

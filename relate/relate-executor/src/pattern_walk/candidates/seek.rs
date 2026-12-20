@@ -145,6 +145,15 @@ pub(crate) fn extract_id_bounds(
         let Some(val) = eval_bound(bound_expr, graph, row, params) else {
             continue;
         };
+        let val = match val {
+            Value::Float(f) => {
+                let Some(k) = relate_model::canonical_key::f64_exact_i64(f) else {
+                    continue;
+                };
+                Value::Int(k)
+            }
+            other => other,
+        };
         match val {
             Value::Null => {
                 bounds.set_empty();
