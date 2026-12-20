@@ -54,6 +54,46 @@ fn basis_property_key(basis: &OrderBasis) -> Option<&SmallName> {
     }
 }
 
+/// A keyset predicate k > x OR (k = x AND ...) cannot admit keys below x.
+/// The equality bucket still needs the original filter, including its tie breaker.
+fn keyset_start(
+    expr: &Expr,
+    var: &SmallName,
+    key: &SmallName,
+    params: &BTreeMap<String, Value>,
+) -> Option<(BoundSide, OrderedWalkStart)> {
+    use relate_ir::BinaryOp;
+    let Expr::Binary {
+        op: BinaryOp::Or,
+        left,
+        right,
+    } = expr
+    else {
+        return None;
+    };
+    let pair = |range: &Expr, other: &Expr| {
+        let Expr::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } = other
+        else {
+            return None;
+        };
+        let (side, OrderedWalkStart::Exclusive(bound)) =
+            parse_property_bound(range, var, key, params)?
+        else {
+            return None;
+        };
+        let matches = [left.as_ref(), right.as_ref()].iter().any(|item| {
+            matches!(parse_property_bound(item,var,key,params),
+            Some((BoundSide::Both, OrderedWalkStart::Inclusive(ref equal))) if equal==&bound)
+        });
+        matches.then_some((side, OrderedWalkStart::Inclusive(bound)))
+    };
+    pair(left, right).or_else(|| pair(right, left))
+}
+
 fn ordered_property_cursor(
     var: &SmallName,
     key: &SmallName,
@@ -69,7 +109,9 @@ fn ordered_property_cursor(
     }
     let mut best = OrderedWalkStart::Open;
     for conjunct in conjuncts {
-        let Some((side, candidate)) = parse_property_bound(conjunct, var, key, params) else {
+        let Some((side, candidate)) = parse_property_bound(conjunct, var, key, params)
+            .or_else(|| keyset_start(conjunct, var, key, params))
+        else {
             continue;
         };
         let applies = matches!(

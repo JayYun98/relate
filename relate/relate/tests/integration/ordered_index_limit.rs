@@ -484,6 +484,22 @@ fn an_ordered_page_starts_at_inclusive_and_equality_bounds() {
     }
 }
 
+#[test]
+fn seek_keyset_boundary_without_skipping_ties() {
+    let mut c = seeded();
+    check(
+        &mut c,
+        "MATCH (n:LABEL) WHERE n.k > 47 OR (n.k=47 AND n.j>50) RETURN n.j ORDER BY n.k,n.j LIMIT 5",
+        Reads::AtMost(16),
+    );
+    check(&mut c,"MATCH (n:LABEL) WHERE (n.j<300 AND n.k=2) OR n.k<2 RETURN n.j ORDER BY n.k DESC,n.j DESC LIMIT 5",Reads::AtMost(16));
+    check(
+        &mut c,
+        "MATCH (n:LABEL) WHERE n.k > 47 OR (n.k=2 AND n.j>50) RETURN n.j ORDER BY n.k,n.j LIMIT 5",
+        Reads::Any,
+    );
+}
+
 /// Compound `WHERE` clauses pick the tightest starting bound (`Exclusive` beats
 /// `Inclusive` on equal keys), compose with aliased `ORDER BY`, and decline
 /// cursor seeding whenever another conjunct could raise on a skipped row.
