@@ -796,7 +796,8 @@ fn ids_seek_expr(
 /// The `IN`-seek tail shared by every left shape (id()/elementId() and the
 /// bare node variable, LABS-250): a list value mapped through the id
 /// conversion, deduped — a duplicate list element is a semantic regression
-/// (a duplicate row), not a harmless extra. The conversion is total over
+/// (a duplicate row), not a harmless extra. For numeric ID membership a null can never admit a row.
+/// After skipping those nulls the conversion is total over
 /// the list, the same contract as the scalar arm: one element it cannot
 /// read declines the seek, and the residual re-evaluates the predicate —
 /// the same answer, since an unreadable element can never equal the
@@ -809,9 +810,22 @@ fn in_list_ids(val: &Value, to_id: &IdConversion) -> Option<Vec<NodeId>> {
     };
     let mut ids: Vec<NodeId> = xs
         .iter()
+        .filter(|x| !matches!((to_id, *x), (IdConversion::Int, Value::Null)))
         .map(|x| to_id.apply(x))
         .collect::<Option<Vec<_>>>()?;
     ids.sort_unstable();
     ids.dedup();
     Some(ids)
+}
+
+#[cfg(test)]
+#[test]
+fn null_id_members_do_not_disable_a_positive_seek() {
+    let ids = |xs: Vec<Value>| in_list_ids(&Value::List(xs.into()), &IdConversion::Int);
+    assert_eq!(
+        ids(vec![Value::Null, Value::Int(9), Value::Int(9)]),
+        Some(vec![9])
+    );
+    assert_eq!(ids(vec![Value::Null]), Some(vec![]));
+    assert_eq!(ids(vec![Value::Int(9), Value::Float(1.25)]), None);
 }
