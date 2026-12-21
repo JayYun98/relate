@@ -139,20 +139,26 @@ impl ReturnWithSuffix<'_> {
         !self.distinct && self.one_row_per_match()
     }
 
+    fn row_invariant_limit_page(&self) -> bool {
+        self.limit.is_some() && page_bounds_are_row_invariant(self.skip, self.limit)
+    }
+
     /// The row count the suffix's `SKIP s LIMIT n` truncates the clause's
     /// output to (`s + n`): the want both row-limit caps share. `None`
-    /// when the suffix carries no `LIMIT` or the add overflows. Both
-    /// bounds resolve through the one paging spelling
-    /// ([`resolve_page_bounds`]; a missing `SKIP` defaults to 0), so the
-    /// cap's bound errors are the projection's own. `distinct_limit_cap`
-    /// reaches this only after declining any `SKIP`, so its want there is
-    /// the bare `LIMIT` count.
+    /// when the suffix carries no `LIMIT`, either bound is not row-invariant
+    /// (a `rand()` bound resolved ahead of the projection would be evaluated
+    /// twice and could keep fewer rows than the projection's own resolution
+    /// pages), or the add overflows. Both bounds resolve through the one
+    /// paging spelling ([`resolve_page_bounds`]; a missing `SKIP` defaults to
+    /// 0), so the cap's bound errors are the projection's own.
+    /// `distinct_limit_cap` reaches this only after declining any `SKIP`, so
+    /// its want there is the bare `LIMIT` count.
     pub(crate) fn skip_limit_want(
         &self,
         graph: &ExecGraph<'_>,
         params: &BTreeMap<String, Value>,
     ) -> Result<Option<usize>> {
-        if self.limit.is_none() {
+        if !self.row_invariant_limit_page() {
             return Ok(None);
         }
         let bounds = resolve_page_bounds(graph, params, self.skip, self.limit)?;
@@ -487,11 +493,8 @@ fn plain_limit_suffix(suffix: &[Clause]) -> Option<ReturnWithSuffix<'_>> {
 /// resolves alike — a `rand()` bound resolved ahead of the projection
 /// could keep fewer rows than the projection's own resolution pages.
 fn eager_page_suffix(suffix: &[Clause]) -> Option<ReturnWithSuffix<'_>> {
-    plain_limit_suffix(suffix).filter(|s| {
-        s.limit.is_some()
-            && s.pages_one_row_per_match()
-            && page_bounds_are_row_invariant(s.skip, s.limit)
-    })
+    plain_limit_suffix(suffix)
+        .filter(|s| s.pages_one_row_per_match() && s.row_invariant_limit_page())
 }
 
 /// Static admission check for [`page_want`], read before any page bounds are
