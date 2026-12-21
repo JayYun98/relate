@@ -40,6 +40,14 @@ use serde::Deserialize;
 use super::catalog::{CatalogWire, JsonConstraint, JsonIndex};
 use crate::codec::model::{seal_loaded, NodeRow, RelRow, SealTail, Staged};
 
+/// The embedded checkpoint stamp carried by `graph.json`, published atomically
+/// with the graph body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PublishedStamp {
+    pub(crate) checkpoint_lsn: u64,
+    pub(crate) commit_ts: u64,
+}
+
 /// The preflight probe: the facts the streaming pass must know before its
 /// first row decodes — the value encoding the rows decode with and
 /// whether the store carries an inline ontology (ADR-0120 §6), the
@@ -50,16 +58,20 @@ use crate::codec::model::{seal_loaded, NodeRow, RelRow, SealTail, Staged};
 /// document itself is read by the streaming pass.
 #[derive(Deserialize)]
 pub(super) struct Preflight {
-    #[serde(default, deserialize_with = "deserialize_marker")]
+    #[serde(default, deserialize_with = "deserialize_strict_u64")]
     pub(super) value_encoding: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_strict_u64")]
+    pub(super) checkpoint_lsn: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_strict_u64")]
+    pub(super) commit_ts: Option<u64>,
     #[serde(default)]
     ontology: Option<IgnoredAny>,
 }
 
-/// The marker's own strictness, the vocabulary's and no derive's: a
-/// present marker is the integer it is, never `null`-to-`None` — an
-/// explicit null is damaged schema, not an absent marker.
-fn deserialize_marker<'de, D: serde::Deserializer<'de>>(
+/// The strict u64 deserializer, the vocabulary's and no derive's: a
+/// present value is the integer it is, never `null`-to-`None` — an
+/// explicit null is damaged schema, not an absent field.
+fn deserialize_strict_u64<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<u64>, D::Error> {
     u64::deserialize(deserializer).map(Some)
@@ -70,6 +82,30 @@ impl Preflight {
     /// encoding-resolve flag, read without holding the document.
     pub(super) fn has_ontology(&self) -> bool {
         self.ontology.is_some()
+    }
+
+    /// The embedded snapshot stamp, published atomically with `graph.json`:
+    /// both absent signals a legacy store (falling back to `manifest.json`),
+    /// mismatched presence refuses as damaged schema, and both present
+    /// validates `commit_ts` through the canonical [`envelope_commit_ts`]
+    /// policy (refusing `u64::MAX`).
+    pub(crate) fn stamp(&self) -> Result<Option<PublishedStamp>> {
+        match (self.checkpoint_lsn, self.commit_ts) {
+            (None, None) => Ok(None),
+            (Some(checkpoint_lsn), Some(commit_ts)) => {
+                crate::codec::envelope_commit_ts(commit_ts)?;
+                Ok(Some(PublishedStamp {
+                    checkpoint_lsn,
+                    commit_ts,
+                }))
+            }
+            (Some(_), None) => Err(Error::storage(
+                "graph.json carries checkpoint_lsn without commit_ts",
+            )),
+            (None, Some(_)) => Err(Error::storage(
+                "graph.json carries commit_ts without checkpoint_lsn",
+            )),
+        }
     }
 }
 
@@ -188,6 +224,8 @@ macro_rules! wire_fields {
 
 wire_fields! {
     ValueEncoding = "value_encoding";
+    CheckpointLsn = "checkpoint_lsn";
+    CommitTs = "commit_ts";
     Nodes = "nodes";
     Relationships = "relationships";
     Indexes = "indexes";
@@ -315,7 +353,7 @@ impl<'a, 'de, G: SnapshotGraph> Visitor<'de> for LoadSeed<'a, G> {
                 // below decode with — one interpretation of the fact, the
                 // probe's; the stream skips it here. The derived
                 // `GraphData` ignored unknown keys; so does the stream.
-                Field::ValueEncoding | Field::Other => {
+                Field::ValueEncoding | Field::CheckpointLsn | Field::CommitTs | Field::Other => {
                     map.next_value::<IgnoredAny>()?;
                 }
                 Field::Nodes => {
