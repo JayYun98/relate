@@ -3,7 +3,7 @@
 //! Split from `pushdown_tests.rs` so that file stays well under the 1k-line
 //! ceiling and the ordered-hop contract has one home.
 
-use super::test_support::{exec_cypher, hub_ts_out};
+use super::test_support::{error_of, exec_cypher, hub_ts_out, try_exec_cypher, Builder};
 use super::*;
 use crate::graph::Graph;
 
@@ -421,4 +421,71 @@ fn order_by_rel_ts_desc_limit_declines_when_alias_shadows_rel_var() {
         )),
         vec![10]
     );
+}
+
+fn ts_projection_fixture() -> Graph {
+    let b = Builder::new();
+    let a = b.anon(&["A"]);
+    let b1 = b.prop_node("b1", &["B"], &[("x", Value::Int(1))]);
+    let b2 = b.prop_node("b2", &["B"], &[("x", Value::Int(0))]);
+    // Outgoing: ts=2 -> x=1 (succeeds), ts=1 -> x=0 (divides by zero).
+    b.rel(a, b1, "R", &[("ts", Value::Int(2))]);
+    b.rel(a, b2, "R", &[("ts", Value::Int(1))]);
+    // Incoming on a second hub: same ts=2 -> x=1, ts=1 -> x=0.
+    let c = b.anon(&["C"]);
+    b.rel(b1, c, "IN_R", &[("ts", Value::Int(2))]);
+    b.rel(b2, c, "IN_R", &[("ts", Value::Int(1))]);
+    b.done()
+}
+
+/// REL8-3860 / GitHub #2218: `ORDER BY r.ts DESC LIMIT 1` must not hide a
+/// projection or inline-predicate error on a later row (e.g. `1 / b.x` when
+/// the second row has `b.x = 0`) — `ordered_limit_cap` declines whenever any
+/// projected item or pattern predicate can raise.
+#[test]
+fn order_by_rel_ts_desc_limit_preserves_projection_errors() {
+    let g = ts_projection_fixture();
+    for query in [
+        "MATCH (a:A)-[r:R]->(b) RETURN 1 / b.x AS v ORDER BY r.ts DESC LIMIT 1",
+        "MATCH (a:A)-[r:R]->(b) RETURN 1 / b.x AS v ORDER BY r.ts + 0 DESC LIMIT 1",
+        "MATCH (a:A)-[r:R]->(b) WITH 1 / b.x AS v ORDER BY r.ts DESC LIMIT 1 RETURN v",
+        "MATCH (c:C)<-[r:IN_R]-(b) RETURN 1 / b.x AS v ORDER BY r.ts DESC LIMIT 1",
+        "MATCH (c:C)<-[r:IN_R]-(b) WITH 1 / b.x AS v ORDER BY r.ts DESC LIMIT 1 RETURN v",
+        "MATCH (a:A)-[r:R]->(b) WHERE 1 / b.x > 0 RETURN r.ts AS ts ORDER BY r.ts DESC LIMIT 1",
+        "MATCH (a:A)-[r:R]->(b:B WHERE 1 / b.x > 0) RETURN r.ts AS ts ORDER BY r.ts DESC LIMIT 1",
+    ] {
+        let err = error_of(try_exec_cypher(&g, query));
+        assert!(err.contains("/ by zero"), "{query}: unexpected error {err}");
+    }
+}
+
+/// Property access on a non-pattern entering variable declines the cap so that
+/// an evaluation error occurring only on a dropped row is preserved.
+#[test]
+fn order_by_rel_ts_desc_limit_preserves_entering_variable_errors() {
+    let g = ts_projection_fixture();
+    // On the kept row (b.x = 1), CASE yields 100 without error; on the dropped
+    // row (b.x = 0), it evaluates k.bad which raises on integer k = 1.
+    let err = error_of(try_exec_cypher(
+        &g,
+        "WITH 1 AS k MATCH (a:A)-[r:R]->(b) RETURN (CASE b.x WHEN 1 THEN 100 ELSE k.bad END) AS v ORDER BY r.ts DESC LIMIT 1",
+    ));
+    assert!(
+        err.contains("property access on a non-map value"),
+        "unexpected error: {err}"
+    );
+}
+
+/// Safe projections over pattern elements still stop after 1 neighbor walk.
+#[test]
+fn order_by_rel_ts_desc_limit_safe_projection_stops_after_one_walk() {
+    let g = ts_projection_fixture();
+    take_neighbor_walks();
+    let safe = exec_cypher(
+        &g,
+        "MATCH (a:A)-[r:R]->(b) RETURN b.x AS x, r.ts AS ts ORDER BY r.ts DESC LIMIT 1",
+    );
+    let walks = take_neighbor_walks();
+    assert_eq!(safe.rows, vec![vec![Value::Int(1), Value::Int(2)]]);
+    assert_eq!(walks, 1);
 }

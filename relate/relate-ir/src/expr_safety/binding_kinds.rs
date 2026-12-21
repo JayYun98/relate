@@ -1,12 +1,16 @@
 //! Live binding-kind tracking across a query part's clauses.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
+use relate_core::Value;
 use relate_names::SmallName;
 
-use crate::{Clause, Expr, NodePattern, PathPattern, PatternPayload, RelPattern};
+use crate::{
+    Clause, Expr, NodePattern, PathPattern, PatternPayload, Projection, RelPattern,
+    RelQuantification,
+};
 
-use super::{cannot_raise_in, path_pattern_cannot_raise, ParamPolicy, SafetyScope};
+use super::{cannot_raise_in, path_pattern_cannot_raise, safe_operand, ParamPolicy, SafetyScope};
 
 /// Proven live kind of one in-scope variable (mutually exclusive — a variable
 /// binds at most one kind at any clause boundary).
@@ -24,10 +28,13 @@ pub(super) enum BindingKind {
 /// bind a single element; var-length or quantified relationships bind a list of
 /// elements. Shared by [`BindingKinds::record_rel`] and QPP-local kind lookup.
 pub(super) fn rel_binding_kind(rel: &RelPattern) -> BindingKind {
-    if rel.quantification.is_var_length() {
-        BindingKind::ElementList
-    } else {
-        BindingKind::Element
+    match rel.quantification {
+        RelQuantification::SingleFixed | RelQuantification::PostfixQuantified => {
+            BindingKind::Element
+        }
+        RelQuantification::VarLength { .. } | RelQuantification::PostfixVarLength { .. } => {
+            BindingKind::ElementList
+        }
     }
 }
 
@@ -49,6 +56,14 @@ impl BindingKinds {
     /// variables introduced by `patterns`.
     pub fn record_patterns(&mut self, patterns: &[PathPattern]) {
         self.record_patterns_filtered(patterns, |_| true);
+    }
+
+    /// Create a new tracker populated with live element, path, and
+    /// variable-length relationship-list variables introduced by `patterns`.
+    pub fn from_patterns(patterns: &[PathPattern]) -> Self {
+        let mut kinds = Self::new();
+        kinds.record_patterns(patterns);
+        kinds
     }
 
     fn record_name(&mut self, var: &SmallName, kind: BindingKind, allow: &impl Fn(&str) -> bool) {
@@ -157,18 +172,32 @@ impl BindingKinds {
         }
     }
 
-    fn with_scope<R>(&self, f: impl FnOnce(&SafetyScope<'_>) -> R) -> R {
+    fn with_scope<R>(&self, params: ParamPolicy<'_>, f: impl FnOnce(&SafetyScope<'_>) -> R) -> R {
         let kind = |name: &SmallName| self.bindings.get(name).copied();
         f(&SafetyScope {
             kind: &kind,
-            params: ParamPolicy::ValidatedAtOpen,
+            params,
         })
     }
 
     /// Whether `expr` is a predicate proven never to raise under these live
     /// binding kinds.
     pub fn cannot_raise(&self, expr: &Expr) -> bool {
-        self.with_scope(|scope| cannot_raise_in(expr, scope))
+        self.with_scope(ParamPolicy::ValidatedAtOpen, |scope| {
+            cannot_raise_in(expr, scope)
+        })
+    }
+
+    fn match_parts_cannot_raise_under(
+        &self,
+        patterns: &[PathPattern],
+        where_clause: Option<&Expr>,
+        policy: ParamPolicy<'_>,
+    ) -> bool {
+        self.with_scope(policy, |scope| {
+            where_clause.is_none_or(|w| cannot_raise_in(w, scope))
+                && patterns.iter().all(|p| path_pattern_cannot_raise(p, scope))
+        })
     }
 
     /// Whether every predicate, property map, and label/type expression across
@@ -180,9 +209,29 @@ impl BindingKinds {
         patterns: &[PathPattern],
         where_clause: Option<&Expr>,
     ) -> bool {
-        self.with_scope(|scope| {
-            where_clause.is_none_or(|w| cannot_raise_in(w, scope))
-                && patterns.iter().all(|p| path_pattern_cannot_raise(p, scope))
+        self.match_parts_cannot_raise_under(patterns, where_clause, ParamPolicy::ValidatedAtOpen)
+    }
+
+    /// Whether every predicate, property map, and label/type expression across
+    /// `patterns` is proven never to raise under these live binding kinds with
+    /// concrete `params`.
+    pub fn patterns_cannot_raise_with_params(
+        &self,
+        patterns: &[PathPattern],
+        params: &BTreeMap<String, Value>,
+    ) -> bool {
+        self.match_parts_cannot_raise_under(patterns, None, ParamPolicy::BoundIn(params))
+    }
+
+    /// Whether every expression in `items` cannot raise when evaluated over
+    /// these live binding kinds and statement parameters.
+    pub fn projection_cannot_raise(
+        &self,
+        items: &[Projection],
+        params: &BTreeMap<String, Value>,
+    ) -> bool {
+        self.with_scope(ParamPolicy::BoundIn(params), |scope| {
+            items.iter().all(|item| safe_operand(&item.expr, scope))
         })
     }
 

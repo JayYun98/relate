@@ -10,7 +10,7 @@
 
 mod binding_kinds;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use relate_core::Value;
 use relate_names::SmallName;
@@ -205,31 +205,6 @@ pub fn where_cannot_fail(
     params: &BTreeMap<String, Value>,
 ) -> bool {
     where_cannot_fail_over_vars(predicate, &[var], params)
-}
-
-/// Whether evaluating `expr` cannot raise on any row the body's own
-/// patterns bind: a literal, a bound parameter (the one constant policy,
-/// [`Expr::seek_value`] — an unbound one keeps the engine path that
-/// raises on it), a variable read (a bound name is a lookup, never a
-/// store access), a single-hop property read or `id(...)` of a name `bound`
-/// carries.
-///
-/// The `bound` set is the caller's contract: only names proven to bind a
-/// map-like live graph element — a node, or a single-hop plain relationship —
-/// never a var-length relationship's or quantified group's list binding, a
-/// subpath or path name, whose property reads the engine raises on (the
-/// EXISTS probe's exempt set, `map_like_bound_names`). A deeper property
-/// chain or any other expression declines so the caller keeps the engine path.
-pub fn cannot_fail_over_bound_names(
-    expr: &Expr,
-    bound: &HashSet<SmallName>,
-    params: &BTreeMap<String, Value>,
-) -> bool {
-    with_elements_only(
-        |name| bound.contains(name),
-        ParamPolicy::BoundIn(params),
-        |scope| safe_operand(expr, scope),
-    )
 }
 
 fn properties_cannot_raise(props: &Expr, scope: &SafetyScope<'_>) -> bool {
