@@ -79,8 +79,17 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
+    /// Whether `NOT` in expression position names a variable rather than
+    /// prefix unary negation (ADR-1005). When the token immediately following
+    /// `NOT` is structural punctuation, `*`, an infix-only operator, or ends
+    /// the clause (`group_by_ends_clause`), `NOT` is an ordinary variable
+    /// reference rather than an operator.
+    fn not_is_variable(&self) -> bool {
+        self.group_by_ends_clause(1) || self.peek_at(1).ty.is_structural_non_operand()
+    }
+
     pub(super) fn parse_not(&mut self) -> ParseResult<Expr> {
-        if self.peek_type() == TokenType::NOT {
+        if self.peek_type() == TokenType::NOT && !self.not_is_variable() {
             let start = self.start_offset();
             self.next_token();
             // ADR-0257: `NOT` chains recurse here directly, bypassing

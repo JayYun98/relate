@@ -10,9 +10,10 @@
 //! bracket-specific, so it lives under the token module with the other
 //! kind predicates; the bracket classification
 //! (`bracket_role::bracket_opens_list_group`, whose module doc carries the
-//! history) consumes the first two methods, and the parser's `ALL`
-//! projection-modifier lookahead consumes `is_infix_only_operator`
-//! (ADR-0792).
+//! history) consumes the first two methods, the parser's `ALL` and `DISTINCT`
+//! projection-modifier lookahead consumes `is_structural_non_item` (ADR-0792,
+//! ADR-1005), and the `NOT` variable lookahead consumes
+//! `is_structural_non_operand` (ADR-1005).
 
 use crate::token::TokenType;
 
@@ -214,7 +215,55 @@ impl TokenType {
     pub(crate) fn is_infix_only_operator(self) -> bool {
         token_facts(self) == TokenFact::InfixOnlyOperator
     }
+
+    /// Whether a token of this type is structural punctuation or an infix-only
+    /// operator that cannot start a projection item directly after `RETURN` or
+    /// `WITH` (ADR-0792, ADR-1005). When true (or when clause-ending tokens
+    /// match), `ALL` and `DISTINCT` are parsed as variable references rather
+    /// than projection modifiers.
+    pub(crate) fn is_structural_non_item(self) -> bool {
+        self.is_infix_only_operator() || STRUCTURAL_NON_ITEM_TOKENS.contains(&self)
+    }
+
+    /// Whether a token of this type cannot start an operand expression
+    /// (ADR-1005). Extends [`Self::is_structural_non_item`] with `*`
+    /// (which can start a projection item via `RETURN *`, but cannot start
+    /// an expression operand). When true (or when clause boundaries match),
+    /// `NOT` is parsed as an ordinary variable reference rather than prefix
+    /// unary negation.
+    pub(crate) fn is_structural_non_operand(self) -> bool {
+        self == TokenType::Star || self.is_structural_non_item()
+    }
 }
+
+/// Non-keyword structural punctuation and terminator tokens that cannot start
+/// a projection item or operand (ADR-0792, ADR-1005). Keywords are
+/// intentionally absent: by ADR-0191 keywords are valid symbolic names and
+/// variables (`is_schema_name`), and clause-boundary keywords are separately
+/// handled by the parser's [`crate::parser::Parser::group_by_ends_clause`].
+pub(crate) const STRUCTURAL_NON_ITEM_TOKENS: &[TokenType] = &[
+    TokenType::RightParen,
+    TokenType::RightBracket,
+    TokenType::RightBrace,
+    TokenType::Comma,
+    TokenType::Dot,
+    TokenType::Colon,
+    TokenType::Pipe,
+    TokenType::Semicolon,
+    TokenType::EOF,
+    TokenType::Error,
+    TokenType::FatArrow,
+    TokenType::DotDot,
+    TokenType::ArrowLeft,
+    TokenType::ArrowRight,
+    TokenType::UnicodeDash,
+    TokenType::UnicodeLeftArrowHead,
+    TokenType::UnicodeRightArrowHead,
+    TokenType::DoubleColon,
+    TokenType::At,
+    TokenType::Bang,
+    TokenType::Ampersand,
+];
 
 #[cfg(test)]
 mod tests;

@@ -23,6 +23,7 @@ mod insert;
 mod keyword_aliases;
 mod keyword_label_names;
 mod keyword_map_keys;
+mod keyword_not_distinct;
 mod keyword_variables;
 mod keyword_variables_probes;
 mod label_expressions;
@@ -250,6 +251,22 @@ fn match_clause(s: &Statement) -> &MatchClause {
     match &s.clauses[0] {
         Clause::Match(m) => m,
         other => panic!("expected MATCH, got {other:?}"),
+    }
+}
+
+/// The single or trailing RETURN clause.
+fn return_clause(s: &Statement) -> &ReturnClause {
+    match s.clauses.last() {
+        Some(Clause::Return(r)) => r,
+        other => panic!("expected RETURN, got {other:?}"),
+    }
+}
+
+/// The first WITH clause.
+fn with_clause(s: &Statement) -> &WithClause {
+    match &s.clauses[0] {
+        Clause::With(w) => w,
+        other => panic!("expected WITH, got {other:?}"),
     }
 }
 

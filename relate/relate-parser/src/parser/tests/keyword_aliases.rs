@@ -12,44 +12,29 @@
 use super::*;
 use relate_names::SmallName;
 
-/// ADR-0191's `exception_rows` for the alias and reference groups (all 30
-/// are reference rows): the 14 rows whose existing meaning wins and so stay
-/// syntax errors (`NOT` and `DISTINCT` spellings) plus the 16
-/// over-acceptance rows (literal and set-quantifier spellings Relate
-/// accepts where Neo4j rejects). Each exception row keeps the `relate`
-/// outcome recorded in `probe.tsv`; every other row of the two groups with
+/// ADR-0191's `exception_rows` for the alias and reference groups: the 16
+/// over-acceptance rows (literal and set-quantifier spellings Relate accepts
+/// where Neo4j rejects; ADR-0792 retired the 4 `ALL` rows and ADR-1005
+/// retired the 14 `NOT`/`DISTINCT` rows). Each keeps the `relate` outcome
+/// recorded in `probe.tsv`; every other row of the two groups with
 /// `neo4j=accepted` parses.
-const EXCEPTION_IDS: [&str; 30] = [
-    "ref-aggregate-arg/NOT",
+const EXCEPTION_IDS: [&str; 16] = [
     "ref-arithmetic/FALSE",
     "ref-arithmetic/TRUE",
-    "ref-comparison/DISTINCT",
-    "ref-comparison/NOT",
     "ref-function-arg/ALL",
     "ref-function-arg/DISTINCT",
     "ref-function-arg/FALSE",
-    "ref-function-arg/NOT",
     "ref-function-arg/TRUE",
-    "ref-list-element/NOT",
-    "ref-order-by/NOT",
-    "ref-property-base/DISTINCT",
     "ref-property-base/FALSE",
     "ref-property-base/INF",
     "ref-property-base/INFINITY",
     "ref-property-base/NAN",
-    "ref-property-base/NOT",
     "ref-property-base/TRUE",
-    "ref-return-bare/DISTINCT",
-    "ref-return-bare/NOT",
     "ref-subscript-base/FALSE",
     "ref-subscript-base/INF",
     "ref-subscript-base/INFINITY",
     "ref-subscript-base/NAN",
     "ref-subscript-base/TRUE",
-    "ref-where/NOT",
-    "ref-with-after-comma/NOT",
-    "ref-with-first/DISTINCT",
-    "ref-with-first/NOT",
 ];
 
 /// The first item of a statement's (single) RETURN clause.
@@ -57,22 +42,6 @@ fn return_item(s: &Statement) -> &ReturnItem {
     match s.clauses.last() {
         Some(Clause::Return(r)) if r.items.len() == 1 => &r.items[0],
         other => panic!("expected a one-item RETURN, got {other:?}"),
-    }
-}
-
-/// The single RETURN clause.
-fn return_clause(s: &Statement) -> &ReturnClause {
-    match s.clauses.last() {
-        Some(Clause::Return(r)) => r,
-        other => panic!("expected RETURN, got {other:?}"),
-    }
-}
-
-/// The first WITH clause.
-fn with_clause(s: &Statement) -> &WithClause {
-    match &s.clauses[0] {
-        Clause::With(w) => w,
-        other => panic!("expected WITH, got {other:?}"),
     }
 }
 
@@ -155,7 +124,7 @@ fn probe_alias_and_reference_rows_parse_as_decided() {
             );
         }
     }
-    assert_eq!(accepted_checked, 1161, "neo4j-accepted non-exception rows");
+    assert_eq!(accepted_checked, 1175, "neo4j-accepted non-exception rows");
     assert_eq!(exception_checked, EXCEPTION_IDS.len(), "exception rows");
 }
 
@@ -307,15 +276,9 @@ fn keyword_reference_existing_meanings_keep_priority() {
         other => panic!("expected 1 + 2, got {other:?}"),
     }
 
-    // The resolutions rows that keep a syntax error.
-    for query in [
-        "RETURN distinct",
-        "WITH distinct RETURN 1",
-        "RETURN count(distinct)",
-        "RETURN not",
-    ] {
-        assert!(parse(query).is_err(), "{query:?} must stay a syntax error");
-    }
+    // The resolutions rows that keep a syntax error (ADR-1005 retired
+    // RETURN distinct, WITH distinct, and RETURN not).
+    assert!(parse("RETURN count(distinct)").is_err());
 
     // ADR-0191 pins the operator spelling `RETURN NOT + 1` as a syntax
     // error (KeywordSymbolicNames [34]); a unary plus directly after NOT
