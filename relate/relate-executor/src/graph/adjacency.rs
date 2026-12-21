@@ -30,53 +30,48 @@ pub(super) struct ChunkHops {
     pub(super) hops: usize,
 }
 
-/// Most hops one [`Graph::try_for_each_hop_batch_resolved_at`] call resolves.
-pub(crate) const HOP_BATCH: usize = 256;
-
-/// One resolved hop of the batched reader: the relationship and the node it
-/// reaches from the node being walked.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PeerHop {
-    pub(crate) peer: NodeId,
-    pub(crate) rid: RelId,
+/// Resume position and sealed-chunk decode cache within a single adjacency side's typed chunks.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HopPage {
+    type_idx: usize,
+    delta_idx: usize,
+    sealed_idx: usize,
+    sealed: Option<Vec<crate::adjacency::Hop>>,
 }
 
-/// The reusable buffers of a batched hop read: the node's hop ids copied
-/// out of the adjacency guard and the resolved [`PeerHop`] batch. A
-/// read keeps them across nodes, so a hop list is never allocated per node;
-/// they grow to the largest degree seen. Cloning yields an empty value: a
-/// copy of a search must never carry a node's hop list.
-#[derive(Default)]
-pub(crate) struct HopBuf {
-    ids: Vec<RelId>,
-    hops: Vec<PeerHop>,
-}
-
-impl HopBuf {
-    /// Forget the batch a collecting walk left behind.
-    pub(crate) fn clear_hops(&mut self) {
-        self.hops.clear();
+impl HopPage {
+    fn restart(&mut self, type_idx: usize) {
+        *self = Self {
+            type_idx,
+            ..Self::default()
+        };
     }
 
-    /// Append one collected hop for [`Self::emit_batches`].
-    pub(crate) fn push_hop(&mut self, hop: PeerHop) {
-        self.hops.push(hop);
+    /// Advance to the next type chunk, resetting within-chunk indices and clearing the sealed cache.
+    pub(crate) fn advance_chunk(&mut self) {
+        self.restart(self.type_idx + 1);
     }
 
-    /// Call `f` once per slice of at most [`HOP_BATCH`] collected hops: the
-    /// one batching rule, shared by the walk that resolves per batch and
-    /// the one that collects first.
-    pub(crate) fn emit_batches<E>(
-        &self,
-        f: impl FnMut(&[PeerHop]) -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E> {
-        self.hops.chunks(HOP_BATCH).try_for_each(f)
+    /// Reset position and cache for the next adjacency side.
+    pub(crate) fn reset(&mut self) {
+        self.restart(0);
+    }
+
+    /// Heap capacity in bytes retained by the decoded sealed chunk cache.
+    pub(crate) fn retained_bytes(&self) -> u64 {
+        self.sealed.as_ref().map_or(0, |v| {
+            crate::memory::vec_heap_exact(
+                v.capacity(),
+                std::mem::size_of::<crate::adjacency::Hop>() as u64,
+            )
+        })
     }
 }
 
-impl Clone for HopBuf {
-    fn clone(&self) -> Self {
-        Self::default()
+fn type_id_at(by_type: &TypedAdj, types: &RelTypes, type_idx: usize) -> Option<RelTypeId> {
+    match types.ids() {
+        None => by_type.chunks.get(type_idx).map(|c| c.type_id),
+        Some(mut it) => it.nth(type_idx),
     }
 }
 
@@ -87,7 +82,7 @@ impl Clone for HopBuf {
 /// estimator takes the side, so an out/in mix-up between the two halves
 /// cannot be written.
 #[derive(Clone, Copy)]
-pub(super) struct AdjSide<'a> {
+pub(crate) struct AdjSide<'a> {
     delta: &'a IdVec<TypedAdj>,
     sealed: &'a SealedArena,
 }
@@ -126,6 +121,60 @@ impl<'a> AdjSide<'a> {
                 for tid in type_ids {
                     by_type.for_each_hop_of(region, tid, ts, |hop| ids.push(hop.id));
                 }
+            }
+        });
+    }
+
+    /// Append at most `limit` visible hop ids of `node` at `ts` to `ids` in merged order,
+    /// resuming from `page`, caching the decoded sealed chunk in `page.sealed`, and advance `page`.
+    pub(crate) fn copy_hop_ids_page(
+        &self,
+        page: &mut HopPage,
+        node: NodeId,
+        ts: u64,
+        types: &RelTypes,
+        limit: usize,
+        ids: &mut Vec<RelId>,
+    ) {
+        if limit == 0 {
+            return;
+        }
+        let target_len = ids.len().saturating_add(limit);
+        self.with_adj(node, |by_type, region| {
+            loop {
+                if ids.len() >= target_len {
+                    return;
+                }
+                let Some(type_id) = type_id_at(by_type, types, page.type_idx) else {
+                    return;
+                };
+
+                let chunk = by_type.chunks.iter().find(|c| c.type_id == type_id);
+                let sealed = page.sealed.get_or_insert_with(|| {
+                    region.map_or_else(Vec::new, |r| r.visible_hops(type_id, ts))
+                });
+
+                let stopped = crate::adjacency::merge_chunk_from(
+                    chunk,
+                    sealed,
+                    &mut page.delta_idx,
+                    &mut page.sealed_idx,
+                    |hop| {
+                        ids.push(hop.id);
+                        if ids.len() >= target_len {
+                            std::ops::ControlFlow::Break(())
+                        } else {
+                            std::ops::ControlFlow::Continue(())
+                        }
+                    },
+                );
+
+                if stopped.is_break() {
+                    return;
+                }
+
+                // Current type's chunk is exhausted.
+                page.advance_chunk();
             }
         });
     }
@@ -772,51 +821,12 @@ impl Graph {
         dir: relate_ir::Direction,
         ts: u64,
         types: &RelTypes,
-        buf: &mut HopBuf,
-        mut f: impl FnMut(&[PeerHop]) -> std::result::Result<(), E>,
+        buf: &mut super::paging::HopBuf,
+        mut f: impl FnMut(&[super::paging::PeerHop]) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
-        use relate_ir::Direction;
-        for (side, scan_dir) in self.sides(dir) {
-            // A self-loop is in both lists: the outgoing pass emits it, the
-            // incoming pass of a `Both` walk skips it.
-            let skip_self_loops = dir == Direction::Both && scan_dir == Direction::Incoming;
-            self.batch_side(side, skip_self_loops, id, dir, ts, types, buf, &mut f)?;
-        }
-        Ok(())
-    }
-
-    /// One side's hops in batches, on the one typed-chunk skeleton: resolved
-    /// hops collect in `buf` and go out `HOP_BATCH` at a time, never an
-    /// empty batch.
-    #[allow(clippy::too_many_arguments)]
-    fn batch_side<E>(
-        &self,
-        side: AdjSide<'_>,
-        skip_self_loops: bool,
-        id: NodeId,
-        dir: relate_ir::Direction,
-        ts: u64,
-        types: &RelTypes,
-        buf: &mut HopBuf,
-        f: &mut impl FnMut(&[PeerHop]) -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E> {
-        let HopBuf { ids, hops } = buf;
-        hops.clear();
-        self.for_each_typed_ends_in(side, id, ts, types, ids, &mut |rid, start, stop| {
-            if skip_self_loops && start == stop {
-                return Ok(());
-            }
-            if let Some(peer) = crate::store::hop_other(id, start, stop, dir) {
-                hops.push(PeerHop { peer, rid });
-                if hops.len() == HOP_BATCH {
-                    f(hops)?;
-                    hops.clear();
-                }
-            }
-            Ok(())
-        })?;
-        if !hops.is_empty() {
-            f(hops)?;
+        let mut walk = super::paging::HopWalk::new(self, id, dir, ts, types.clone());
+        while let Some(batch) = walk.next_batch(self, buf) {
+            f(batch)?;
         }
         Ok(())
     }
@@ -859,11 +869,17 @@ impl Graph {
         if ids.is_empty() {
             return Ok(());
         }
-        // Resolve visible endpoints in bounded 32-edge stack chunks (768 B,
-        // keeping deep recursive var-length stacks compact) under one `rels`
-        // read guard per chunk, dropping the guard before invoking `f` so
-        // re-entrant callers cannot deadlock and supernodes exit early without
-        // heap allocation.
+        self.resolve_visible_endpoints(ids, ts, f)
+    }
+
+    /// Resolve visible endpoints for `ids` at `ts` in bounded 32-edge stack chunks,
+    /// dropping the version guard before invoking `f`.
+    pub(crate) fn resolve_visible_endpoints<E>(
+        &self,
+        ids: &[RelId],
+        ts: u64,
+        mut f: impl FnMut(RelId, NodeId, NodeId) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
         const CHUNK: usize = 32;
         let mut resolved = [(0i64, 0i64, 0i64); CHUNK];
         for chunk in ids.chunks(CHUNK) {
