@@ -40,6 +40,32 @@ pub(super) struct WritableSegment {
     pub(super) file: Box<dyn VfsFile>,
     pub(super) active_magic: SegmentMagic,
     pub(super) synced: bool,
+    pub(super) dir_synced: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BarrierMode {
+    Always,
+    IfNeeded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SegmentDurability {
+    VolatileUnsynced,
+    VolatileSynced,
+    NeedsSync,
+    Synced,
+}
+
+impl SegmentDurability {
+    #[cfg(test)]
+    pub(super) fn is_synced(self) -> bool {
+        matches!(self, Self::Synced | Self::VolatileSynced)
+    }
+
+    pub(super) fn needs_sync(self) -> bool {
+        matches!(self, Self::NeedsSync)
+    }
 }
 
 pub(super) enum WritableHealth {
@@ -79,6 +105,7 @@ impl WritableWal {
         next_id: u32,
         next_file: Box<dyn VfsFile>,
         magic: SegmentMagic,
+        dir_synced: bool,
     ) -> Result<()> {
         let durable = self.source.vfs.durable();
         match &mut self.health {
@@ -88,11 +115,43 @@ impl WritableWal {
                 if durable {
                     seg.synced = false;
                 }
+                seg.dir_synced = dir_synced || !durable;
                 self.seg_id = next_id;
                 Ok(())
             }
             WritableHealth::Poisoned => Err(WalState::poisoned_error()),
         }
+    }
+
+    pub(super) fn ensure_durable(&mut self, mode: BarrierMode) -> Result<bool> {
+        let durable = self.source.vfs.durable();
+        let prefix = self.source.prefix.clone();
+        let seg_id = self.seg_id;
+        let vfs = Arc::clone(&self.source.vfs);
+        self.with_active(|seg| {
+            if !durable {
+                seg.synced = true;
+                seg.dir_synced = true;
+                return Ok(false);
+            }
+            let mut issued = false;
+            let needs_barrier = match mode {
+                BarrierMode::Always => true,
+                BarrierMode::IfNeeded => !seg.synced,
+            };
+            if !seg.dir_synced {
+                let path = super::scan::segment_path(&prefix, seg_id);
+                vfs.sync_dir(crate::vfs::virt_parent(&path).unwrap_or(""))?;
+                seg.dir_synced = true;
+                issued = true;
+            }
+            if needs_barrier {
+                seg.file.durability_barrier()?;
+                seg.synced = true;
+                issued = true;
+            }
+            Ok(issued)
+        })
     }
 
     pub(super) fn recycle(&mut self, checkpoint_lsn: u64) -> Result<()> {
@@ -235,13 +294,21 @@ impl WalState {
         }
     }
 
-    fn active_synced(&self) -> Option<(bool, bool)> {
+    fn active_durability(&self) -> Option<SegmentDurability> {
         match self {
             Self::Writable(WritableWal {
                 source,
                 health: WritableHealth::Active(seg),
                 ..
-            }) => Some((source.vfs.durable(), seg.synced)),
+            }) => {
+                let is_synced = seg.synced && seg.dir_synced;
+                Some(match (source.vfs.durable(), is_synced) {
+                    (false, false) => SegmentDurability::VolatileUnsynced,
+                    (false, true) => SegmentDurability::VolatileSynced,
+                    (true, false) => SegmentDurability::NeedsSync,
+                    (true, true) => SegmentDurability::Synced,
+                })
+            }
             Self::Writable(WritableWal {
                 health: WritableHealth::Poisoned,
                 ..
@@ -252,7 +319,8 @@ impl WalState {
     }
 
     pub(super) fn needs_sync(&self) -> bool {
-        matches!(self.active_synced(), Some((true, false)))
+        self.active_durability()
+            .is_some_and(SegmentDurability::needs_sync)
     }
 
     #[cfg(test)]
@@ -290,7 +358,8 @@ impl WalState {
 
     #[cfg(test)]
     pub(super) fn is_synced(&self) -> bool {
-        matches!(self.active_synced(), Some((_, true)))
+        self.active_durability()
+            .is_some_and(SegmentDurability::is_synced)
     }
 
     #[cfg(test)]
