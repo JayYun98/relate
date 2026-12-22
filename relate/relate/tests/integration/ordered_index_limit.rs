@@ -791,3 +791,16 @@ fn a_string_facet_page_reads_one_node_per_key() {
         );
     }
 }
+
+#[test]
+fn sparse_id_pages_seek_the_list_in_both_directions() {
+    let mut c = seeded();
+    run(&mut c, "MATCH (n:Ranked) WHERE id(n)=397 DELETE n");
+    for order in ["ASC", "DESC"] {
+        for page in ["LIMIT 2", "SKIP 1 LIMIT 1", "LIMIT 10"] {
+            let q=format!("MATCH (n:Ranked) WHERE id(n) IN [398,397,398,1,9000,210] RETURN id(n) AS x ORDER BY id(n) {order} {page}");
+            let oracle = q.replace("ORDER BY id(n)", "ORDER BY id(n)+0");
+            check_pair(&mut c, (&q, &oracle), Reads::AtMost(6));
+        }
+    }
+}

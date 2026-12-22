@@ -450,6 +450,19 @@ pub(crate) fn ordered_node_id_arm(
     if !extra_vars.is_empty() || !id_walk_eligible(graph, np, row, var) {
         return None;
     }
+    // A short literal id list fits in one walk chunk even when its
+    // members span the label. Let the existing candidate funnel seek
+    // and deduplicate them; the sink still owns direction and paging.
+    if conjuncts.iter().any(|expr| {
+        matches!(expr,
+            Expr::Binary { op: relate_ir::BinaryOp::In, left, right }
+            if relate_ir::id_call_variable(left) == Some(var)
+                && matches!(right.as_ref(), Expr::List(xs) if xs.len() <= ID_WALK_CHUNK
+                    && xs.iter().all(|v| matches!(v, Expr::Int(_))))
+        )
+    }) {
+        return None;
+    }
     let bounds = extract_id_bounds(var, conjuncts, np.where_clause.as_ref(), graph, row, params);
     let unfiltered = conjuncts.is_empty() && np.where_clause.is_none();
     if np.labels.is_empty() {
