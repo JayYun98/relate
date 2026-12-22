@@ -254,6 +254,11 @@ pub(super) fn recognize<'a>(
         (key, Shape::Grouped { count_at, page })
     } else {
         let (key, folds) = folds_shape(var, items, order, skip.as_ref(), limit.as_ref())?;
+        // MIN/MAX ignore missing values. Only strip a guard on the
+        // very property whose endpoints the index will read.
+        if folds.iter().all(|item| item.fold.extremum().is_some()) {
+            conjuncts.retain(|c| !relate_ir::is_not_null_guard(c, var, key));
+        }
         let shape = if conjuncts.is_empty() {
             Shape::Folds(folds)
         } else {

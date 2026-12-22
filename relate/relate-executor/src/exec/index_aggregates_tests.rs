@@ -525,3 +525,28 @@ fn bounded_range_extrema_declines_shapes_it_cannot_answer() {
         );
     }
 }
+
+#[test]
+fn not_null_extrema_use_only_the_guarded_property() {
+    let g = setup_window_fixture();
+    exec_autocommit(&g, "CREATE (:Log)").unwrap();
+    let view = ExecGraph::read(&g);
+    for query in [
+        "MATCH (n:Log) WHERE n.ts IS NOT NULL RETURN min(n.ts), max(n.ts)",
+        "MATCH (n:Log WHERE n.ts IS NOT NULL) WHERE n.ts < 38 RETURN max(n.ts)",
+        "MATCH (n:Log) WHERE n.ts IS NOT NULL AND n.ts > 100 RETURN min(n.ts)",
+    ] {
+        assert_eq!(
+            index_answer(&view, query),
+            Some(scan_answer(&view, query)),
+            "{query}"
+        );
+    }
+    for q in [
+        "MATCH (n:Log) WHERE n.other IS NOT NULL RETURN min(n.ts)",
+        "MATCH (n:Log) WHERE n.ts IS NOT NULL RETURN count(*)",
+        "MATCH (n:Log) WHERE n.ts IS NOT NULL OR n.ts = 2 RETURN max(n.ts)",
+    ] {
+        assert!(index_answer(&view, q).is_none(), "{q}");
+    }
+}
