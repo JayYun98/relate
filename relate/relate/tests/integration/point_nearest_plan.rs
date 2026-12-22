@@ -593,3 +593,63 @@ fn nearest_point_window_keeps_dead_leaves_posted_while_an_older_snapshot_is_pinn
     reader.rollback().unwrap();
     assert_eq!(run(&mut reader, radius).rows[0][0], Value::Int(200));
 }
+
+#[test]
+fn nearest_point_window_counts_only_matching_points_and_finishes_ties() {
+    let mut conn = connection();
+    run(
+        &mut conn,
+        "UNWIND range(1,1024) AS i CREATE (:Place:Plain \
+        {i:i, ok:i%4=0, rare:i%8=0, p:point({x:i,y:0})})",
+    );
+    run(&mut conn, PLACES);
+    let filtered = NEAREST.replace(" RETURN", " WHERE p.ok=true RETURN");
+    for query in [
+        filtered.clone(),
+        filtered.replace("p.ok=true", "true=p.ok"),
+        NEAREST.replace(":Place)", ":Place WHERE p.ok=true)"),
+        NEAREST.replace(":Place)", ":Place {ok:true})"),
+    ] {
+        let result = check_nearest_within(&mut conn, &query, 12..=48);
+        assert_eq!(common::rows::first_column_ints(&result), [4, 8, 12]);
+    }
+    // The first prefix has only one match; widening it finds the full page.
+    let query = filtered.replace("p.ok=true", "p.rare=$flag");
+    let params = BTreeMap::from([("flag".to_string(), Value::Bool(true))]);
+    let expected = run_with_params(&mut conn, &twin(&query), params.clone());
+    let result = run_with_params(&mut conn, &format!("PROFILE {query}"), params);
+    assert_eq!(result.rows, expected.rows);
+    assert_eq!(common::rows::first_column_ints(&result), [8, 16, 24]);
+    let reads = common::plan::tree_metric(plan(&result), |m| m.reads.node_reads);
+    assert!((24..128).contains(&reads), "{reads}");
+    run(
+        &mut conn,
+        "CREATE (:Place:Plain {i:0,ok:true,p:point({x:0,y:12})})",
+    );
+    let tied = check_nearest_within(&mut conn, &filtered, 13..=48);
+    assert_eq!(common::rows::first_column_ints(&tied), [4, 8, 0]);
+    check_nearest_within(
+        &mut conn,
+        &filtered.replace("LIMIT 3", "SKIP 2 LIMIT 3"),
+        16..=80,
+    );
+}
+
+#[test]
+fn nearest_point_window_declines_an_incomplete_filtered_prefix() {
+    let mut conn = connection();
+    run(
+        &mut conn,
+        "UNWIND range(1,1024) AS i CREATE (:Place:Plain \
+        {i:i, ok:i=1 OR i>800, p:point({x:i,y:0})})",
+    );
+    run(&mut conn, PLACES);
+    let filtered = NEAREST.replace(" RETURN", " WHERE p.ok=true RETURN");
+    let result = check_nearest_within(&mut conn, &filtered, 225..=1500);
+    assert_eq!(common::rows::first_column_ints(&result), [1, 801, 802]);
+    check_nearest(&mut conn, &filtered.replace("p.ok=true", "p.i=1024"), 1);
+    check_nearest(&mut conn, &filtered.replace("p.ok=true", "p.i=1025"), 0);
+    run(&mut conn, "MATCH (p:Place) WHERE p.i > 1 REMOVE p.p");
+    let result = check_nearest_within(&mut conn, &filtered, 225..=1500);
+    assert_eq!(common::rows::first_column_ints(&result), [1, 801, 802]);
+}
