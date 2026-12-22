@@ -16,6 +16,7 @@ use relate_core::{NodeId, PointValue, Value};
 use relate_names::{LabelId, PropKeyId};
 use rstar::{ParentNode, RTreeNode};
 
+use super::super::CountedIndex;
 use super::{PointIndex, PointLeaf};
 use crate::spatial::{distance_between, finite_cartesian_2d, pythagoras};
 
@@ -95,7 +96,11 @@ impl crate::graph::Graph {
             attempt = self.nearest_attempt(lid, kid, ts, origin, k, epoch);
         }
         match attempt {
-            Attempt::Served(ids) => Some(ids),
+            Attempt::Served(ids) => {
+                // A retry is part of the same lookup; a declined walk serves no rows.
+                self.indexes.point_pairs.get(&(lid, kid))?.record_read();
+                Some(ids)
+            }
             Attempt::Declined | Attempt::Remembered => None,
         }
     }

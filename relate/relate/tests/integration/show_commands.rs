@@ -359,3 +359,21 @@ fn store_constraints_render_by_property_then_kind() {
         ]
     );
 }
+
+#[test]
+fn point_reads_count_served_nearest_pages_once() {
+    let mut c = connection();
+    c.query("UNWIND range(1,128) AS i CREATE (:Place {i:i,p:point({x:toFloat(i),y:0.0})})")
+        .unwrap();
+    c.query("CREATE POINT INDEX places FOR (p:Place) ON (p.p)")
+        .unwrap();
+    let q="MATCH (p:Place) RETURN p.i AS id, point.distance(p.p,point({x:0.0,y:0.0})) AS d ORDER BY d,id LIMIT 3";
+    c.query(&format!("EXPLAIN {q}")).unwrap();
+    assert_eq!(index_reads(&mut c, "places"), reads(0, true));
+    c.query(&format!("PROFILE {q}")).unwrap();
+    assert_eq!(index_reads(&mut c, "places"), reads(1, false));
+    c.query(q).unwrap();
+    assert_eq!(index_reads(&mut c, "places"), reads(2, false));
+    c.query(&q.replace("LIMIT 3", "LIMIT 150")).unwrap();
+    assert_eq!(index_reads(&mut c, "places"), reads(2, false));
+}
