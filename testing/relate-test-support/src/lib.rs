@@ -58,6 +58,7 @@ pub mod range_index;
 #[cfg(feature = "read_log")]
 pub mod read_log;
 pub mod recording_engine;
+pub mod remediation;
 pub mod rng;
 pub mod rss_gate;
 #[cfg(feature = "safe_invariance")]
