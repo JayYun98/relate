@@ -68,6 +68,35 @@ fn nearest_point_window_reads_only_the_page_without_a_radius() {
 }
 
 #[test]
+fn nearest_point_window_finds_the_distance_among_direct_properties() {
+    let mut conn = connection();
+    run(
+        &mut conn,
+        "UNWIND range(1,40) AS i CREATE (:Place:Plain {i:41-i, ok:i%2=0, p:point({x:i/2,y:0})})",
+    );
+    run(&mut conn, PLACES);
+    let distance = NEAREST.replace("p.i AS id, ", "").replace("d, id", "d");
+    let extra = NEAREST.replace("AS d ORDER", "AS d, p.ok AS ok ORDER");
+    // The third distance is tied with the second; the property breaks the tie.
+    for query in [
+        distance,
+        extra.clone(),
+        NEAREST
+            .replace("p.i AS id, ", "")
+            .replace("AS d ORDER", "AS d, p.ok AS ok, p.i AS id ORDER"),
+    ] {
+        check_nearest(&mut conn, &query, 3);
+    }
+    for query in [
+        extra.replace("p.ok AS ok", "p.i + 1 AS ok"),
+        extra.replace("d, id", "d, id DESC"),
+        extra.replace("d, id", "d DESC, id"),
+    ] {
+        check_nearest(&mut conn, &query, 40);
+    }
+}
+
+#[test]
 fn nearest_point_window_finishes_all_ties_before_ordering_ids() {
     let mut conn = connection();
     run(

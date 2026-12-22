@@ -4,8 +4,8 @@
 use std::collections::HashSet;
 
 use relate_ir::{
-    cannot_fail_over_node, collect_safe_element_vars, id_call_variable, var_prop, Expr, OrderItem,
-    Projection,
+    cannot_fail_over_node, collect_safe_element_vars, id_call_variable, orient_side, var_prop,
+    Expr, OrderItem, Projection,
 };
 use relate_names::SmallName;
 
@@ -59,35 +59,42 @@ impl OrderBasis {
     }
 }
 
-/// The nearest shape: two aliased projections (the key property and its
-/// distance to a constant origin), ordered by the distance and optionally the
-/// property, with a constant page. Only the shape is decided here; the POINT
-/// pair serves it at run time (a missing or foreign value has a null distance
-/// that sorts after every real one).
+/// A distance alias, optionally accompanied by direct properties of the
+/// same node. The sink has already rejected duplicate output names.
 pub(super) fn nearest_basis(fields: &ProjectionFields<'_>) -> Option<OrderBasis> {
-    let ([id, distance], [first, rest @ ..]) = (fields.items, fields.order) else {
+    let [first, rest @ ..] = fields.order else {
         return None;
     };
     if fields.distinct
         || fields.group_by.is_some()
         || fields.where_clause.is_some()
         || !first.ascending
-        || !matches!(&first.expr, Expr::Variable(v) if Some(v) == distance.alias.as_ref())
     {
         return None;
     }
-    // The only tie-break the walk keeps whole is the projected property:
-    // every tie at the cutoff is read, so the window orders them.
+    let Expr::Variable(name) = &first.expr else {
+        return None;
+    };
+    let distance = fields
+        .items
+        .iter()
+        .position(|item| item.alias.as_ref() == Some(name))?;
+    let args = crate::eval::named_call(&fields.items[distance].expr, "point.distance", 2)?;
+    let ((var, key), origin) = orient_side(var_prop, &args[0], &args[1])?;
+    // A skipped row must not hide an error in another projection.
+    for (index, item) in fields.items.iter().enumerate() {
+        if index != distance && var_prop(&item.expr)?.0 != var {
+            return None;
+        }
+    }
     match rest {
         [] => {}
         [second]
             if second.ascending
-                && matches!(&second.expr, Expr::Variable(v) if Some(v) == id.alias.as_ref()) => {}
+                && matches!(&second.expr, Expr::Variable(v)
+            if v != name && fields.items.iter().any(|item| item.alias.as_ref() == Some(v))) => {}
         _ => return None,
     }
-    let (var, _) = var_prop(&id.expr)?;
-    let args = crate::eval::named_call(&distance.expr, "point.distance", 2)?;
-    let (key, origin) = crate::eval::var_key_side(var, &args[0], &args[1])?;
     if !origin.is_seek_const() {
         let [Expr::Map(coords)] = crate::eval::named_call(origin, "point", 1)? else {
             return None;
