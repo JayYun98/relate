@@ -712,8 +712,8 @@ fn shapes_the_facet_read_does_not_prove_keep_the_scan() {
     let mut c = seeded();
     for template in [
         // A residual predicate could reject a key's representative only.
+        "MATCH (n:LABEL) WHERE n.k > 10 AND n.j > 390 RETURN DISTINCT n.k AS v ORDER BY v LIMIT 5",
         "MATCH (n:LABEL) WHERE n.k IS NOT NULL AND n.j > 390 RETURN DISTINCT n.k AS v ORDER BY v LIMIT 5",
-        "MATCH (n:LABEL) WHERE n.k > 10 RETURN DISTINCT n.k AS v ORDER BY v LIMIT 5",
         "MATCH (n:LABEL) WHERE n.k IS NOT NULL AND n.j <> 3 RETURN DISTINCT n.k AS v ORDER BY v DESC LIMIT 5",
         // Another item, another key, a `WITH`, or no page.
         "MATCH (n:LABEL) WHERE n.k IS NOT NULL RETURN DISTINCT n.k AS v, n.j AS j ORDER BY v, j LIMIT 5",
@@ -790,4 +790,16 @@ fn a_string_facet_page_reads_one_node_per_key() {
             FACET,
         );
     }
+}
+
+#[test]
+fn facet_window_respects_both_ends_before_paging() {
+    let mut c = seeded();
+    for t in [
+ "MATCH (n:LABEL) WHERE n.k > 10 RETURN DISTINCT n.k AS v ORDER BY v LIMIT 5",
+ "MATCH (n:LABEL) WHERE n.k IS NOT NULL AND 10 <= n.k AND n.k < 14 RETURN DISTINCT n.k AS v ORDER BY v DESC SKIP 1 LIMIT 6",
+ "MATCH (n:LABEL) WHERE n.k >= 10 AND n.k <= 11 RETURN DISTINCT n.k AS v ORDER BY v LIMIT 5",
+ "MATCH (n:LABEL) WHERE n.k > 10 AND n.k <= 10 RETURN DISTINCT n.k AS v ORDER BY v LIMIT 5",
+ "MATCH (n:LABEL) WHERE n.k = 20 RETURN DISTINCT n.k AS v ORDER BY v DESC LIMIT 2",
+ ] { check(&mut c,t,FACET); }
 }

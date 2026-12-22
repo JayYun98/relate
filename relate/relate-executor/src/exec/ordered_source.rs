@@ -105,7 +105,7 @@ fn serves_ordered(
     .is_some()
 }
 
-fn with_ordered_target<R>(
+pub(super) fn with_ordered_target<R>(
     graph: &ExecGraph<'_>,
     np: &NodePattern,
     row: &Row,
