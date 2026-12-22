@@ -100,6 +100,8 @@ pub(super) enum Shape<'a> {
     },
     /// Unfiltered `min`/`max`/`count` of `n.key`: one row.
     Folds(Vec<FoldItem>),
+    /// One unfiltered count of distinct non-null property values.
+    DistinctCount,
     /// Windowed `min`/`max` of `n.key` over a pure range interval: one row
     /// (REL8-3766 / GitHub #2109).
     BoundedExtrema {
@@ -250,7 +252,35 @@ pub(super) fn recognize<'a>(
         .is_empty()
         .then(|| grouped_shape(var, items, order, skip.as_ref(), limit.as_ref()))
         .flatten();
-    let (key, shape) = if let Some((count_at, key, page)) = grouped {
+    let distinct_key = || {
+        let [item] = items.as_slice() else {
+            return None;
+        };
+        let Expr::Function {
+            name,
+            distinct: true,
+            args,
+        } = &item.expr
+        else {
+            return None;
+        };
+        let [arg] = args.as_slice() else { return None };
+        if !conjuncts.is_empty()
+            || !order.is_empty()
+            || skip.is_some()
+            || limit.is_some()
+            || !matches!(
+                name.with_str(relate_ir::classify_aggregate)?,
+                relate_ir::AggregateKind::Count
+            )
+        {
+            return None;
+        }
+        key_of(arg, var)
+    };
+    let (key, shape) = if let Some(key) = distinct_key() {
+        (key, Shape::DistinctCount)
+    } else if let Some((count_at, key, page)) = grouped {
         (key, Shape::Grouped { count_at, page })
     } else {
         let (key, folds) = folds_shape(var, items, order, skip.as_ref(), limit.as_ref())?;
@@ -305,6 +335,36 @@ pub(super) fn index_aggregates_result(
     // The shape's reads, before any emission: the one-row fold/extremum
     // answer, or the grouped rows with their page.
     let Some(read) = (match shape {
+        Shape::DistinctCount => {
+            if graph.has_property_defaults() {
+                return Ok(None);
+            }
+            let Some(total) = graph.base().windowed_stats_count(
+                || graph.sees_exact_base_stats(),
+                crate::graph::CountProbe::Label(label.clone()),
+            ) else {
+                return Ok(None);
+            };
+            let Some(mut walk) = graph.base().repeated_key_walk(&label, &key, ts, total) else {
+                return Ok(None);
+            };
+            let mut count = 0u64;
+            loop {
+                graph.cancel_tick()?;
+                if graph
+                    .base()
+                    .next_live_key_at(&mut walk)
+                    .into_next()?
+                    .is_none()
+                {
+                    break;
+                }
+                count += 1;
+            }
+            let mut row = Row::new();
+            row.insert(items[0].output_name(0), super::catalog::count_value(count));
+            Some(Read::Row(row))
+        }
         Shape::Folds(folds) => fold_values(ctx, &label, &key, ts, folds)?.map(Read::Row),
         Shape::BoundedExtrema { extrema, window } => {
             bounded_extrema_values(ctx, &label, &key, ts, extrema, &window).map(Read::Row)

@@ -294,6 +294,7 @@ fn an_explicit_transaction_declines_and_reads_its_own_writes() {
 fn the_recognizer_admits_its_shapes_and_declines_near_misses() {
     let params = BTreeMap::new();
     let admitted = [
+        "MATCH (n:P) RETURN count(DISTINCT n.age)",
         "MATCH (n:P) RETURN n.age, count(*)",
         "MATCH (n:P) RETURN count(*) AS c, n.age AS a",
         "MATCH (n:P) RETURN n.age, count(n) ORDER BY n.age",
@@ -318,7 +319,7 @@ fn the_recognizer_admits_its_shapes_and_declines_near_misses() {
         "MATCH (n:P) WHERE n.age > 1 RETURN n.age, count(*)",
         "MATCH (n:P {name: 'a'}) RETURN min(n.age)",
         "MATCH (n:P) RETURN DISTINCT n.age, count(*)",
-        "MATCH (n:P) RETURN count(DISTINCT n.age)",
+        "MATCH (n:P) RETURN count(DISTINCT n.age) LIMIT 1",
         "MATCH (n:P) RETURN min(n.age), max(n.score)",
         "MATCH (n:P) RETURN min(n.age) ORDER BY min(n.age)",
         "MATCH (n:P) RETURN min(n.age) LIMIT 1",
@@ -524,4 +525,27 @@ fn bounded_range_extrema_declines_shapes_it_cannot_answer() {
             "must decline to scan: {declined}"
         );
     }
+}
+
+#[test]
+fn distinct_count_skips_nulls_and_superseded_keys() {
+    let g = Graph::default();
+    let q = "MATCH (n:P) RETURN count(DISTINCT n.age) AS c";
+    for stmt in [
+        "CREATE RANGE INDEX p_age FOR (n:P) ON (n.age)",
+        "UNWIND range(1,100) AS i CREATE (:P {age:i%5})",
+        "CREATE (:P), (:P {age:1.0})",
+        "MATCH (n:P {age:2}) SET n.age=3",
+        "MATCH (n:P {age:4}) DELETE n",
+    ] {
+        exec_autocommit(&g, stmt).unwrap();
+        let view = ExecGraph::read(&g);
+        assert_eq!(
+            index_answer(&view, q),
+            Some(scan_answer(&view, q)),
+            "{stmt}"
+        );
+    }
+    exec_autocommit(&g, "UNWIND range(11,220) AS i CREATE (:P {age:i})").unwrap();
+    assert!(index_answer(&ExecGraph::read(&g), q).is_none());
 }
