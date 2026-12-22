@@ -791,3 +791,47 @@ fn a_string_facet_page_reads_one_node_per_key() {
         );
     }
 }
+
+#[test]
+fn nullable_ascending_first_page_requires_a_full_prefix() {
+    let mut c = seeded();
+    let (ranked, plain) = pair("MATCH (n:LABEL) RETURN n.k ORDER BY n.k LIMIT $n");
+    check_pair_with(
+        &mut c,
+        (&ranked, &plain),
+        params(&[("n", int(2))]),
+        Reads::AtMost(8),
+    );
+    assert_eq!(
+        reads(&mut c, "MATCH (n:Ranked) RETURN n.k ORDER BY n.k LIMIT 2"),
+        8
+    );
+    check(
+        &mut c,
+        "MATCH (n:LABEL) RETURN n.k ORDER BY n.k LIMIT 2",
+        Reads::AtMost(8),
+    );
+    check(
+        &mut c,
+        "MATCH (n:LABEL) RETURN n.k,n.j ORDER BY n.k,n.j DESC LIMIT 9",
+        Reads::AtMost(16),
+    );
+    check(
+        &mut c,
+        "MATCH (n:LABEL) RETURN n.k ORDER BY n.k DESC LIMIT 2",
+        Reads::Scan,
+    );
+    check(
+        &mut c,
+        "MATCH (n:LABEL) WHERE n.j < 0 RETURN n.k ORDER BY n.k LIMIT 2",
+        Reads::Any,
+    );
+    for label in ["Ranked", "Plain"] {
+        run(&mut c, &format!("MATCH (n:{label}) WHERE n.j > 1 DELETE n"));
+    }
+    check(
+        &mut c,
+        "MATCH (n:LABEL) RETURN n.k ORDER BY n.k LIMIT 3",
+        Reads::Any,
+    );
+}

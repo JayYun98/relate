@@ -117,6 +117,7 @@ fn with_ordered_target<R>(
         var,
         key,
         direction,
+        ..
     } = basis
     else {
         return None;
@@ -204,6 +205,68 @@ pub(super) fn nearest_arm(
     graph.exact_degree_still_valid(epoch).then_some(ids)
 }
 
+// Ascending nulls follow all posted values. Collect complete buckets
+// through the cutoff before offering anything to the sink: a short
+// prefix must decline so that the scan can still supply missing values.
+fn nullable_prefix(
+    params: &BTreeMap<String, Value>,
+    graph: &ExecGraph<'_>,
+    np: &NodePattern,
+    row: &Row,
+    basis: &OrderBasis,
+) -> Result<Option<Vec<NodeId>>> {
+    let OrderBasis::Property {
+        var,
+        key,
+        direction: Extremum::Min,
+        first_page: Some(limit),
+    } = basis
+    else {
+        return Ok(None);
+    };
+    let [(label, _)] = np.labels.as_slice() else {
+        return Ok(None);
+    };
+    let Some(n) = resolve_page_bounds(graph, params, None, Some(limit))
+        .ok()
+        .and_then(|p| p.window())
+        .filter(|n| n.get() <= 256)
+    else {
+        return Ok(None);
+    };
+    if np.force_scan
+        || np.where_clause.is_some()
+        || graph.has_property_defaults()
+        || !id_walk::id_walk_eligible(graph, np, row, var)
+    {
+        return Ok(None);
+    }
+    let epoch = graph.base().write_epoch_snapshot();
+    let Some(mut walk) = graph.base().ordered_posted_walk_from(
+        &label.to_string(),
+        &key.to_string(),
+        Extremum::Min,
+        graph.snapshot_ts(),
+        OrderedWalkStart::Open,
+    ) else {
+        return Ok(None);
+    };
+    let mut ids = Vec::new();
+    while ids.len() < n.get() {
+        graph.cancel_tick()?;
+        let Some(bucket) = graph.base().next_ordered_bucket_at(&mut walk).into_next()? else {
+            return Ok(None);
+        };
+        crate::ctx::count_node_reads(bucket.len() as u64);
+        if ids.is_empty() {
+            ids = bucket;
+        } else {
+            ids.extend(bucket);
+        }
+    }
+    Ok(graph.exact_degree_still_valid(epoch).then_some(ids))
+}
+
 /// The ordered arms of the start-node funnel, in preference order: the
 /// POINT index's nearest walk, the range index's ordered property walk, the
 /// id-ordered node walk. `None` when the window's basis has no arm that
@@ -223,6 +286,11 @@ pub(crate) fn ordered_start_source(
     if let OrderBasis::Nearest { .. } = basis {
         let ids = crate::ctx::phase_seek(|| Ok(nearest_arm(graph, np, row, params, basis)))?;
         return Ok(ids.map(StartSource::Ids));
+    }
+    if residual.conjuncts.is_empty() {
+        if let Some(ids) = nullable_prefix(params, graph, np, row, basis)? {
+            return Ok(Some(StartSource::Ids(ids)));
+        }
     }
     if let Some(walk) = ordered_arm(graph, np, row, residual.conjuncts, params, basis) {
         return Ok(Some(StartSource::Walk(walk)));
@@ -300,7 +368,26 @@ pub(crate) fn is_ordered_node_scan(
         }
         OrderBasis::Property { .. } => {
             let conjuncts = where_clause.map(flatten_and_owned).unwrap_or_default();
-            serves_ordered(graph, node, row, &conjuncts, &basis)
+            (where_clause.is_none()
+                && node.where_clause.is_none()
+                && matches!(
+                    basis,
+                    OrderBasis::Property {
+                        first_page: Some(_),
+                        ..
+                    }
+                )
+                && !graph.has_property_defaults()
+                && !node.force_scan
+                && node.labels.len() == 1
+                && id_walk::id_walk_eligible(graph, node, row, basis.var())
+                && basis_property_key(&basis).is_some_and(|key| {
+                    graph
+                        .base()
+                        .ordered_posted_pair(&node.labels[0].0.to_string(), &key.to_string())
+                        .is_some()
+                }))
+                || serves_ordered(graph, node, row, &conjuncts, &basis)
         }
     }
 }
