@@ -791,3 +791,12 @@ fn a_string_facet_page_reads_one_node_per_key() {
         );
     }
 }
+
+#[test]
+fn sparse_in_pages_seek_only_small_posting_unions() {
+    let mut c = seeded();
+    for order in ["ASC", "DESC"] {
+        check(&mut c,&format!("MATCH (n:LABEL) WHERE n.k IN [49,0,49] RETURN n.k,n.j ORDER BY n.k {order},n.j SKIP 2 LIMIT 9"),Reads::AtMost(24));
+        check(&mut c,&format!("MATCH (n:LABEL) WHERE n.k IN [0,1,2,3,4,5,6,7,48,49] RETURN n.k ORDER BY n.k {order} LIMIT 1"),Reads::AtMost(10));
+    }
+}

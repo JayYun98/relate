@@ -37,6 +37,32 @@ pub(crate) fn ordered_arm(
     basis: &OrderBasis,
 ) -> Option<OrderedPostedWalk> {
     with_ordered_target(graph, np, row, conjuncts, basis, |label, key, direction| {
+        // A tiny equality union is often cheaper to sort than walking
+        // every intermediate key. Bound postings, not just list length:
+        // even two values can cover the whole label.
+        const MAX_POSTINGS: usize = 32;
+        if let [expr @ Expr::Binary {
+            op: relate_ir::BinaryOp::In,
+            left,
+            right,
+        }] = conjuncts
+        {
+            if relate_ir::is_key(left, basis.var(), basis_property_key(basis)?)
+                && matches!(right.as_ref(), Expr::List(xs) if xs.len() <= MAX_POSTINGS && xs.iter().all(|v| matches!(v,Expr::Int(_) | Expr::String(_))))
+            {
+                if let Some(crate::pattern_walk::Seek::Range(_, seek)) =
+                    crate::pattern_walk::leaf_seek(basis.var(), expr, graph, row, params)
+                {
+                    if graph
+                        .base()
+                        .range_seek_cardinality(&[label.to_owned()], key, &seek)
+                        .is_some_and(|n| n <= MAX_POSTINGS)
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
         let start = ordered_property_cursor(
             basis.var(),
             basis_property_key(basis)?,
