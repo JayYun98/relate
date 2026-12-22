@@ -67,15 +67,18 @@ fn render_with_plan_roles(
     fixture: &PlanFixture,
     header: &[String],
 ) -> String {
-    let kind = notified_presentation_roles(
-        wire,
-        &fixture.value,
-        header,
-        &[],
-        fixture.profiled,
-        relate::QueryType::Read,
-    );
+    let kind = notified_presentation_roles(wire, &fixture.value, header, &[], fixture.profiled);
     render_with_meta(f, cols, rows, kind, None)
+}
+
+/// The envelope of a read-only result: `head` is the envelope up to and
+/// including its `notifications` member, and the executed result's facts
+/// (`queryType`, the canonical `counters`, `effect`) close it; spelled once so
+/// a pin asserts only the part it is about.
+fn envelope_of_a_read(head: &str) -> String {
+    let counters =
+        wire::stats_to_wire_json(&relate::query_stats_to_wire(&relate::QueryStats::default()));
+    format!("{head},\"queryType\":\"r\",\"counters\":{counters},\"effect\":\"none\"}}\n")
 }
 
 fn render_with_meta(
@@ -84,6 +87,19 @@ fn render_with_meta(
     rows: &[Vec<CypherValue>],
     kind: StatementKind<'_>,
     timings: Option<wire::TimingStampMs>,
+) -> String {
+    render_with_outcome(f, cols, rows, kind, timings, StatementOutcome::default())
+}
+
+/// [`render_with_meta`] with the executed result's facts stated: the one
+/// holder of the result's query type, counters and effect.
+fn render_with_outcome(
+    f: Formatter,
+    cols: &[String],
+    rows: &[Vec<CypherValue>],
+    kind: StatementKind<'_>,
+    timings: Option<wire::TimingStampMs>,
+    outcome: StatementOutcome,
 ) -> String {
     let rows = ordered_rows(cols, rows);
     let column_types: Vec<String> = cols
@@ -106,6 +122,7 @@ fn render_with_meta(
             column_types: &column_types,
             kind,
             timings,
+            outcome,
         },
     )
     .unwrap();
@@ -247,14 +264,7 @@ fn notified_presentation<'a>(
     notifications: &'a [wire::Notification],
     profiled: bool,
 ) -> StatementKind<'a> {
-    notified_presentation_roles(
-        plan,
-        plan,
-        header,
-        notifications,
-        profiled,
-        relate::QueryType::Read,
-    )
+    notified_presentation_roles(plan, plan, header, notifications, profiled)
 }
 
 /// [`notified_presentation`]'s two-role form (ADR-0357): `wire`, the
@@ -268,14 +278,12 @@ fn notified_presentation_roles<'a>(
     header: &[String],
     notifications: &'a [wire::Notification],
     profiled: bool,
-    query_type: relate::QueryType,
 ) -> StatementKind<'a> {
     let bundle = Box::new(PlanPresentation {
         wire: wire.clone(),
         tree: tree.clone(),
         header: header.to_vec(),
         notifications,
-        query_type,
     });
     if profiled {
         StatementKind::Profile {
