@@ -110,6 +110,8 @@ jobs:
         run: node --test surfaces/relate-wasm/tests/judges.test.mjs
       - name: Check every workflow job runs in a timebox
         run: python3 scripts/tests/test_workflow_timeouts.py
+      - name: Check the fuzz and Jepsen lane failures carry the remediation block
+        run: python3 scripts/tests/test_workflow_remediation.py
 
       - name: Check releases.json skeleton contract
         run: python3 scripts/compare-releases-json-skeletons.py
