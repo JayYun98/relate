@@ -682,6 +682,7 @@ test-api-gate-scripts:
 	$(PYTHON) $(CURDIR)/scripts/tests/test_api_gate.py
 	$(PYTHON) $(CURDIR)/scripts/tests/test_label_approval.py
 	$(PYTHON) $(CURDIR)/scripts/tests/test_check_shard_exemptions.py
+	sh $(CURDIR)/scripts/tests/test_api_gate_status.sh
 
 ## test-check-links: Unit-test the docs link check: a timeout warns, a 404 or
 ##   a DNS failure fails, with the remediation block
