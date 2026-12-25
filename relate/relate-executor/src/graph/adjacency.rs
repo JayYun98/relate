@@ -37,41 +37,64 @@ pub(crate) struct HopPage {
     delta_idx: usize,
     sealed_idx: usize,
     sealed: Option<Vec<crate::adjacency::Hop>>,
+    /// Ordered untyped type list cached once per node (ADR-1046).
+    untyped_order: Option<Vec<RelTypeId>>,
 }
 
 impl HopPage {
-    fn restart(&mut self, type_idx: usize) {
+    fn restart(&mut self, type_idx: usize, untyped_order: Option<Vec<RelTypeId>>) {
         *self = Self {
             type_idx,
+            untyped_order,
             ..Self::default()
         };
     }
 
     /// Advance to the next type chunk, resetting within-chunk indices and clearing the sealed cache.
     pub(crate) fn advance_chunk(&mut self) {
-        self.restart(self.type_idx + 1);
+        let order = self.untyped_order.take();
+        self.restart(self.type_idx + 1, order);
     }
 
     /// Reset position and cache for the next adjacency side.
     pub(crate) fn reset(&mut self) {
-        self.restart(0);
+        self.restart(0, None);
     }
 
     /// Heap capacity in bytes retained by the decoded sealed chunk cache.
     pub(crate) fn retained_bytes(&self) -> u64 {
-        self.sealed.as_ref().map_or(0, |v| {
+        let sealed_bytes = self.sealed.as_ref().map_or(0, |v| {
             crate::memory::vec_heap_exact(
                 v.capacity(),
                 std::mem::size_of::<crate::adjacency::Hop>() as u64,
             )
-        })
+        });
+        let order_bytes = self.untyped_order.as_ref().map_or(0, |v| {
+            crate::memory::vec_heap_exact(v.capacity(), std::mem::size_of::<RelTypeId>() as u64)
+        });
+        sealed_bytes + order_bytes
     }
 }
 
-fn type_id_at(by_type: &TypedAdj, types: &RelTypes, type_idx: usize) -> Option<RelTypeId> {
+fn type_id_at(
+    page: &mut HopPage,
+    by_type: &TypedAdj,
+    region: Option<SealedRegion<'_>>,
+    types: &RelTypes,
+) -> Option<RelTypeId> {
     match types.ids() {
-        None => by_type.chunks.get(type_idx).map(|c| c.type_id),
-        Some(mut it) => it.nth(type_idx),
+        None => match region {
+            None => by_type.chunks.get(page.type_idx).map(|c| c.type_id),
+            Some(_) => {
+                let order = page.untyped_order.get_or_insert_with(|| {
+                    let mut ids = Vec::with_capacity(by_type.chunks.len());
+                    by_type.for_each_merged_type(region, |tid, _, _| ids.push(tid));
+                    ids
+                });
+                order.get(page.type_idx).copied()
+            }
+        },
+        Some(mut it) => it.nth(page.type_idx),
     }
 }
 
@@ -100,15 +123,22 @@ impl<'a> AdjSide<'a> {
 
     /// `node`'s delta chunks and its sealed region, both read guards taken
     /// delta first (the order every adjacency accessor takes them in).
-    /// `None` when the node has no delta entry.
+    /// `None` only when the node has neither a delta entry nor a sealed
+    /// region (ADR-1046: restore-sealed nodes may hold no delta entry).
     pub(super) fn with_adj<R>(
         &self,
         node: NodeId,
         f: impl FnOnce(&TypedAdj, Option<SealedRegion<'_>>) -> R,
     ) -> Option<R> {
-        let adj = self.delta.get(&node)?;
+        let adj = self.delta.get(&node);
         let region = self.sealed.region(node);
-        Some(f(&adj, region))
+        if adj.is_none() && region.is_none() {
+            return None;
+        }
+        Some(f(
+            adj.as_deref().unwrap_or(&crate::adjacency::EMPTY_TYPED_ADJ),
+            region,
+        ))
     }
 
     /// Append `node`'s visible hop ids at `ts` to `ids`, in merged order,
@@ -145,7 +175,7 @@ impl<'a> AdjSide<'a> {
                 if ids.len() >= target_len {
                     return;
                 }
-                let Some(type_id) = type_id_at(by_type, types, page.type_idx) else {
+                let Some(type_id) = type_id_at(page, by_type, region, types) else {
                     return;
                 };
 
@@ -259,7 +289,12 @@ impl<'a> AdjSide<'a> {
     }
 
     pub(super) fn insert(&self, node: NodeId, type_id: RelTypeId, id: RelId, ts: Option<i64>) {
-        self.delta.entry(node).or_default().insert(type_id, id, ts);
+        self.delta.entry(node).or_default().insert_with_sealed(
+            || self.sealed.region(node),
+            type_id,
+            id,
+            ts,
+        );
     }
 
     pub(super) fn reposition(
@@ -341,20 +376,16 @@ impl<'a> AdjSide<'a> {
             };
             adj.fold_at(self.sealed.region_or_default(node), horizon);
         }
-        // ADR-0850: the commit-time reclaim drops the delta entry but
-        // keeps the region; its tombstones are reclaimed here, where the
-        // delta walk can no longer drive it. The delta-membership filter
-        // is stated here, and reclaimability is stamp-based
-        // (`TombstoneStamps::dead_at`), not residence-based: the sweep
-        // visits only entries holding a tombstone dead at the horizon,
-        // and `reclaim_streamless`'s retain keeps any above it.
-        for node in self.sealed.streamless_reclaimable_nodes(horizon) {
+        // ADR-0850 / ADR-1046: nodes with no delta entry (commit-time
+        // reclaimed or restore-sealed) reclaim dead hops and tombstones here
+        // through the same `fold_at` path, without allocating a delta entry.
+        for node in self.sealed.reclaimable_nodes(horizon) {
             if self.delta.contains_key(&node) {
                 continue;
             }
-            self.sealed
-                .region_or_default(node)
-                .reclaim_streamless(horizon);
+            let region = self.sealed.region_or_default(node);
+            TypedAdj::default().fold_at(region, horizon);
+            region.reclaim_streamless(horizon);
         }
     }
 
@@ -476,7 +507,10 @@ fn build_side(graph: &Graph, rows: &[RelRow], side: Side, shards: &mut ShardPart
     let mut streams = Vec::with_capacity(parts.len());
     for (nodes, stream) in parts {
         for (node, adj) in nodes {
-            adjacency.delta.insert(node, adj);
+            // ADR-1046: nodes whose runs all sealed carry no delta entry.
+            if !adj.is_empty() {
+                adjacency.delta.insert(node, adj);
+            }
         }
         streams.push(stream);
     }

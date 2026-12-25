@@ -280,6 +280,10 @@ pub(crate) struct TypedAdj {
     pub chunks: Vec<DeltaChunk>,
 }
 
+/// Shared empty delta view for nodes whose adjacency lives solely in
+/// `SealedArena` (ADR-1046).
+pub(crate) static EMPTY_TYPED_ADJ: TypedAdj = TypedAdj { chunks: Vec::new() };
+
 impl TypedAdj {
     /// `type_id`'s sealed hop count — `0` when the node holds no sealed
     /// region: the one spelling of the absence contract.
@@ -295,9 +299,42 @@ impl TypedAdj {
     }
 
     pub(crate) fn insert(&mut self, type_id: RelTypeId, rid: RelId, ts: Option<i64>) {
+        self.insert_with_sealed(|| None, type_id, rid, ts);
+    }
+
+    /// Insert a hop, lazily probing `sealed` only on a delta-chunk miss so the
+    /// hot path stays on the delta lock alone. When a restore-sealed type
+    /// (with no delta slot, ADR-1046) materializes its first delta chunk after
+    /// newer delta-only types already landed, it slots ahead of them.
+    pub(crate) fn insert_with_sealed<'s>(
+        &mut self,
+        sealed: impl FnOnce() -> Option<SealedRegion<'s>>,
+        type_id: RelTypeId,
+        rid: RelId,
+        ts: Option<i64>,
+    ) {
         let hop = Hop { ts, id: rid };
         if let Some(c) = self.chunk_mut(type_id) {
             c.insert_hop(hop);
+        } else if let Some(region) = sealed().filter(|r| r.chunk_len(type_id) > 0) {
+            let live = region.live_entries();
+            let sealed_pos = live.iter().position(|(tid, _)| *tid == type_id);
+            let insert_at = self
+                .chunks
+                .iter()
+                .position(|c| {
+                    let c_pos = live.iter().position(|(tid, _)| *tid == c.type_id);
+                    match (c_pos, sealed_pos) {
+                        (Some(cp), Some(sp)) => cp > sp,
+                        (None, Some(_)) => true,
+                        _ => false,
+                    }
+                })
+                .unwrap_or(self.chunks.len());
+            let mut chunk = DeltaChunk::empty(type_id);
+            chunk.set_hops(vec![hop]);
+            self.chunks.insert(insert_at, chunk);
+            crate::memory::fit_reserved(&mut self.chunks);
         } else {
             self.push_chunk(type_id, vec![hop]);
         }
@@ -355,9 +392,9 @@ impl TypedAdj {
                 "one run per type"
             );
             hops.sort_unstable_by(cmp_ts_desc);
-            if hops.len() >= RESTORE_SEAL_HOPS && seal(type_id, &hops) {
-                typed.install_chunk(DeltaChunk::empty(type_id));
-            } else {
+            // ADR-1046: runs that seal into the arena retain no empty 40 B
+            // delta slot; reads merge sealed-only types directly.
+            if hops.len() < RESTORE_SEAL_HOPS || !seal(type_id, &hops) {
                 typed.push_chunk(type_id, hops);
             }
         }
@@ -383,7 +420,7 @@ impl TypedAdj {
         // the removal emptied is recreated by the insert below, so the
         // hop lands in a freshly ordered chunk either way.
         self.remove(Some(sealed), type_id, rid);
-        self.insert(type_id, rid, ts);
+        self.insert_with_sealed(|| Some(sealed), type_id, rid, ts);
     }
 
     /// Remove `rid`'s hop from `type_id`'s delta chunk, keeping the chunk's
@@ -518,23 +555,42 @@ impl TypedAdj {
         arena: &super::ArenaReadGuard<'_>,
         node: relate_core::NodeId,
     ) -> usize {
-        self.chunks
-            .iter()
-            .map(|c| c.hops.len() + arena.chunk_len(node, c.type_id))
-            .sum()
+        let mut total: usize = self.chunks.iter().map(|c| c.hops.len()).sum();
+        arena.for_each_live_entry(node, |_, len| total += len);
+        total
     }
 
-    /// Every chunk's type id with its live delta and sealed hop counts, in
-    /// first-seen type order: the one per-chunk length pass. A folded chunk
-    /// reports its delta (empty) and sealed tier separately; [`Self::total_len`]
-    /// is the per-type twin.
-    pub(crate) fn chunk_lens<'a>(
-        &'a self,
-        sealed: Option<SealedRegion<'a>>,
-    ) -> impl Iterator<Item = (RelTypeId, usize, usize)> + 'a {
-        self.chunks
-            .iter()
-            .map(move |c| (c.type_id, c.hops.len(), Self::sealed_len(sealed, c.type_id)))
+    /// Single source of the ADR-1046 merged type order: live sealed-only
+    /// types (no delta slot) first in arena order, followed by delta chunks
+    /// in first-seen order (each paired with its sealed hop count).
+    pub(crate) fn for_each_merged_type(
+        &self,
+        sealed: Option<SealedRegion<'_>>,
+        mut f: impl FnMut(RelTypeId, Option<&DeltaChunk>, usize),
+    ) {
+        if let Some(region) = sealed {
+            for (tid, slen) in region.live_entries() {
+                if self.chunk_ref(tid).is_none() {
+                    f(tid, None, slen);
+                }
+            }
+        }
+        for c in &self.chunks {
+            f(c.type_id, Some(c), Self::sealed_len(sealed, c.type_id));
+        }
+    }
+
+    /// Every chunk's type id with its live delta and sealed hop counts in
+    /// merged type order (ADR-1046).
+    pub(crate) fn chunk_lens(
+        &self,
+        sealed: Option<SealedRegion<'_>>,
+    ) -> impl Iterator<Item = (RelTypeId, usize, usize)> {
+        let mut out = Vec::with_capacity(self.chunks.len());
+        self.for_each_merged_type(sealed, |tid, delta, slen| {
+            out.push((tid, delta.map_or(0, |c| c.hops.len()), slen));
+        });
+        out.into_iter()
     }
 
     /// Visit `type_id`'s merged hop stream at read timestamp `ts`: delta
@@ -550,16 +606,16 @@ impl TypedAdj {
         visit_chunk(self.chunk_ref(type_id), sealed, type_id, ts, &mut f);
     }
 
-    /// Visit every chunk's merged hop stream in first-seen type order.
+    /// Visit every chunk's merged hop stream in merged type order (ADR-1046).
     pub(crate) fn for_each_hop(
         &self,
         sealed: Option<SealedRegion<'_>>,
         ts: u64,
         mut f: impl FnMut(Hop),
     ) {
-        for chunk in &self.chunks {
-            visit_chunk(Some(chunk), sealed, chunk.type_id, ts, &mut f);
-        }
+        self.for_each_merged_type(sealed, |tid, delta, _| {
+            visit_chunk(delta, sealed, tid, ts, &mut f);
+        });
     }
 
     /// Visit `type_id`'s merged hop stream at `ts` under a caller-held
@@ -580,7 +636,8 @@ impl TypedAdj {
     }
 
     /// Visit every chunk's merged hop stream at `ts` under a caller-held
-    /// [`super::ArenaReadGuard`].
+    /// [`super::ArenaReadGuard`] (live sealed-only types first, then delta
+    /// chunks in first-seen order, ADR-1046).
     pub(crate) fn for_each_hop_with_arena(
         &self,
         arena: &super::ArenaReadGuard<'_>,
@@ -588,6 +645,11 @@ impl TypedAdj {
         ts: u64,
         mut f: impl FnMut(Hop),
     ) {
+        arena.for_each_live_entry(node, |tid, _| {
+            if self.chunk_ref(tid).is_none() {
+                merge_chunk(None, &arena.visible_hops(node, tid, ts), &mut f);
+            }
+        });
         for chunk in &self.chunks {
             merge_chunk(
                 Some(chunk),

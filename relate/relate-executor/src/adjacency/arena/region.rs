@@ -32,6 +32,17 @@ impl ArenaReadGuard<'_> {
     pub(crate) fn visible_hops(&self, node: NodeId, type_id: RelTypeId, ts: u64) -> Vec<Hop> {
         self.0.visible_hops(node, type_id, ts)
     }
+
+    /// Visit every live (non-empty stream) sealed entry of `node` in arena
+    /// order, passing `(type_id, hop_count)`.
+    #[inline]
+    pub(crate) fn for_each_live_entry(&self, node: NodeId, mut f: impl FnMut(RelTypeId, usize)) {
+        for e in &self.0.entries[self.0.range_of(node)] {
+            if e.hops > 0 {
+                f(e.type_id, e.hops as usize);
+            }
+        }
+    }
 }
 
 /// One node's view into a [`SealedArena`] (ADR-0599). `Copy` — it holds only
@@ -72,6 +83,33 @@ impl SealedRegion<'_> {
             .collect()
     }
 
+    /// Every live (non-empty stream) entry's `(type_id, hop_count)` in arena
+    /// order — excludes streamless tombstone-only entries (ADR-1046).
+    pub(crate) fn live_entries(&self) -> Vec<(RelTypeId, usize)> {
+        let s = self.arena.read();
+        s.entries[s.range_of(self.node)]
+            .iter()
+            .filter(|e| e.hops > 0)
+            .map(|e| (e.type_id, e.hops as usize))
+            .collect()
+    }
+
+    /// Non-allocating probe: whether any live (non-empty) sealed entry of this
+    /// node matching `include` holds a tombstone reclaimable at `horizon`.
+    pub(crate) fn has_reclaimable_live(
+        &self,
+        horizon: u64,
+        mut include: impl FnMut(RelTypeId) -> bool,
+    ) -> bool {
+        let s = self.arena.read();
+        if s.tombstones.is_empty() {
+            return false;
+        }
+        s.entries[s.range_of(self.node)].iter().any(|e| {
+            e.hops > 0 && include(e.type_id) && s.type_reclaimable(self.node, e.type_id, horizon)
+        })
+    }
+
     /// How many sealed chunks the node holds (one per type).
     #[cfg(any(test, feature = "research", feature = "test-hooks"))]
     pub(crate) fn chunk_count(&self) -> usize {
@@ -81,10 +119,9 @@ impl SealedRegion<'_> {
     /// Whether a tombstone can be reclaimed at `horizon` (ADR-0551): its
     /// sealed position or its delta hop is at or below it.
     pub(crate) fn reclaimable(&self, type_id: RelTypeId, horizon: u64) -> bool {
-        let s = self.arena.read();
-        s.tombstones
-            .get(self.node, type_id)
-            .is_some_and(|col| any_dead_at(col, horizon))
+        self.arena
+            .read()
+            .type_reclaimable(self.node, type_id, horizon)
     }
 
     /// How adding `ids` to `(self.node, type_id)` under `supersede` grows the
