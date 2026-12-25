@@ -143,6 +143,82 @@ impl RowFold for BoundedSink<'_> {
         let row = finish_match_row(graph, &row, projection, self.params)?;
         container.land(graph, self.params, row)
     }
+
+    fn offer_morsel_chunk(
+        &self,
+        ctx: ExecCtx<'_>,
+        chain: &super::kernels::matcher::Chain<'_>,
+        chunk: &super::morsel_pipeline::MorselChunk,
+        columns: &[(String, super::morsel_agg_types::VarSlot)],
+        carry_scope: bool,
+    ) -> Result<bool> {
+        if carry_scope && !ctx.scope_consts.is_empty() {
+            return Ok(false);
+        }
+        let mut container = self.container.borrow_mut();
+        if !container.is_window() || container.is_full() {
+            return Ok(false);
+        }
+        let Some(keys) = self.projection.compile_morsel_keys(ctx.graph, chain) else {
+            return Ok(false);
+        };
+        let n = chunk.len();
+        let mut key_cols: Vec<Vec<Value>> = Vec::with_capacity(keys.len());
+        let mut prop_buf: Vec<Option<Value>> = Vec::new();
+        for key in &keys {
+            match key {
+                super::sink::ChunkKey::NodeProp { slot, prop } => {
+                    prop_buf.clear();
+                    prop_buf.resize(n, None);
+                    ctx.graph
+                        .node_prop_batch(&chunk.nodes[*slot], prop, &mut prop_buf);
+                    key_cols.push(
+                        prop_buf
+                            .iter_mut()
+                            .map(|v| v.take().unwrap_or(Value::Null))
+                            .collect(),
+                    );
+                }
+                super::sink::ChunkKey::NodeId(slot) => {
+                    key_cols.push(
+                        chunk.nodes[*slot]
+                            .iter()
+                            .map(|&id| Value::Int(id))
+                            .collect(),
+                    );
+                }
+                super::sink::ChunkKey::RelId(slot) => {
+                    key_cols.push(chunk.rels[*slot].iter().map(|&id| Value::Int(id)).collect());
+                }
+            }
+        }
+        let projection = &self.projection;
+        for r in 0..n {
+            ctx.graph.cancel_tick()?;
+            container.land_keyed(
+                ctx.graph,
+                self.params,
+                |out| {
+                    for col in &mut key_cols {
+                        out.push(std::mem::replace(&mut col[r], Value::Null));
+                    }
+                    Ok(())
+                },
+                |parked| {
+                    let mut incoming = Row::new();
+                    for (name, slot) in columns {
+                        incoming.insert(
+                            name.clone(),
+                            super::morsel_pipeline_sink::binding_value(ctx, chunk, r, *slot),
+                        );
+                    }
+                    projection.row_with_keys(ctx.graph, &incoming, parked, self.params)
+                },
+            )?;
+        }
+        self.offered.set(self.offered.get() + n as u64);
+        Ok(true)
+    }
 }
 
 /// The count-only sink for an answer that needs no rows — a provably empty

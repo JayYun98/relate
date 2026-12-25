@@ -224,7 +224,7 @@ pub(crate) fn try_morsel_match_rows(
     want: Option<usize>,
     columns: Vec<(String, VarSlot)>,
 ) -> Result<Vec<Row>> {
-    let mut runner = PipelineRunner::new(ctx, chain)?;
+    let mut runner = PipelineRunner::new_for_starts(ctx, chain, &starts)?;
     let mut sink = RowsSink {
         halt: want,
         columns: Columns::of(columns),
@@ -232,6 +232,134 @@ pub(crate) fn try_morsel_match_rows(
     };
     runner.execute_stream(&starts, &chain.start, None, &mut sink)?;
     Ok(sink.rows)
+}
+
+/// Streaming sink that delivers each [`MorselChunk`] directly into a
+/// [`RowFold`] without accumulating all matched rows in a `Vec<Row>`.
+struct MorselFoldSink<'a> {
+    chain: &'a Chain<'a>,
+    fold: &'a dyn super::pattern_policies::RowFold,
+    halt: Option<usize>,
+    emitted: usize,
+    columns: Vec<(String, VarSlot)>,
+    carry_scope: bool,
+    /// True once any row may have landed in `fold` (including partway through
+    /// `offer_morsel_chunk`), so an error must propagate rather than decline.
+    touched: bool,
+}
+
+/// Failure from [`try_morsel_match_into_fold`], distinguishing whether `fold`
+/// may already have accepted rows.
+pub(crate) enum FoldError {
+    Untouched(Error),
+    AfterEmit(Error),
+}
+
+impl MorselSink for MorselFoldSink<'_> {
+    #[inline]
+    fn remaining_want(&self) -> Option<usize> {
+        let halt_rem = self.halt.map(|w| w.saturating_sub(self.emitted));
+        let page_rem = self.fold.page_bound();
+        match (halt_rem, page_rem) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    fn consume(&mut self, ctx: ExecCtx<'_>, chunk: &MorselChunk) -> Result<()> {
+        let take = self
+            .remaining_want()
+            .map_or(chunk.len(), |want| want.min(chunk.len()));
+        if take == 0 {
+            return Ok(());
+        }
+        if take == chunk.len() {
+            match self.fold.offer_morsel_chunk(
+                ctx,
+                self.chain,
+                chunk,
+                &self.columns,
+                self.carry_scope,
+            ) {
+                Ok(true) => {
+                    self.touched = true;
+                    self.emitted += take;
+                    return Ok(());
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    self.touched = true;
+                    return Err(e);
+                }
+            }
+        }
+        let mut batch = Vec::with_capacity(take);
+        if self.columns.is_empty() {
+            for _ in 0..take {
+                ctx.graph.cancel_tick()?;
+                batch.push(Row::new());
+            }
+        } else {
+            let mut chunk_cols: Vec<Vec<Value>> =
+                vec![Vec::with_capacity(take); self.columns.len()];
+            for r in 0..take {
+                ctx.graph.cancel_tick()?;
+                for (col_idx, (_, slot)) in self.columns.iter().enumerate() {
+                    chunk_cols[col_idx].push(binding_value(ctx, chunk, r, *slot));
+                }
+            }
+            let names: Vec<String> = self.columns.iter().map(|(name, _)| name.clone()).collect();
+            let cols: Vec<Column> = chunk_cols.iter().map(|c| Column::from_values(c)).collect();
+            batch.extend(Chunk::from_columns(&names, cols).to_rows());
+        }
+        if self.carry_scope {
+            super::scope::carry_scope_bindings(&mut batch, ctx.scope_consts);
+        }
+        for row in batch {
+            self.touched = true;
+            self.fold.offer(ctx.graph, row)?;
+            self.emitted += 1;
+            if self.halted() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Stream a chain contract's morsels directly into `fold` (`O(BATCH_ROWS)`
+/// peak memory; key-first columnar top-k when `fold` supports
+/// `offer_morsel_chunk`).
+pub(crate) fn try_morsel_match_into_fold(
+    ctx: ExecCtx<'_>,
+    chain: &Chain<'_>,
+    starts: CandidateStream,
+    want: Option<usize>,
+    columns: Vec<(String, VarSlot)>,
+    carry_scope: bool,
+    fold: &dyn super::pattern_policies::RowFold,
+) -> std::result::Result<(), FoldError> {
+    let mut runner =
+        PipelineRunner::new_for_starts(ctx, chain, &starts).map_err(FoldError::Untouched)?;
+    let mut sink = MorselFoldSink {
+        chain,
+        fold,
+        halt: want,
+        emitted: 0,
+        columns,
+        carry_scope,
+        touched: false,
+    };
+    runner
+        .execute_stream(&starts, &chain.start, None, &mut sink)
+        .map_err(|e| {
+            if sink.touched {
+                FoldError::AfterEmit(e)
+            } else {
+                FoldError::Untouched(e)
+            }
+        })
 }
 
 /// Execute a chain contract in exists mode: `true` at the first
@@ -263,7 +391,7 @@ pub(crate) fn try_morsel_match_exists(
         }
         None => None,
     };
-    let mut runner = PipelineRunner::new(ctx, chain)?;
+    let mut runner = PipelineRunner::new_for_starts(ctx, chain, &starts)?;
     let mut sink = ExistsSink {
         counted: counted_slot,
         hit: false,
