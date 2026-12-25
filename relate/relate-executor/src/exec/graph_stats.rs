@@ -417,7 +417,9 @@ impl relate_planner::PatternStats for GraphStats<'_> {
     /// conjunct that compares no identity costs no view and the recognized
     /// shape flows straight into the evaluator.
     fn id_rows(&self, var: &SmallName, conjunct: &Expr) -> Option<u64> {
-        let recognized = relate_ir::identity_comparison(conjunct, var)?;
+        let Some(recognized) = relate_ir::identity_comparison(conjunct, var) else {
+            return Seek::id_disjunction(var, conjunct, self.params).map(|ids| ids.len() as u64);
+        };
         match self.row_ctx {
             Some((graph, row)) => ids_seek_rows(recognized, graph, row, self.params),
             None => {

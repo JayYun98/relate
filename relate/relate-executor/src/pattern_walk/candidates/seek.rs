@@ -218,6 +218,51 @@ pub(crate) enum Seek {
 }
 
 impl Seek {
+    pub(crate) fn id_disjunction(
+        var: &SmallName,
+        expr: &Expr,
+        params: &BTreeMap<String, Value>,
+    ) -> Option<Vec<NodeId>> {
+        fn collect(
+            var: &SmallName,
+            expr: &Expr,
+            params: &BTreeMap<String, Value>,
+            ids: &mut Vec<NodeId>,
+        ) -> Option<()> {
+            if let Expr::Binary {
+                op: BinaryOp::Or,
+                left,
+                right,
+            } = expr
+            {
+                collect(var, left, params, ids)?;
+                return collect(var, right, params, ids);
+            }
+            let (IdentityForm::Id, bound, BinaryOp::Eq) = identity_comparison(expr, var)? else {
+                return None;
+            };
+            match bound.seek_value(params)? {
+                Value::Int(id) => ids.push(id),
+                Value::Null => {}
+                _ => return None,
+            }
+            Some(())
+        }
+
+        if !matches!(
+            expr,
+            Expr::Binary {
+                op: BinaryOp::Or,
+                ..
+            }
+        ) {
+            return None;
+        }
+        let mut ids = Vec::new();
+        collect(var, expr, params, &mut ids)?;
+        Some(unique_ids(ids))
+    }
+
     /// Preference when several seeks apply: a direct id lookup, then
     /// text, the complete key, a single-property range, and spatial. Stable, so conjunct order breaks ties.
     pub(super) fn rank(&self) -> u8 {
@@ -763,7 +808,10 @@ fn ids_seek_expr(
     row: &Row,
     params: &BTreeMap<String, Value>,
 ) -> Option<Vec<NodeId>> {
-    ids_seek_recognized(identity_comparison(expr, var)?, graph, row, params)
+    match identity_comparison(expr, var) {
+        Some(recognized) => ids_seek_recognized(recognized, graph, row, params),
+        None => Seek::id_disjunction(var, expr, params),
+    }
 }
 
 fn ids_seek_recognized(
@@ -801,11 +849,15 @@ fn in_list_ids(val: &Value, to_id: &IdConversion) -> Option<Vec<NodeId>> {
     let Value::List(xs) = val else {
         return None;
     };
-    let mut ids: Vec<NodeId> = xs
+    let ids = xs
         .iter()
         .map(|x| to_id.apply(x))
         .collect::<Option<Vec<_>>>()?;
+    Some(unique_ids(ids))
+}
+
+fn unique_ids(mut ids: Vec<NodeId>) -> Vec<NodeId> {
     ids.sort_unstable();
     ids.dedup();
-    Some(ids)
+    ids
 }

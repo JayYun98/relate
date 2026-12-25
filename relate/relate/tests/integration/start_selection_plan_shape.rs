@@ -119,6 +119,40 @@ fn an_id_comparison_starts_the_walk_in_every_spelling() {
 }
 
 #[test]
+fn id_disjunction_starts_at_the_far_node_only_when_every_arm_names_it() {
+    let mut c = graph();
+    let (a, b) = (node_id(&mut c, 20), node_id(&mut c, 41));
+    let params = BTreeMap::from([("a".to_string(), int(a)), ("b".to_string(), int(b))]);
+    let ret = "RETURN n.id AS id ORDER BY id";
+    for query in [
+        format!("MATCH (n:Near)-[:R]->(f:Far) WHERE id(f) = {a} OR id(f) = {b} {ret}"),
+        format!("MATCH (f:Far)<-[:R]-(n:Near) WHERE $b = id(f) OR id(f) = $a {ret}"),
+        format!("MATCH (n:Near)-[:R]->(f:Far WHERE id(f) = $a OR id(f) = $b) {ret}"),
+        format!("MATCH (n:Near)-[:R]->(f) WHERE id(f) = $a OR id(f) = null OR id(f) = $a OR id(f) = 999999 OR id(f) = $b {ret}"),
+    ] {
+        assert_starts_at_the_known_node(&mut c, &params, &query, &[10, 20]);
+    }
+
+    let near = run(&mut c, "MATCH (n:Near {id: 20}) RETURN id(n)");
+    let Value::Int(other) = near.rows[0][0] else {
+        panic!("expected a node id")
+    };
+    let mixed = run(
+        &mut c,
+        &format!("MATCH (n:Near)-[:R]->(f:Far) WHERE id(f) = {a} OR id(n) = {other} {ret}"),
+    );
+    assert_eq!(
+        mixed.rows,
+        vec![vec![int(10)], vec![int(20)], vec![int(20)]]
+    );
+    let query = format!(
+        "MATCH (f:Far {{id: 20}}) MATCH (n:Near)-[:R]->(f) WHERE id(f) = {a} OR id(f) = {b} {ret}"
+    );
+    let bound = run(&mut c, &query);
+    assert_eq!(bound.rows, vec![vec![int(10)]]);
+}
+
+#[test]
 fn an_anonymous_indexed_node_starts_the_walk_like_a_named_one() {
     let mut c = graph();
     let params = BTreeMap::from([("k".to_string(), int(20))]);
