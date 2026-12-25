@@ -99,7 +99,8 @@ impl Graph {
         let mut deleted = Vec::new();
         let mut touched_nodes = Vec::new();
         let mut touched_rels = Vec::new();
-        for op in ops {
+        let mut iter = ops.into_iter().peekable();
+        while let Some(op) = iter.next() {
             match op {
                 RedoOp::CreateNode {
                     id,
@@ -140,21 +141,21 @@ impl Graph {
                     deleted.push(id);
                     touched_rels.push(id);
                 }
-                RedoOp::SetNodeProp { id, key, value } => {
-                    self.set_property_node(id, &key, value)?;
-                    touched_nodes.push(id);
-                }
-                RedoOp::RemoveNodeProp { id, key } => {
-                    self.set_property_node(id, &key, Value::Null)?;
-                    touched_nodes.push(id);
-                }
-                RedoOp::SetRelProp { id, key, value } => {
-                    self.set_property_rel(id, &key, value)?;
-                    touched_rels.push(id);
-                }
-                RedoOp::RemoveRelProp { id, key } => {
-                    self.set_property_rel(id, &key, Value::Null)?;
-                    touched_rels.push(id);
+                op @ (RedoOp::SetNodeProp { .. }
+                | RedoOp::RemoveNodeProp { .. }
+                | RedoOp::SetRelProp { .. }
+                | RedoOp::RemoveRelProp { .. }) => {
+                    let (target, batch) = drain_prop_run(op, &mut iter);
+                    match target {
+                        PropTarget::Node(id) => {
+                            self.apply_node_prop_edits(id, batch)?;
+                            touched_nodes.push(id);
+                        }
+                        PropTarget::Rel(id) => {
+                            self.apply_rel_prop_edits(id, batch)?;
+                            touched_rels.push(id);
+                        }
+                    }
                 }
                 RedoOp::AddLabels { id, labels } => {
                     self.add_labels(id, &labels);
@@ -311,5 +312,207 @@ impl Graph {
             },
         );
         pin_result
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PropTarget {
+    Node(NodeId),
+    Rel(RelId),
+}
+
+fn prop_edit_target(op: &RedoOp) -> Option<PropTarget> {
+    match op {
+        RedoOp::SetNodeProp { id, .. } | RedoOp::RemoveNodeProp { id, .. } => {
+            Some(PropTarget::Node(*id))
+        }
+        RedoOp::SetRelProp { id, .. } | RedoOp::RemoveRelProp { id, .. } => {
+            Some(PropTarget::Rel(*id))
+        }
+        _ => None,
+    }
+}
+
+fn into_prop_edit(op: RedoOp) -> Option<(PropTarget, String, Value)> {
+    match op {
+        RedoOp::SetNodeProp { id, key, value } => Some((PropTarget::Node(id), key, value)),
+        RedoOp::RemoveNodeProp { id, key } => Some((PropTarget::Node(id), key, Value::Null)),
+        RedoOp::SetRelProp { id, key, value } => Some((PropTarget::Rel(id), key, value)),
+        RedoOp::RemoveRelProp { id, key } => Some((PropTarget::Rel(id), key, Value::Null)),
+        _ => None,
+    }
+}
+
+/// Drain `first` and every immediately following property op on the same
+/// entity into a single `(target, edits)` batch.
+fn drain_prop_run(
+    first: RedoOp,
+    iter: &mut std::iter::Peekable<std::vec::IntoIter<RedoOp>>,
+) -> (PropTarget, Vec<(String, Value)>) {
+    let (target, key, value) = into_prop_edit(first).expect("called on a property op");
+    let mut batch = vec![(key, value)];
+    while let Some(op) = iter.next_if(|o| prop_edit_target(o) == Some(target)) {
+        if let Some((_, k, v)) = into_prop_edit(op) {
+            batch.push((k, v));
+        }
+    }
+    (target, batch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_redo_grouped_node_prop_ops_match_per_op_state_and_charge() {
+        let seed = || {
+            let g = Graph::default();
+            g.apply_redo(
+                vec![
+                    RedoOp::CreateIndex {
+                        name: "idx_p_a".into(),
+                        label: "Person".into(),
+                        property: "a".into(),
+                    },
+                    RedoOp::CreateIndex {
+                        name: "idx_p_b".into(),
+                        label: "Person".into(),
+                        property: "b".into(),
+                    },
+                    RedoOp::CreateNode {
+                        id: 1,
+                        labels: std::sync::Arc::new(vec!["Person".into()]),
+                        properties: relate_core::PropertyMap::share(BTreeMap::from([
+                            ("a".into(), Value::Int(1)),
+                            ("keep".into(), Value::String("old".into())),
+                            ("drop_me".into(), Value::Bool(true)),
+                        ])),
+                    },
+                ],
+                1,
+            )
+            .unwrap();
+            g
+        };
+
+        let prop_ops = vec![
+            RedoOp::set_node_prop(1, "a".into(), Value::Int(2)),
+            RedoOp::set_node_prop(1, "a".into(), Value::String("two".into())),
+            RedoOp::set_node_prop(1, "b".into(), Value::Int(42)),
+            RedoOp::remove_node_prop(1, "drop_me".into()),
+            RedoOp::remove_node_prop(1, "never_existed".into()),
+            RedoOp::set_node_prop(1, "keep".into(), Value::Null),
+            RedoOp::set_node_prop(1, "c".into(), Value::Int(7)),
+        ];
+
+        let batched = seed();
+        batched.apply_redo(prop_ops.clone(), 2).unwrap();
+
+        let per_op = seed();
+        for (i, op) in prop_ops.into_iter().enumerate() {
+            per_op.apply_redo(vec![op], 2 + i as u64).unwrap();
+        }
+
+        let bn = batched.node(1).unwrap();
+        let pn = per_op.node(1).unwrap();
+        assert_eq!(bn.properties(), pn.properties());
+        assert_eq!(bn.labels(), pn.labels());
+        let person = vec!["Person".to_string()];
+        let lookup_a = BTreeMap::from([("a".to_string(), Value::String("two".into()))]);
+        let lookup_b = BTreeMap::from([("b".to_string(), Value::Int(42))]);
+        assert_eq!(
+            batched.lookup_nodes(&person, &lookup_a),
+            per_op.lookup_nodes(&person, &lookup_a),
+        );
+        assert_eq!(
+            batched.lookup_nodes(&person, &lookup_b),
+            per_op.lookup_nodes(&person, &lookup_b),
+        );
+        assert_eq!(batched.dirty_node_ids(), per_op.dirty_node_ids());
+        assert_eq!(batched.accounted_bytes(), per_op.accounted_bytes());
+        assert_eq!(
+            batched.stats.lock().unwrap().properties_set,
+            per_op.stats.lock().unwrap().properties_set,
+        );
+    }
+
+    #[test]
+    fn apply_redo_grouped_rel_prop_ops_match_per_op_state_and_charge() {
+        let seed = || {
+            let g = Graph::default();
+            g.apply_redo(
+                vec![
+                    RedoOp::CreateNode {
+                        id: 1,
+                        labels: std::sync::Arc::new(vec!["Person".into()]),
+                        properties: relate_core::PropertyMap::share(BTreeMap::new()),
+                    },
+                    RedoOp::CreateNode {
+                        id: 2,
+                        labels: std::sync::Arc::new(vec!["Person".into()]),
+                        properties: relate_core::PropertyMap::share(BTreeMap::new()),
+                    },
+                    RedoOp::CreateRel {
+                        id: 10,
+                        start: 1,
+                        end: 2,
+                        rel_type: "KNOWS".into(),
+                        properties: relate_core::PropertyMap::share(BTreeMap::from([
+                            ("weight".into(), Value::Int(1)),
+                            ("ts".into(), Value::Int(100)),
+                            ("drop_me".into(), Value::String("bye".into())),
+                        ])),
+                    },
+                ],
+                1,
+            )
+            .unwrap();
+            g
+        };
+
+        let prop_ops = vec![
+            RedoOp::set_rel_prop(10, "weight".into(), Value::Int(5)),
+            RedoOp::set_rel_prop(10, "ts".into(), Value::Int(200)),
+            RedoOp::remove_rel_prop(10, "drop_me".into()),
+            RedoOp::remove_rel_prop(10, "absent".into()),
+            RedoOp::set_rel_prop(10, "note".into(), Value::String("ok".into())),
+            RedoOp::set_rel_prop(10, "weight".into(), Value::Null),
+        ];
+
+        let batched = seed();
+        batched.apply_redo(prop_ops.clone(), 2).unwrap();
+
+        let per_op = seed();
+        for (i, op) in prop_ops.into_iter().enumerate() {
+            per_op.apply_redo(vec![op], 2 + i as u64).unwrap();
+        }
+
+        let br = batched.rel(10).unwrap();
+        let pr = per_op.rel(10).unwrap();
+        assert_eq!(br.properties(), pr.properties());
+        assert_eq!(batched.dirty_rel_ids(), per_op.dirty_rel_ids());
+        assert_eq!(batched.accounted_bytes(), per_op.accounted_bytes());
+        assert_eq!(
+            batched.stats.lock().unwrap().properties_set,
+            per_op.stats.lock().unwrap().properties_set,
+        );
+    }
+
+    #[test]
+    fn apply_redo_grouped_prop_ops_on_missing_entity_is_noop() {
+        let g = Graph::default();
+        g.apply_redo(
+            vec![
+                RedoOp::set_node_prop(99, "a".into(), Value::Int(1)),
+                RedoOp::set_node_prop(99, "b".into(), Value::Int(2)),
+                RedoOp::remove_node_prop(99, "a".into()),
+                RedoOp::set_rel_prop(88, "x".into(), Value::Int(3)),
+                RedoOp::remove_rel_prop(88, "x".into()),
+            ],
+            1,
+        )
+        .unwrap();
+        assert!(g.node(99).is_none());
+        assert!(g.rel(88).is_none());
     }
 }
