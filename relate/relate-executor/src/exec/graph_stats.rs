@@ -17,7 +17,7 @@ use relate_planner::{
 use crate::graph::{key_heavy_count, key_value_admitted, Graph};
 use crate::graph::{StringIndex, StringSeek};
 use crate::overlay::ExecGraph;
-use crate::pattern_walk::{leaf_seek, Seek};
+use crate::pattern_walk::{ids_seek_rows, leaf_seek, Seek};
 use crate::row::Row;
 
 /// A start's walked row estimate with the trust of the figure it was
@@ -411,6 +411,20 @@ impl relate_planner::PatternStats for GraphStats<'_> {
         let lid = self.id_of_label(label, *label_token)?;
         let kid = self.id_of_key(&property.0, property.1)?;
         self.graph.pattern_equality_rows_by_id(lid, kid, &value)
+    }
+
+    /// The ids seek's own count. The pure shape check runs once up front, so a
+    /// conjunct that compares no identity costs no view and the recognized
+    /// shape flows straight into the evaluator.
+    fn id_rows(&self, var: &SmallName, conjunct: &Expr) -> Option<u64> {
+        let recognized = relate_ir::identity_comparison(conjunct, var)?;
+        match self.row_ctx {
+            Some((graph, row)) => ids_seek_rows(recognized, graph, row, self.params),
+            None => {
+                let graph = ExecGraph::read(self.graph);
+                ids_seek_rows(recognized, &graph, &Row::new(), self.params)
+            }
+        }
     }
 
     /// ADR-0486: the range window's posting-length count, delegated to

@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use relate_core::{NodeId, Result, Value};
-use relate_ir::{BinaryOp, Expr};
+use relate_ir::{identity_comparison, identity_form, BinaryOp, Expr, IdentityForm};
 use relate_names::SmallName;
 
 use crate::eval::{eval_bound, named_call, orient};
@@ -717,6 +717,18 @@ impl IdConversion {
 /// The left-shape dispatch shared by the node and rel id seeks: a
 /// single-argument `id(var)` or `elementId(var)` call selects the id
 /// conversion — integer for `id()`, the engine's self-encoding element
+impl IdConversion {
+    /// Map an [`IdentityForm`] onto its [`IdConversion`] under the caller's
+    /// element-id parser (node or relationship namespace).
+    fn of(form: IdentityForm, parse_element_id: fn(&str) -> Option<i64>) -> Self {
+        match form {
+            IdentityForm::Entity => Self::NodeValue,
+            IdentityForm::Id => Self::Int,
+            IdentityForm::ElementId => Self::ElementId(parse_element_id),
+        }
+    }
+}
+
 /// id string for `elementId()` (`parse_element_id` picks the node or
 /// rel namespace). Any other left shape declines.
 pub(crate) fn id_fn_conversion(
@@ -724,39 +736,28 @@ pub(crate) fn id_fn_conversion(
     left: &Expr,
     parse_element_id: fn(&str) -> Option<i64>,
 ) -> Option<IdConversion> {
-    let (args, conversion) = if let Some(args) = named_call(left, "id", 1) {
-        (args, IdConversion::Int)
-    } else {
-        let args = named_call(left, "elementid", 1)?;
-        (args, IdConversion::ElementId(parse_element_id))
-    };
-    let Expr::Variable(v) = &args[0] else {
-        return None;
-    };
-    if v != var {
-        return None;
-    }
-    Some(conversion)
+    identity_form(left, var)
+        .filter(|form| *form != IdentityForm::Entity)
+        .map(|form| IdConversion::of(form, parse_element_id))
 }
 
-/// The comparison an ids-seek serves, narrowed from `BinaryOp` up
-/// front: `=` (the right side is the one id) or `IN` (the right side
-/// is the list of ids). The narrowing lets the recognizer's collect
-/// step match exhaustively — no dead arm re-splitting the op fact the
-/// front match already decided.
-enum IdsCmp {
-    /// `=`: the right side is the one id.
-    Eq,
-    /// `IN`: the right side is the list of ids.
-    In,
+/// How many nodes an already-recognized identity comparison names: the
+/// price of starting at `var`. The seek's own evaluator answers, so the
+/// price never names a seek the funnel would not run; `None` when the
+/// bound does not resolve yet.
+pub(crate) fn ids_seek_rows(
+    recognized: (IdentityForm, &Expr, BinaryOp),
+    graph: &ExecGraph<'_>,
+    row: &Row,
+    params: &BTreeMap<String, Value>,
+) -> Option<u64> {
+    ids_seek_recognized(recognized, graph, row, params).map(|ids| ids.len() as u64)
 }
 
-/// The ids recognizer: one seek whose id conversion is selected by the
-/// left shape — `id(n) =/IN …` (integer), `elementId(n) =/IN …` (the
-/// `4:rl-id:n<id>` string form), or the bare node variable
-/// (`n = node` / `n IN [nodes…]`, LABS-250, the node-value conversion).
-/// The shapes are disjoint, so at most one conversion applies per
-/// conjunct.
+/// The ids recognizer: the shape ([`identity_comparison`] — `id(n) =/IN …`
+/// (integer), `elementId(n) =/IN …` (the `4:rl-id:n<id>` string form), or
+/// the bare node variable `n = node` / `n IN [nodes…]`, LABS-250) with its
+/// bound evaluated and converted.
 fn ids_seek_expr(
     var: &SmallName,
     expr: &Expr,
@@ -764,33 +765,28 @@ fn ids_seek_expr(
     row: &Row,
     params: &BTreeMap<String, Value>,
 ) -> Option<Vec<NodeId>> {
-    let Expr::Binary { op, left, right } = expr else {
-        return None;
-    };
-    // One classification of `op`: every other op declines before paying
-    // an eval. The narrowed `cmp` keeps the collect step below
-    // exhaustive.
-    let cmp = match op {
-        BinaryOp::Eq => IdsCmp::Eq,
-        BinaryOp::In => IdsCmp::In,
-        _ => return None,
-    };
-    // The left-shape dispatch is pure: the bare node variable is the
-    // one special case (its node form, for `=` and `IN` alike —
-    // LABS-250); every other left goes to the canonical call-shape
-    // owner, which declines what it does not recognize. The op
-    // classification is read only by the collect step below.
-    let to_id = match left.as_ref() {
-        Expr::Variable(v) if v == var => IdConversion::NodeValue,
-        _ => id_fn_conversion(var, left, relate_core::parse_node_element_id)?,
-    };
+    ids_seek_recognized(identity_comparison(expr, var)?, graph, row, params)
+}
+
+fn ids_seek_recognized(
+    (form, bound, op): (IdentityForm, &Expr, BinaryOp),
+    graph: &ExecGraph<'_>,
+    row: &Row,
+    params: &BTreeMap<String, Value>,
+) -> Option<Vec<NodeId>> {
+    let to_id = IdConversion::of(form, relate_core::parse_node_element_id);
     // The id (or id list) evaluates on the entry row — the readiness
     // proof applies like every other bound side.
-    let val = eval_bound(right, graph, row, params)?;
-    match cmp {
-        IdsCmp::Eq => to_id.apply(&val).map(|id| vec![id]),
-        IdsCmp::In => in_list_ids(&val, &to_id),
+    let val = eval_bound(bound, graph, row, params)?;
+    if op == BinaryOp::In {
+        return in_list_ids(&val, &to_id);
     }
+    // Null equals nothing: the exact empty answer, as for a property
+    // equality (`range_seek_expr`), never a scan the residual empties.
+    if val.is_null() {
+        return Some(Vec::new());
+    }
+    to_id.apply(&val).map(|id| vec![id])
 }
 
 /// The `IN`-seek tail shared by every left shape (id()/elementId() and the
