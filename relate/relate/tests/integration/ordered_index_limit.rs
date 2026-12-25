@@ -791,3 +791,24 @@ fn a_string_facet_page_reads_one_node_per_key() {
         );
     }
 }
+
+#[test]
+fn range_seek_does_not_skip_an_earlier_failing_predicate() {
+    let mut c = common::fixtures::connection();
+    run(&mut c, "CREATE (:N {i:1}),(:N {i:2}),(:N {i:3})");
+    for indexed in [false, true] {
+        if indexed {
+            run(&mut c, "CREATE RANGE INDEX ix FOR (n:N) ON (n.i)");
+        }
+        for prefix in ["", "PROFILE "] {
+            let query = format!("{prefix}MATCH (n:N) WHERE 1/(n.i-2)>0 AND n.i>=3 RETURN n.i");
+            let err = c.query(&query).unwrap_err();
+            assert_eq!(
+                err.unlocated(),
+                &relate::Error::arithmetic(relate::ArithmeticFailure::DivisionByZero)
+            );
+            let guarded = format!("{prefix}MATCH (n:N) WHERE n.i>=3 AND 1/(n.i-2)>0 RETURN n.i");
+            assert_eq!(run(&mut c, &guarded).rows, vec![vec![int(3)]]);
+        }
+    }
+}

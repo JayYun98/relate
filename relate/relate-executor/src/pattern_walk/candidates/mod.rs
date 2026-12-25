@@ -193,7 +193,21 @@ fn ranked_seeks(
 ) -> Vec<Seek> {
     let mut seeks: Vec<Seek> = conjuncts
         .iter()
-        .filter_map(|c| leaf_seek(v, c, graph, row, params))
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let seek = leaf_seek(v, c, graph, row, params)?;
+            // A later range bound must not hide an earlier evaluation error
+            // just because a RANGE index was added.
+            if matches!(seek, Seek::Range(..))
+                && !seek.is_range_equality()
+                && !conjuncts[..i]
+                    .iter()
+                    .all(|prior| relate_ir::where_cannot_fail_over_vars(prior, &[v], params))
+            {
+                return None;
+            }
+            Some(seek)
+        })
         .collect();
     // The conjuncts' equalities also form one complete-key seek, which
     // ranks ahead of the single-property ones.
