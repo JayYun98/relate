@@ -237,7 +237,7 @@ struct QueryCompiler<'a, 'g> {
 impl<'a, 'g> QueryCompiler<'a, 'g> {
     fn compile_group(&mut self, group: &Group) -> Result<EvalGroup> {
         // An empty group admits no document, including when nested under OR.
-        if group.has_contradictory_terms() {
+        if group.has_contradictory_leaves() {
             return Ok(EvalGroup {
                 clauses: Vec::new(),
                 boost: group.boost,

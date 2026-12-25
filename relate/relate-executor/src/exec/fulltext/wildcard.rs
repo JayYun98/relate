@@ -13,7 +13,7 @@ use relate_core::{Error, Result};
 pub(super) const MAX_WILDCARD_PARTS: usize = 256;
 
 /// One element of a parsed pattern.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Part {
     Literal(char),
     /// `*`
@@ -22,7 +22,7 @@ enum Part {
     One,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(super) struct Pattern(Vec<Part>);
 
 impl Pattern {

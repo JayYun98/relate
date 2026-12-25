@@ -137,3 +137,29 @@ fn contradictory_exact_terms_discard_only_their_own_group() {
         }
     }
 }
+
+#[test]
+fn contradictory_phrases_and_wildcards_skip_only_matching_siblings() {
+    let mut c = store();
+    for spelling in SPELLINGS {
+        let (_, expected) = profiled(&mut c, "needle", spelling);
+        for query in [
+            "(com* AND NOT COM**) OR needle",
+            r#"(body:"common needle" AND NOT body:"COMMON needle"^2) OR needle"#,
+        ] {
+            let (facts, rows) = profiled(&mut c, query, spelling);
+            assert_eq!(facts.postings_read, 1, "{query}: {facts:?}");
+            assert_eq!(single_hit(&rows, query), single_hit(&expected, "needle"));
+        }
+        for query in [
+            "body:nee* AND NOT title:nee*",
+            "nee* AND NOT new*",
+            r#""common needle" AND NOT "needle common""#,
+            r#""common needle" AND NOT "common the needle""#,
+            "needle OR new* -new*",
+        ] {
+            let (_, rows) = profiled(&mut c, query, spelling);
+            assert_eq!(single_hit(&rows, query).0, DOCS, "{query}");
+        }
+    }
+}

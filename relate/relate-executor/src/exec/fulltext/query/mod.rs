@@ -42,7 +42,7 @@ pub(super) enum Occur {
 /// One analyzed term inside an exact phrase beside its position offset from
 /// the phrase's first kept term (`0` for the first, `1` for an adjacent
 /// next term, larger when the analyzer dropped stop words between them).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct PhraseTerm {
     pub(super) term: String,
     pub(super) offset: u32,
@@ -51,7 +51,7 @@ pub(super) struct PhraseTerm {
 /// A non-empty exact phrase: its first term beside the remaining terms in
 /// query order (always at least one follower when parsed from a multi-token
 /// quoted term), so downstream scheduling and scoring never index `[0]`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Phrase {
     pub(super) first: PhraseTerm,
     pub(super) rest: Vec<PhraseTerm>,
@@ -116,7 +116,7 @@ impl Phrase {
 }
 
 /// Which indexed terms a leaf clause matches.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) enum Target {
     /// Exactly this analyzed term.
     Term(String),
@@ -177,19 +177,20 @@ impl QueryClause {
     /// exact-term leaf (`Should`, [`Target::Term`]); `None` for every other
     /// clause.
     pub(super) fn exact_term(&self) -> Option<(&str, Option<&str>)> {
-        self.exact_term_for(Occur::Should)
+        match self.target_for(Occur::Should)? {
+            (Target::Term(term), property) => Some((term, property)),
+            _ => None,
+        }
     }
 
-    fn exact_term_for(&self, occur: Occur) -> Option<(&str, Option<&str>)> {
+    fn target_for(&self, occur: Occur) -> Option<(&Target, Option<&str>)> {
         if self.occur != occur {
             return None;
         }
         match &self.node {
-            Node::Leaf(Leaf {
-                property,
-                target: Target::Term(term),
-                ..
-            }) => Some((term, property.as_deref())),
+            Node::Leaf(leaf) if !matches!(leaf.target, Target::Fuzzy { .. }) => {
+                Some((&leaf.target, leaf.property.as_deref()))
+            }
             _ => None,
         }
     }
@@ -208,11 +209,11 @@ pub(super) struct Group {
 impl Group {
     /// Boosts affect scores, not membership. Only compare siblings after
     /// analysis and field inheritance, never terms across group boundaries.
-    pub(super) fn has_contradictory_terms(&self) -> bool {
+    pub(super) fn has_contradictory_leaves(&self) -> bool {
         let mut prohibited = self
             .clauses
             .iter()
-            .filter_map(|clause| clause.exact_term_for(Occur::MustNot))
+            .filter_map(|clause| clause.target_for(Occur::MustNot))
             .peekable();
         if prohibited.peek().is_none() {
             return false;
@@ -220,8 +221,8 @@ impl Group {
         let prohibited: std::collections::HashSet<_> = prohibited.collect();
         self.clauses
             .iter()
-            .filter_map(|clause| clause.exact_term_for(Occur::Must))
-            .any(|term| prohibited.contains(&term))
+            .filter_map(|clause| clause.target_for(Occur::Must))
+            .any(|key| prohibited.contains(&key))
     }
 
     /// Whether every leaf of the tree is an exact term (qualified or not):
