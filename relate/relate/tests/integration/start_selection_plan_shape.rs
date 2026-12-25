@@ -206,3 +206,21 @@ fn id_fn_named_path_anonymous_pivot_and_optional_match() {
     assert_eq!(res.rows, vec![vec![int(10)], vec![Value::Null]]);
     assert_within_scan_budget(&res, "OPTIONAL MATCH inline id WHERE");
 }
+
+#[test]
+fn declined_or_probe_does_not_hide_scan_reads() {
+    let mut c = common::fixtures::connection();
+    run(&mut c, "UNWIND range(1,64) AS i CREATE (:N {i:i})");
+    for (predicate, rows, reads) in [
+        ("true", 64, 64),
+        ("n.i=1 OR true", 64, 65),
+        ("true OR n.i=1", 64, 65),
+        ("n.i=1 OR n.i>2", 63, 65),
+        ("n.i=1 OR n.i=2", 2, 2),
+    ] {
+        let query = format!("PROFILE MATCH (n:N) WHERE {predicate} RETURN count(*) AS c");
+        let res = run(&mut c, &query);
+        assert_eq!(res.rows, vec![vec![int(rows)]], "{predicate}");
+        assert_eq!(tree_metric(plan(&res), |m| m.db_hits), reads, "{predicate}");
+    }
+}

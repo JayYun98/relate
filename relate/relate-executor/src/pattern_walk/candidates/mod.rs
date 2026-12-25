@@ -723,8 +723,16 @@ fn binding_arm_stream(
             return Ok(CandidateStream::LabelIdRange { lid, label, bounds });
         }
     }
-    // No seek served the variable: the scan policy answers it.
-    scan_stream(graph, np, Some((row, params)), cap, tail)
+    // A discarded OR arm may have charged its probe already. Account for
+    // the fallback independently; lazy streams charge as they are consumed.
+    let before_scan = crate::ctx::node_reads();
+    let stream = scan_stream(graph, np, Some((row, params)), cap, tail)?;
+    if let CandidateStream::Ids(ids) = &stream {
+        if crate::ctx::node_reads() == before_scan {
+            crate::ctx::count_node_reads(ids.len() as u64);
+        }
+    }
+    Ok(stream)
 }
 
 /// The point ask's arm ([`point_candidates_capped`]): the classification
