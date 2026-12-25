@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [features]
+hangul-bigrams = []
 # EXPERIMENTAL, default off (ADR-0703): the Vortex columnar property store
 # of ADR-0665 — the engine adapter (graph/vortex_store.rs) behind the
 # PropStore seam, with the Vortex dependency the adapter decodes through.

@@ -147,7 +147,7 @@ pub use declared::StringIndex;
 pub(crate) use declared::WalkOutcome;
 pub(crate) use declared::NEAREST_MAX_K;
 pub(crate) use declared::{
-    spatial_holds, trigram_count, Extremum, OrderedPostedWalk, OrderedWalkStart, SpatialSeek,
+    spatial_holds, text_posting_count, Extremum, OrderedPostedWalk, OrderedWalkStart, SpatialSeek,
     StringSeek,
 };
 use declared::{GramIndex, PointIndex, RangeIndex};

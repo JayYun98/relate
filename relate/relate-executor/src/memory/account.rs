@@ -63,7 +63,7 @@ fn classify_prop<'a>(
     key: &'a str,
     v: &ValueRef,
     indexable: &mut Vec<(&'a str, u64, u64)>,
-    strings: &mut Vec<(&'a str, u64, u64, u64)>,
+    strings: &mut Vec<(&'a str, u64)>,
     points: &mut Vec<(&'a str, u64)>,
 ) {
     let klen = key.len() as u64;
@@ -71,7 +71,7 @@ fn classify_prop<'a>(
         indexable.push((key, klen, bytes));
     }
     match v {
-        ValueRef::Str(s) => strings.push((key, klen, s.len() as u64, s.chars().count() as u64)),
+        ValueRef::Str(s) => strings.push((key, crate::graph::text_posting_count(s))),
         ValueRef::Json(_) | ValueRef::Borrowed(_) if v.is_point() => points.push((key, klen)),
         _ => {}
     }
@@ -163,7 +163,7 @@ pub fn live_rel_account_live(r: &LiveRel) -> u64 {
 
 /// Single accounting core behind [`live_node_account`] and
 /// [`live_node_account_live`]. `indexable` is `(key, key_len, group_key_bytes)`
-/// per property-indexed property; `strings` is `(key, key_len, byte_len, char_len)`;
+/// per property-indexed property; `strings` is `(key, posting_count)`;
 /// `points` is `(key, key_len)`. A RANGE index charges one posting per
 /// indexable value (the group-key term below). TEXT, POINT, and that
 /// RANGE term are charged only when `charge` names that `(label, key)`.
@@ -173,7 +173,7 @@ fn node_account(
     labels: &[&str],
     record_len: u64,
     indexable: &[(&str, u64, u64)],
-    strings: &[(&str, u64, u64, u64)],
+    strings: &[(&str, u64)],
     points: &[(&str, u64)],
     charge: &IndexCharge,
 ) -> u64 {
@@ -195,11 +195,11 @@ fn node_account(
                 cost += OVERHEAD_MAP_ENTRY + llen + klen + gk + OVERHEAD_POSTING;
             }
         }
-        for (k, _klen, _byte_len, char_len) in strings {
+        for (k, posting_count) in strings {
             if IndexCharge::charges(&charge.text, l, k) {
-                // One posting id per width-3 window (ADR-0207). The source
+                // One posting id per indexed window (ADR-0207). The source
                 // string is the property already counted in `record_len`.
-                cost += crate::graph::trigram_count(*char_len) * OVERHEAD_POSTING;
+                cost += posting_count * OVERHEAD_POSTING;
             }
         }
         for (k, klen) in points {
@@ -667,11 +667,7 @@ mod tests {
             with_grams > plain,
             "a text index charges gram bytes; an unindexed string does not"
         );
-        let char_len = 10u64;
-        assert_eq!(
-            with_grams - plain,
-            crate::graph::trigram_count(char_len) * OVERHEAD_POSTING
-        );
+        assert_eq!(with_grams - plain, 8 * OVERHEAD_POSTING);
     }
 
     #[test]

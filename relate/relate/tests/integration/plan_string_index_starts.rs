@@ -163,3 +163,41 @@ fn a_named_start_keeps_its_morsel_and_batch_facts() {
     );
     assert_eq!(result.rows, vec![vec![Value::Int(11)]]);
 }
+
+#[test]
+fn hangul_bigrams_preserve_short_and_interior_matches_across_edits() {
+    let mut conn = connection();
+    run(
+        &mut conn,
+        "CREATE (:P {name: '서울'}), (:P {name: '앞서울뒤'}), (:P {name: '부산시'})",
+    );
+    run(&mut conn, "CREATE TEXT INDEX FOR (n:P) ON (n.name)");
+    run(&mut conn, "CALL db.awaitIndexes()");
+    let enabled = cfg!(feature = "hangul-bigrams");
+    for (predicate, operator, hits) in [
+        ("CONTAINS '서울'", CONTAINS, 2),
+        ("CONTAINS '강남'", CONTAINS, 0),
+        ("STARTS WITH '서울'", SEEK, 1),
+        ("ENDS WITH '서울'", ENDS_WITH, 1),
+    ] {
+        let result = run(
+            &mut conn,
+            &format!("PROFILE MATCH (n:P) WHERE n.name {predicate} RETURN count(n) AS c"),
+        );
+        let expected = if enabled { operator } else { SCAN };
+        assert!(
+            find_node(plan(&result), expected).is_some(),
+            "{predicate}: {:?}",
+            plan(&result)
+        );
+        assert_eq!(result.rows, vec![vec![Value::Int(hits)]], "{predicate}");
+    }
+    run(&mut conn, "MATCH (n:P {name: '서울'}) SET n.name = '부산'");
+    let result = run_with_params(
+        &mut conn,
+        "PROFILE MATCH (n:P) WHERE n.name CONTAINS $needle RETURN n.name",
+        BTreeMap::from([("needle".to_string(), Value::String("서울".into()))]),
+    );
+    assert!(find_node(plan(&result), if enabled { CONTAINS } else { SCAN }).is_some());
+    assert_eq!(result.rows, vec![vec![Value::String("앞서울뒤".into())]]);
+}

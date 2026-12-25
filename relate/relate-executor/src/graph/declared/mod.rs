@@ -37,7 +37,7 @@ pub(crate) use point::NEAREST_MAX_K;
 /// (the R-tree vs. grid comparison of record lives there).
 #[cfg(test)]
 pub(super) use point::{point_insert, spatial_ids};
-pub(crate) use text::trigram_count;
+pub(crate) use text::text_posting_count;
 pub(super) use text::GramIndex;
 
 /// The read counters of every declared index, by kind, held across a rebuild

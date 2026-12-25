@@ -12,6 +12,7 @@ readme = "README.md"
 workspace = true
 
 [features]
+hangul-bigrams = ["relate-executor/hangul-bigrams"]
 default = ["parquet"]
 # Parquet snapshot codec (ADR-0105).
 parquet = ["relate-storage/parquet"]

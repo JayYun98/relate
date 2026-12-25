@@ -1,6 +1,6 @@
 //! TEXT index postings (ADR-0207).
 //!
-//! A string of `C` characters posts its `C - 2` raw width-3 windows and
+//! By default a string of `C` characters posts `C - 2` raw width-3 windows and
 //! nothing shorter. Each window is a packed `u64`. The node keeps the
 //! source `Arc<str>` (shared with the property) so a later removal
 //! recomputes those keys instead of storing a second copy of every gram.
@@ -169,7 +169,7 @@ pub(super) fn gram_remove_node(st: &mut GramIndex, id: NodeId) {
     };
     let mut keys = Vec::new();
     for source in &sources {
-        keys.extend(trigrams(source));
+        keys.extend(posting_keys(source));
     }
     keys.sort_unstable();
     keys.dedup();
@@ -179,7 +179,7 @@ pub(super) fn gram_remove_node(st: &mut GramIndex, id: NodeId) {
 }
 
 pub(super) fn gram_insert(st: &mut GramIndex, s: &Arc<str>, id: NodeId) {
-    let keys = trigrams(s);
+    let keys = posting_keys(s);
     if keys.is_empty() {
         return;
     }
@@ -210,35 +210,53 @@ fn unpack_trigram(key: u64) -> (char, char, char) {
     (a, b, c)
 }
 
-fn trigrams(s: &str) -> Vec<u64> {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() < 3 {
-        return Vec::new();
-    }
+fn hangul_bigrams_enabled() -> bool {
+    cfg!(feature = "hangul-bigrams")
+}
+
+fn hangul_bigram(a: char, b: char) -> Option<u64> {
+    let syllable = |c| ('가'..='힣').contains(&c);
+    (syllable(a) && syllable(b)).then_some((1 << 63) | ((a as u64) << 21) | b as u64)
+}
+
+fn hangul_bigrams(s: &str) -> impl Iterator<Item = u64> + '_ {
+    s.chars()
+        .zip(s.chars().skip(1))
+        .filter_map(|(a, b)| hangul_bigram(a, b))
+}
+
+fn trigrams(chars: &[char]) -> Vec<u64> {
     chars
         .windows(3)
         .map(|w| pack_trigram(w[0], w[1], w[2]))
         .collect()
 }
 
-/// How many trigram postings a string of `char_len` characters contributes.
-/// Strings shorter than 3 characters post nothing.
-pub(crate) fn trigram_count(char_len: u64) -> u64 {
-    char_len.saturating_sub(2)
+fn posting_keys(s: &str) -> Vec<u64> {
+    let mut keys = trigrams(&s.chars().collect::<Vec<_>>());
+    if hangul_bigrams_enabled() {
+        keys.extend(hangul_bigrams(s));
+    }
+    keys
 }
 
-/// Width-3 windows of `needle`, or `None` when the needle is too short to
-/// seek. The caller scans in that case. Duplicate windows are dropped so
-/// the intersection probes each key once.
+pub(crate) fn text_posting_count(s: &str) -> u64 {
+    let count = s.chars().count().saturating_sub(2) as u64;
+    if hangul_bigrams_enabled() {
+        count + hangul_bigrams(s).count() as u64
+    } else {
+        count
+    }
+}
+
+/// Duplicate windows are dropped so the intersection probes each key once.
 pub(super) fn query_grams(needle: &str) -> Option<Vec<u64>> {
     let chars: Vec<char> = needle.chars().collect();
-    if chars.len() < 3 {
-        return None;
-    }
-    let mut grams: Vec<u64> = chars
-        .windows(3)
-        .map(|w| pack_trigram(w[0], w[1], w[2]))
-        .collect();
+    let mut grams = match chars.as_slice() {
+        [a, b] if hangul_bigrams_enabled() => return Some(vec![hangul_bigram(*a, *b)?]),
+        [_, _, _, ..] => trigrams(&chars),
+        _ => return None,
+    };
     grams.sort_unstable();
     grams.dedup();
     Some(grams)
@@ -373,7 +391,37 @@ mod tests {
     }
 
     #[test]
-    fn query_shorter_than_three_declines() {
+    fn hangul_bigrams_cover_short_values_and_edits_when_enabled() {
+        assert!(query_grams("서").is_none());
+        assert!(query_grams("서a").is_none());
+        let mut st = GramIndex::default();
+        gram_insert(&mut st, &Arc::from("서울"), 1);
+        gram_insert(&mut st, &Arc::from("a서울서울b"), 2);
+        gram_insert(&mut st, &Arc::from("부산시"), 3);
+        st.seal();
+        if !hangul_bigrams_enabled() {
+            assert!(query_grams("서울").is_none());
+            assert_eq!(text_posting_count("서울"), 0);
+            return;
+        }
+        let keys = query_grams("서울").unwrap();
+        assert_eq!(intersect_grams(&st, &keys), HashSet::from([1, 2]));
+        assert!(intersect_grams(&st, &query_grams("강남").unwrap()).is_empty());
+        assert_eq!(text_posting_count("서울"), 1);
+        assert_eq!(text_posting_count("a서울서울b"), 7);
+        gram_remove_node(&mut st, 1);
+        gram_remove_node(&mut st, 2);
+        gram_remove_node(&mut st, 3);
+        gram_insert(&mut st, &Arc::from("서울시"), 3);
+        assert_eq!(intersect_grams(&st, &keys), HashSet::from([3]));
+        assert_eq!(
+            query_grams("서울시").unwrap(),
+            [pack_trigram('서', '울', '시')]
+        );
+    }
+
+    #[test]
+    fn short_ascii_queries_decline() {
         assert!(query_grams("").is_none());
         assert!(query_grams("a").is_none());
         assert!(query_grams("ab").is_none());
@@ -381,8 +429,8 @@ mod tests {
             query_grams("abc").unwrap(),
             vec![pack_trigram('a', 'b', 'c')]
         );
-        assert_eq!(trigram_count(0), 0);
-        assert_eq!(trigram_count(2), 0);
-        assert_eq!(trigram_count(10), 8);
+        assert_eq!(text_posting_count(""), 0);
+        assert_eq!(text_posting_count("ab"), 0);
+        assert_eq!(text_posting_count("abcdefghij"), 8);
     }
 }
