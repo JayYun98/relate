@@ -206,3 +206,33 @@ fn id_fn_named_path_anonymous_pivot_and_optional_match() {
     assert_eq!(res.rows, vec![vec![int(10)], vec![Value::Null]]);
     assert_within_scan_budget(&res, "OPTIONAL MATCH inline id WHERE");
 }
+
+#[test]
+fn singleton_property_in_starts_at_the_indexed_endpoint() {
+    let mut c = graph();
+    let params = BTreeMap::from([
+        ("key".to_string(), int(20)),
+        ("keys".to_string(), Value::List(vec![int(20)].into())),
+    ]);
+    let ret = "RETURN n.id AS id ORDER BY id";
+    for query in [
+        format!("MATCH (n:Near)-[:R]->(f:Far) WHERE f.id IN [20] {ret}"),
+        format!("MATCH (f:Far)<-[:R]-(n:Near) WHERE f.id IN [$key] {ret}"),
+        format!("MATCH (n:Near)-[:R]->(f:Far WHERE f.id IN [20]) {ret}"),
+        format!("MATCH (n:Near)-[:R]->(f:Far) WHERE f.id IN $keys {ret}"),
+    ] {
+        assert_starts_at_the_known_node(&mut c, &params, &query, &[10]);
+    }
+
+    let query = format!("MATCH (n:Near)-[:R]->(f:Far) WHERE f.id IN $keys {ret}");
+    for (keys, want) in [
+        (vec![int(20)], vec![vec![int(10)]]),
+        (vec![Value::Null, int(20), int(20)], vec![vec![int(10)]]),
+        (vec![int(20), int(41)], vec![vec![int(10)], vec![int(20)]]),
+        (vec![Value::Null], vec![]),
+        (vec![], vec![]),
+    ] {
+        let params = BTreeMap::from([("keys".to_string(), Value::List(keys.into()))]);
+        assert_eq!(c.query_with_params(&query, params).unwrap().rows, want);
+    }
+}

@@ -3,6 +3,7 @@
 //! sentinels, and the seek picks the plan tree narrates from the same
 //! derivation.
 
+use relate_core::Value;
 use relate_ir::{orient, pattern_prop_key, var_prop_token, BinaryOp, Clause, Expr, NodePattern};
 use relate_names::{LabelId, NamedToken, PropKeyId, SmallName, Token};
 
@@ -193,17 +194,18 @@ pub fn endpoint_estimate<'a>(
     if let Some(rows) = id_hits(node, where_conjuncts.clone(), stats) {
         return Estimate::Measured(u128::from(rows));
     }
-    // The conjunct view feeds the three where-clause levels (the seek
-    // pick's window arm, CONTAINS, the default selectivity table); it is
+    // The conjunct view feeds the where-clause levels (the seek pick's
+    // window arm, singleton IN, CONTAINS, the default selectivity table); it is
     // cloned for all but the last, never collected — this runs once per (pattern, row) in the
     // executor's cheapest-start loop, which stays allocation-free
     // (LABS-351, stellar F-3-1).
     // The equality-before-window ordering is `best_seek`'s, not this
     // chain's (stellar round 2): the first measured level prices the
     // one pick — the same derivation the plan tree's seek narration
-    // matches — then CONTAINS, then label rows.
+    // matches — then singleton IN, CONTAINS, and label rows.
     best_priced_seek(node, where_conjuncts.clone(), stats)
         .map(|priced| pick_estimate(&priced))
+        .or_else(|| singleton_in_hits(node, where_conjuncts.clone(), stats))
         .or_else(|| contains_hits(node, where_conjuncts.clone(), stats))
         .or_else(|| label_rung(node, where_conjuncts, stats))
         .unwrap_or_else(|| Estimate::Rank(unmeasured_rows(node)))
@@ -222,6 +224,60 @@ fn id_hits<'a>(
         .into_iter()
         .filter_map(|expr| stats.id_rows(var, expr))
         .min()
+}
+
+fn singleton_in_hits<'a>(
+    node: &NodePattern,
+    conjuncts: impl Iterator<Item = &'a Expr>,
+    stats: &dyn PatternStats,
+) -> Option<Estimate> {
+    let var = node
+        .variable
+        .as_ref()
+        .filter(|_| !node.force_scan && !node.labels.is_empty())?;
+    let rows = conjuncts
+        .filter_map(|expr| {
+            let Expr::Binary {
+                op: BinaryOp::In,
+                left,
+                right,
+            } = expr
+            else {
+                return None;
+            };
+            let key = key_named(left, var)?;
+            let value = match right.as_ref() {
+                Expr::List(items) => match items.as_slice() {
+                    [item] if item.is_seek_const() => stats.bound_value(item)?,
+                    _ => return None,
+                },
+                Expr::Parameter(_) | Expr::RuntimeValue(_) => {
+                    let Value::List(items) = stats.bound_value(right)? else {
+                        return None;
+                    };
+                    let [item] = items.as_slice() else {
+                        return None;
+                    };
+                    item.clone()
+                }
+                _ => return None,
+            };
+            if !matches!(
+                value,
+                Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::String(_)
+            ) {
+                return None;
+            }
+            let bound = Expr::RuntimeValue(value);
+            min_over_labels(
+                node,
+                |label| stats.equality_rows(label, &key, &bound),
+                |rows| *rows,
+            )
+        })
+        .min()?;
+    let scan_rows = crossover_scan_rows(node.labels.iter(), |label| stats.label_rows(label));
+    (!range_seek_gated(rows, scan_rows)).then_some(Estimate::Measured(u128::from(rows)))
 }
 
 /// A pick's estimate: the index's own count is a measurement; a complete
