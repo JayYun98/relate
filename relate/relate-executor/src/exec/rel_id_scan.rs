@@ -3,7 +3,8 @@
 //! Serves single-hop classic patterns `(a)-[r[:T]]->(b)` (and incoming /
 //! undirected spellings) inside the walker (`exec/expand.rs`) directly from
 //! the relationship `IdVec` in ascending or descending `RelId` order when
-//! either:
+//! one of these applies:
+//! - a single `min(id(r))` or `max(id(r))` needs only the first matching id,
 //! - an `OrderBasis::Id` window orders by `id(r) [ASC|DESC]` (stopping as soon
 //!   as the window saturates, with an O(1) exactness-window `SKIP` jump when
 //!   unfiltered and dense), or
@@ -15,11 +16,13 @@ use std::ops::ControlFlow;
 
 use relate_core::{Result, Value};
 use relate_ir::{
-    where_cannot_fail_over_vars, Direction, Expr, NodePattern, PathPattern, RelPattern,
+    classify_aggregate, id_call_variable, where_cannot_fail_over_vars, AggregateKind, Clause,
+    Direction, Expr, NodePattern, PathPattern, RelPattern,
 };
 use relate_names::{RelTypeId, SmallName};
 
 use crate::ctx::ExecCtx;
+use crate::eval::unary_plain_call;
 use crate::graph::{Extremum, NodeScanRange};
 use crate::overlay::ExecGraph;
 use crate::pattern_walk::{
@@ -34,10 +37,50 @@ use super::pattern_policies::RowFold;
 use super::profiling::count_hop_expands;
 use super::pushdown::{flatten_and_owned, ready_conjuncts, Residual};
 use super::rider::BindingSink;
+use super::shortcut_common::{match_return_pattern, node_vars_unique};
 
 /// Bounded chunk size for streaming relationship-id scans (keeps `LIMIT 10`
 /// reads to a tiny fixed slice instead of scanning a 1k block).
 const REL_ID_SCAN_CHUNK: usize = 64;
+
+pub(super) fn extremum_order(clauses: &[Clause]) -> Option<(&SmallName, Extremum)> {
+    let path = match_return_pattern(clauses)?;
+    let Clause::Return {
+        distinct: false,
+        group_by: None,
+        items,
+        order,
+        skip: None,
+        limit: None,
+    } = &clauses[1]
+    else {
+        return None;
+    };
+    let ([item], [], [left, right], [rel]) = (
+        items.as_slice(),
+        order.as_slice(),
+        path.nodes.as_slice(),
+        path.rels.as_slice(),
+    ) else {
+        return None;
+    };
+    let (name, arg) = unary_plain_call(&item.expr)?;
+    let direction = match name.with_str(classify_aggregate)? {
+        AggregateKind::Min => Extremum::Min,
+        AggregateKind::Max => Extremum::Max,
+        _ => return None,
+    };
+    let var = id_call_variable(arg)?;
+    (rel.variable.as_ref() == Some(var)
+        && rel.is_plain_one_hop()
+        && rel.types.len() <= 1
+        && rel.direction != Direction::Both
+        && left.is_unconstrained()
+        && right.is_unconstrained()
+        && node_vars_unique(path)
+        && !path.has_path_name())
+    .then_some((var, direction))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RelIdScanMode {

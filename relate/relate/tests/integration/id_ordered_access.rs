@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use crate::common;
 
-use common::plan::{plan, tree_metric};
+use common::plan::{plan, rung, served, tree_metric};
 use common::rows::{run, run_with_params};
 use relate::{Connection, Database, QueryResult, Value};
 
@@ -292,6 +292,96 @@ fn relationship_id_order_and_range_scan_are_exact_and_size_independent() {
         "MATCH (c), (a)-[r]->(b) WHERE c.v < 2 RETURN id(r), c.v ORDER BY id(r) ASC SKIP 2 LIMIT 3",
     );
     assert_eq!(col_ints(&r_multi_order, 0), vec![1, 1, 2]);
+}
+
+#[test]
+fn relationship_id_extrema_stop_at_the_first_visible_match() {
+    let (_db, mut c) = build_chain_db(258);
+    run(
+        &mut c,
+        "CREATE ()-[:RARE]->(), ()-[:OTHER]->(), ()-[:RARE]->(), ()-[:OTHER]->()",
+    );
+    run(
+        &mut c,
+        "MATCH ()-[r]->() WHERE id(r) IN [0, 256, 260] DELETE r",
+    );
+
+    for (pattern, min, max) in [
+        ("()-[r]->()", 1, 259),
+        ("()-[r:KNOWS]->()", 1, 255),
+        ("(a)<-[r:RARE]-(b)", 257, 259),
+    ] {
+        for (agg, expected) in [("min", min), ("max", max)] {
+            let query = format!("PROFILE MATCH {pattern} RETURN {agg}(id(r)) AS x");
+            let result = run(&mut c, &query);
+            assert_eq!(result.rows, vec![vec![Value::Int(expected)]], "{query}");
+            assert_eq!(
+                served(plan(&result)).and_then(rung),
+                Some(relate::KernelRung::Walker),
+                "{query}"
+            );
+            assert_eq!(profile_db_hits(&result), 1, "{query}: {:#?}", plan(&result));
+            let full = run(
+                &mut c,
+                &format!("MATCH {pattern} RETURN {agg}(id(r) + 0) AS x"),
+            );
+            assert_eq!(result.rows, full.rows, "{query}");
+        }
+    }
+}
+
+#[test]
+fn relationship_id_extrema_preserve_empty_and_transaction_visibility() {
+    let db = Database::open(":memory:").unwrap();
+    let mut c = db.connect().unwrap();
+    let check = |c: &mut Connection, lo, hi| {
+        for (agg, expected) in [("min", lo), ("max", hi)] {
+            let q = format!("MATCH ()-[r:R]->() RETURN {agg}(id(r)) AS x");
+            assert_eq!(run(c, &q).rows, vec![vec![expected]], "{q}");
+        }
+    };
+    check(&mut c, Value::Null, Value::Null);
+    assert_eq!(
+        run(&mut c, "MATCH ()-[r]->() RETURN max(id(r))").rows,
+        vec![vec![Value::Null]]
+    );
+    run(&mut c, "CREATE ()-[:OTHER]->()");
+    check(&mut c, Value::Null, Value::Null);
+    run(&mut c, "CREATE ()-[:R]->(), ()-[:R]->()");
+    c.begin().unwrap();
+    run(&mut c, "MATCH ()-[r:R]->() WHERE id(r) = 1 DELETE r");
+    run(&mut c, "CREATE ()-[:R]->()");
+    check(&mut c, Value::Int(2), Value::Int(3));
+    c.rollback().unwrap();
+    check(&mut c, Value::Int(1), Value::Int(2));
+    run(&mut c, "MATCH ()-[r:R]->() DELETE r");
+    check(&mut c, Value::Null, Value::Null);
+}
+
+#[test]
+fn relationship_id_extrema_respect_other_match_and_aggregate_constraints() {
+    let (_db, mut c) = build_chain_db(8);
+    for (q, expected) in [
+        (
+            "MATCH ()-[r:KNOWS]->() WHERE r.w < 4 RETURN max(id(r))",
+            Value::Int(3),
+        ),
+        ("MATCH ()-[r {w: 4}]->() RETURN min(id(r))", Value::Int(4)),
+        ("MATCH ()-[r]-() RETURN max(id(r))", Value::Int(6)),
+        ("MATCH (a {v: 3})-[r]-(b) RETURN min(id(r))", Value::Int(2)),
+        ("MATCH (a)-[r]->(a) RETURN max(id(r))", Value::Null),
+        ("MATCH (a)-[r]->(b) RETURN max(id(b))", Value::Int(7)),
+    ] {
+        assert_eq!(run(&mut c, q).rows, vec![vec![expected]], "{q}");
+    }
+    let both = run(
+        &mut c,
+        "MATCH ()-[r]->() RETURN min(id(r)), max(id(r)), count(*)",
+    );
+    assert_eq!(
+        both.rows,
+        vec![vec![Value::Int(0), Value::Int(6), Value::Int(7)]]
+    );
 }
 
 #[test]

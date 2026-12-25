@@ -551,7 +551,10 @@ pub(crate) fn open_match_consumer<'a>(
             )
         },
     )? {
-        BarrierProbe::Fold(fold) => Ok(Some(MatchConsumer::Fold(fold))),
+        BarrierProbe::Fold(mut fold) => {
+            fold.rel_id_extremum = super::rel_id_scan::extremum_order(clauses);
+            Ok(Some(MatchConsumer::Fold(fold)))
+        }
         BarrierProbe::Sink(sink) => Ok(Some(MatchConsumer::Sink(sink))),
         BarrierProbe::Middle(chain) => Ok(Some(MatchConsumer::Chain(chain))),
         BarrierProbe::Declined(_) => Ok(None),
