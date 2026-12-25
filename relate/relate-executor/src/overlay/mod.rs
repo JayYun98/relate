@@ -130,6 +130,9 @@ pub struct ExecGraph<'a> {
     /// and the compact records answer as before. A cell like its
     /// neighbours: single-threaded executor access.
     serving_store: std::cell::OnceCell<Option<std::sync::Arc<dyn crate::graph::PropStore>>>,
+    /// The statement's query thread count ([`Self::query_threads`]), resolved
+    /// by the first parallel gate that asks.
+    query_threads: std::cell::OnceCell<usize>,
     /// ADR-0948: store-wide live transaction registry for SHOW/TERMINATE TRANSACTIONS.
     tx_registry: Option<&'a dyn relate_engine_api::TransactionRegistry>,
 }
@@ -354,6 +357,7 @@ impl<'a> ExecGraph<'a> {
             spelled: SpelledNames::default(),
             active_values: ActiveValueStack::default(),
             serving_store: std::cell::OnceCell::new(),
+            query_threads: std::cell::OnceCell::new(),
             tx_registry: None,
         }
     }
@@ -362,6 +366,18 @@ impl<'a> ExecGraph<'a> {
     /// (ADR-0116 §1). Used for namespace-qualified element ids (§7).
     pub(crate) fn namespace(&self) -> Namespace {
         self.base.namespace()
+    }
+
+    /// The query thread count this statement runs under
+    /// ([`relate_core::resolve_query_threads`]), resolved once per view. The
+    /// parallel gates ask on every clause run, so an expression subquery asks
+    /// per outer row, and on Linux each resolution opens and reads the cgroup
+    /// CPU quota files. Holding it for the statement, not the process, keeps
+    /// a limit changed at run time visible to the next statement.
+    pub(crate) fn query_threads(&self) -> usize {
+        *self
+            .query_threads
+            .get_or_init(relate_core::resolve_query_threads)
     }
 
     /// Attach a cooperative cancellation flag to this view (ADR-0111).
