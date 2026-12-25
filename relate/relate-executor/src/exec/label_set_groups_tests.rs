@@ -1,14 +1,11 @@
-//! ADR-0589: the grouped label aggregates' answer from the label-set
-//! counts — every recognized shape equals the scan's answer across the
-//! write paths that move label sets (create, delete, label add and
-//! remove, abort), the views that must decline do, and concurrent readers
-//! never see a torn state.
+//! Compare grouped label and relationship type statistics with the scan
+//! across mutations, snapshots and shapes that must decline.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use super::label_set_groups::label_set_groups_result;
+use super::label_set_groups::population_groups_result;
 use super::scope::Scope;
 use super::test_support::{
     clauses_of, commit_scratch, exec_autocommit, exec_cypher, exec_cypher_on, exec_write,
@@ -20,11 +17,11 @@ use crate::graph::Graph;
 use crate::overlay::ExecGraph;
 use relate_core::Value;
 
-/// The label-set answer, or `None` when the statement declines to the scan.
+/// The grouped statistics answer, or `None` when the statement declines to the scan.
 fn census_answer(view: &ExecGraph<'_>, cypher: &str) -> Option<Vec<Vec<Value>>> {
     let params = BTreeMap::new();
     let ctx = ExecCtx::new(view, &params);
-    label_set_groups_result(ctx, &clauses_of(cypher), Scope::None)
+    population_groups_result(ctx, &clauses_of(cypher), Scope::None)
         .unwrap()
         .map(|result| result.rows)
 }
@@ -76,6 +73,101 @@ fn assert_matches_scan(g: &Graph, when: &str) {
         let got = census_answer(&view, q)
             .unwrap_or_else(|| panic!("{when}: the label sets must answer: {q}"));
         assert_eq!(sorted(got), sorted(scan_answer(&view, q)), "{when}: {q}");
+    }
+}
+
+const TYPE_COUNTS: &str = "MATCH ()-[r]->() RETURN type(r) AS t, count(*) AS c ORDER BY t";
+
+#[test]
+fn directed_type_counts_match_the_scan_for_loops_parallel_edges_and_pages() {
+    let g = Graph::default();
+    assert!(census_answer(&ExecGraph::read(&g), TYPE_COUNTS)
+        .unwrap()
+        .is_empty());
+    exec_autocommit(
+        &g,
+        "CREATE (a)-[:S]->(b), (b)-[:R]->(a), (b)-[:R]->(a), (a)-[:R]->(a)",
+    )
+    .unwrap();
+    let view = ExecGraph::read(&g);
+    let expected = vec![
+        vec![Value::String("R".into()), Value::Int(3)],
+        vec![Value::String("S".into()), Value::Int(1)],
+    ];
+    assert_eq!(census_answer(&view, TYPE_COUNTS).unwrap(), expected);
+    for q in [
+        TYPE_COUNTS,
+        "MATCH ()<-[r]-() RETURN count(*) AS n, type(r) AS k ORDER BY n DESC, k SKIP 1 LIMIT 1",
+        "MATCH ()-[r]->() RETURN type(r), count(*) ORDER BY type(r) DESC",
+    ] {
+        let scan = q.replacen(" RETURN", " WITH r RETURN", 1);
+        assert!(census_answer(&view, &scan).is_none());
+        let oracle = exec_cypher_on(&view, &scan);
+        assert_eq!(census_answer(&view, q).unwrap(), oracle.rows, "{q}");
+        let result = exec_cypher_on(&view, q);
+        assert_eq!(result.columns, oracle.columns, "{q}");
+        assert_eq!(result.rows, oracle.rows, "{q}");
+    }
+    let undirected = TYPE_COUNTS.replace("->", "-");
+    assert!(census_answer(&view, &undirected).is_none());
+    assert_eq!(
+        exec_cypher_on(&view, &undirected).rows,
+        vec![
+            vec![Value::String("R".into()), Value::Int(5)],
+            vec![Value::String("S".into()), Value::Int(2)],
+        ]
+    );
+}
+
+#[test]
+fn type_counts_decline_dirty_and_old_views_and_drop_drained_types() {
+    let g = Graph::default();
+    exec_autocommit(&g, "CREATE ()-[:Old]->()").unwrap();
+    let before = g.commit_ts();
+    let scratch = write_scratch(&g);
+    exec_write(&g, &scratch, "CREATE ()-[:Fresh]->()").unwrap();
+    let dirty = ExecGraph::write(&g, &scratch);
+    assert!(census_answer(&dirty, TYPE_COUNTS).is_none());
+    let fresh = vec![vec![Value::String("Fresh".into()), Value::Int(1)]];
+    let mut both = fresh.clone();
+    both.push(vec![Value::String("Old".into()), Value::Int(1)]);
+    assert_eq!(exec_cypher_on(&dirty, TYPE_COUNTS).rows, both);
+    commit_scratch(&g, scratch);
+    let old = ExecGraph::read_at(&g, before);
+    assert!(census_answer(&old, TYPE_COUNTS).is_none());
+    assert_eq!(
+        exec_cypher_on(&old, TYPE_COUNTS).rows,
+        vec![vec![Value::String("Old".into()), Value::Int(1)]]
+    );
+    exec_autocommit(&g, "MATCH ()-[r:Old]->() DELETE r").unwrap();
+    assert_eq!(
+        census_answer(&ExecGraph::read(&g), TYPE_COUNTS).unwrap(),
+        fresh
+    );
+}
+
+#[test]
+fn type_counts_decline_restricted_populations_and_other_projections() {
+    let g = Graph::default();
+    let view = ExecGraph::read(&g);
+    for q in [
+        "OPTIONAL MATCH ()-[r]->() RETURN type(r), count(*)",
+        "MATCH (a)-[r]->(a) RETURN type(r), count(*)",
+        "MATCH (:A)-[r]->() RETURN type(r), count(*)",
+        "MATCH ()-[r:R]->() RETURN type(r), count(*)",
+        "MATCH ()-[r*1..2]->() RETURN type(head(r)), count(*)",
+        "MATCH p = ()-[r]->() RETURN type(r), count(*)",
+        "MATCH ()-[r {p:1}]->() RETURN type(r), count(*)",
+        "MATCH ()-[r]->() WHERE r.p = 1 RETURN type(r), count(*)",
+        "MATCH ()-[r]->()-[]->() RETURN type(r), count(*)",
+        "MATCH ()-[r]->() RETURN DISTINCT type(r), count(*)",
+        "MATCH ()-[r]->() RETURN type(r), count(r)",
+        "MATCH ()-[r]->() RETURN type(r), count(DISTINCT r)",
+        "MATCH ()-[r]->() RETURN type(r), count(*), r.p",
+        "MATCH ()-[r]->() RETURN type(r) AS r, count(*) AS c ORDER BY r",
+        "MATCH ()-[r]->() RETURN type(r) AS t, count(*) AS c ORDER BY size(t)",
+    ] {
+        assert!(census_answer(&view, q).is_none(), "{q}");
     }
 }
 
@@ -321,7 +413,7 @@ fn a_paged_grouped_answer_over_many_label_sets_hits_the_expression_budget() {
     let view = ExecGraph::read(&g);
     let params = BTreeMap::new();
     let ctx = ExecCtx::new(&view, &params);
-    let error = match label_set_groups_result(ctx, &clauses_of(q), Scope::None) {
+    let error = match population_groups_result(ctx, &clauses_of(q), Scope::None) {
         Err(error) => error,
         Ok(answer) => panic!(
             "the label-set answer must refuse at the cap: answered={}",

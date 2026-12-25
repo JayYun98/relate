@@ -1,23 +1,13 @@
-//! ADR-0589: the grouped label aggregates' answer from the maintained
-//! label-set counts — `MATCH (n) RETURN labels(n)[0] AS kind, count(*)`
-//! and its siblings answer in time proportional to the number of distinct
-//! label sets instead of scanning every node. Declared beside
-//! `label_set_groups_tests`, its contract tests.
-//!
-//! Three concerns, three functions: [`recognize_label_groups`] decides
-//! whether the statement is the shape (every decline is `None`, the scan
-//! answers), [`group_label_sets`] evaluates the key expressions once per
-//! distinct label set through the ordinary evaluator and sums the counts,
-//! and [`label_set_groups_result`] takes the base counts under the view's
-//! exactness window (the seed gate is the caller's), then lets
-//! the ordinary projection finish ordering and paging over the grouped rows.
+//! Whole-population groups from maintained label sets (ADR-0589) or
+//! relationship type counts. Both share the ordinary ordering and paging
+//! over projected rows. Only label keys need a second grouping pass.
 
 use relate_core::{NodeId, Result, Value};
-use relate_ir::{Clause, Expr, Projection};
+use relate_ir::{Clause, Direction, Expr, PathPattern, Projection};
 use relate_names::SmallName;
 
 use crate::ctx::ExecCtx;
-use crate::eval::{eval, named_call};
+use crate::eval::{eval, named_call, unwrap_rel_type_expr};
 use crate::graph::LabelSetCount;
 use crate::row::Row;
 use crate::store::empty_properties;
@@ -36,20 +26,18 @@ use super::QueryResult;
 /// node's.
 const STAND_IN_NODE_ID: NodeId = -1;
 
-/// A recognized statement: the node variable the keys read, the position
-/// of the one node count among the RETURN items (every other item is a
-/// group key: an expression over the node's label list alone), and the
-/// ORDER BY with every key rewritten onto an output column (the grouped
-/// rows carry no node to evaluate against).
-struct LabelGroupShape<'a> {
-    var: &'a SmallName,
+enum GroupKeys<'a> {
+    LabelSets {
+        var: &'a SmallName,
+        key_items: Vec<&'a Projection>,
+    },
+    RelTypes,
+}
+
+struct GroupShape<'a> {
     items: &'a [Projection],
     count_at: usize,
-    /// The key items, in item order — the count/key split the recognizer
-    /// already made, carried so the grouping body never re-derives it.
-    key_items: Vec<&'a Projection>,
-    /// The paging half, carried once: the ORDER BY rewritten onto output
-    /// columns and the statement's own SKIP and LIMIT.
+    keys: GroupKeys<'a>,
     page: GroupedPage<'a>,
 }
 
@@ -79,28 +67,42 @@ fn is_label_key(expr: &Expr, var: &SmallName) -> bool {
     }
 }
 
-/// Recognize the label-group shape. Deliberately conservative: exactly
-/// `[Match, Return]`; the MATCH is the plain one-node whole-population
-/// pattern with a bound variable ([`plain_match_pattern`],
-/// [`whole_population_node_var`]); the RETURN has no DISTINCT or explicit
-/// grouping, at least one key and exactly one node count among its items,
-/// and an ORDER BY that names output columns only. No output column may be
-/// named like the node variable (an alias-shadowed order key is the
-/// scan's to resolve).
-fn recognize_label_groups(clauses: &[Clause]) -> Option<LabelGroupShape<'_>> {
-    let pattern = match_return_pattern(clauses)?;
-    let Clause::Return {
-        distinct: false,
-        group_by: None,
-        items,
-        order,
-        skip,
-        limit,
-    } = &clauses[1]
-    else {
+fn rel_type_key<'a>(
+    pattern: &'a PathPattern,
+    items: &[Projection],
+) -> Option<(&'a SmallName, usize)> {
+    let ([left, right], [rel]) = (&pattern.nodes[..], &pattern.rels[..]) else {
         return None;
     };
-    let var = whole_population_node_var(pattern)?;
+    if pattern.has_path_name()
+        || pattern.is_shortest_path_function
+        || !left.is_anonymous()
+        || !right.is_anonymous()
+        || !rel.is_plain_one_hop()
+        || !rel.types.is_empty()
+        || rel.type_expr.is_some()
+        || !matches!(rel.direction, Direction::Outgoing | Direction::Incoming)
+    {
+        return None;
+    }
+    let var = rel.variable.as_ref()?;
+    let [first, second] = items else {
+        return None;
+    };
+    let (key, count_at) = match (&first.expr, &second.expr) {
+        (Expr::CountStar, key) => (key, 0),
+        (key, Expr::CountStar) => (key, 1),
+        _ => return None,
+    };
+    if !matches!(unwrap_rel_type_expr(key)?, Expr::Variable(v) if v == var)
+        || first.output_name(0) == second.output_name(1)
+    {
+        return None;
+    }
+    Some((var, count_at))
+}
+
+fn label_keys<'a>(var: &'a SmallName, items: &'a [Projection]) -> Option<(GroupKeys<'a>, usize)> {
     let mut counts = items
         .iter()
         .enumerate()
@@ -120,14 +122,34 @@ fn recognize_label_groups(clauses: &[Clause]) -> Option<LabelGroupShape<'_>> {
         }
         key_items.push(p);
     }
-    // The node-variable gate is [`order_on_columns`]'s own precondition —
-    // an alias-shadowed order key is the scan's to resolve.
+    Some((GroupKeys::LabelSets { var, key_items }, count_at))
+}
+
+fn recognize_groups(clauses: &[Clause]) -> Option<GroupShape<'_>> {
+    let pattern = match_return_pattern(clauses)?;
+    let Clause::Return {
+        distinct: false,
+        group_by: None,
+        items,
+        order,
+        skip,
+        limit,
+    } = &clauses[1]
+    else {
+        return None;
+    };
+    let (var, keys, count_at) = if let Some(var) = whole_population_node_var(pattern) {
+        let (keys, count_at) = label_keys(var, items)?;
+        (var, keys, count_at)
+    } else {
+        let (var, count_at) = rel_type_key(pattern, items)?;
+        (var, GroupKeys::RelTypes, count_at)
+    };
     let page_order = order_on_columns(order, items, var)?;
-    Some(LabelGroupShape {
-        var,
+    Some(GroupShape {
         items,
         count_at,
-        key_items,
+        keys,
         page: GroupedPage {
             order: page_order,
             skip: skip.as_ref(),
@@ -141,14 +163,13 @@ fn recognize_label_groups(clauses: &[Clause]) -> Option<LabelGroupShape<'_>> {
 /// deterministic order), each carrying every output column.
 fn group_label_sets(
     ctx: ExecCtx<'_>,
-    shape: &LabelGroupShape<'_>,
+    var: &SmallName,
+    key_items: &[&Projection],
+    names: &[String],
+    count_at: usize,
     sets: Vec<LabelSetCount>,
 ) -> Result<Vec<Row>> {
     let graph = ctx.graph;
-    // The canonical output-name derivation — the same list the identity
-    // projection builds. (A star item never reaches a recognized shape:
-    // every item is the count or a label key.)
-    let names = super::scope::projection_names(shape.items);
     // ADR-0463: the clone of the set map and the group table are retained
     // containers, charged to the expression budget as they land — a paged
     // (SKIP/LIMIT) statement materializes the whole table before it pages,
@@ -158,13 +179,13 @@ fn group_label_sets(
         retained.add_bytes(graph, label_set_retained_bytes(row))?;
     }
     let mut groups = CountedGroups::new();
-    let var_name = shape.var.to_string();
+    let var_name = var.to_string();
     for (labels, count) in sets {
         let node = relate_core::Node::new(STAND_IN_NODE_ID, labels, empty_properties());
         let mut row = Row::new();
         row.insert(var_name.clone(), Value::from_node(node));
-        let mut keys = Vec::with_capacity(shape.key_items.len());
-        for p in &shape.key_items {
+        let mut keys = Vec::with_capacity(key_items.len());
+        for p in key_items {
             keys.push(eval(graph, &row, &p.expr, ctx.params)?);
         }
         groups.add(graph, &mut retained, keys, count)?;
@@ -172,7 +193,7 @@ fn group_label_sets(
     // The one emission policy: the count in its `count_at` column, the
     // set's keys in the others — shortcut_common's row shape.
     groups.into_rows(graph, &mut retained, |keys, count| {
-        grouped_row(&names, shape.count_at, keys, count)
+        grouped_row(names, count_at, keys, count)
     })
 }
 
@@ -195,30 +216,41 @@ fn label_set_retained_bytes((labels, _): &LabelSetCount) -> u64 {
         )
 }
 
-/// ADR-0589: recognize the label-group shape and answer it from the
-/// label-set counts. `Ok(None)` = decline to the clause loop's scan: the
-/// shape is not recognized, the seed is not the statement's one unbound
-/// row (a seeded stage's answer scales with its seeds), or the view is not
-/// the latest committed state with nothing in flight — the same two-step
-/// exactness window as the counting operator, the second step under the
-/// count bundle's guard. `Ok(Some(..))` = answered. An evaluation error
-/// of a key propagates, as it does from the scan's first node.
-pub(super) fn label_set_groups_result(
+pub(super) fn population_groups_result(
     ctx: ExecCtx<'_>,
     clauses: &[Clause],
     scope: Scope<'_>,
 ) -> Result<Option<QueryResult>> {
     let graph = ctx.graph;
-    let Some(shape) = recognize_label_groups(clauses) else {
+    let Some(shape) = recognize_groups(clauses) else {
         return Ok(None);
     };
-    let Some(sets) = graph
-        .base()
-        .windowed_label_sets(|| graph.sees_exact_base_stats())
-    else {
-        return Ok(None);
+    let names = super::scope::projection_names(shape.items);
+    let exact = || graph.sees_exact_base_stats();
+    let grouped = match shape.keys {
+        GroupKeys::LabelSets { var, key_items } => {
+            let Some(sets) = graph.base().windowed_label_sets(exact) else {
+                return Ok(None);
+            };
+            group_label_sets(ctx, var, &key_items, &names, shape.count_at, sets)?
+        }
+        GroupKeys::RelTypes => {
+            let Some(counts) = graph.base().windowed_rel_type_counts(exact) else {
+                return Ok(None);
+            };
+            let mut retained =
+                graph.retain_bytes(std::mem::size_of_val(counts.as_slice()) as u64)?;
+            let mut rows = Vec::with_capacity(counts.len());
+            for (id, count) in counts {
+                graph.check_cancelled()?;
+                let key = Value::String(graph.base().rel_type_name(id));
+                let row = grouped_row(&names, shape.count_at, vec![key], count);
+                retained.add_row(graph, row.values())?;
+                rows.push(row);
+            }
+            rows
+        }
     };
-    let grouped = group_label_sets(ctx, &shape, sets)?;
     let result = finish_grouped_rows(ctx, clauses, shape.items, shape.page, grouped, scope)?;
     Ok(Some(result))
 }

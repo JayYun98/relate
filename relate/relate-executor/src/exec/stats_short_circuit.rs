@@ -1,6 +1,6 @@
 //! The statistics short-circuits, tried in order behind one eligibility
-//! gate: the count-only operator (LABS-370), the grouped label aggregates
-//! over the label-set counts (ADR-0589), then the grouped and extremum
+//! gate: the count-only operator (LABS-370), groups over label sets
+//! (ADR-0589) and relationship types, then the grouped and extremum
 //! aggregates over one labeled property's index postings (ADR-0611). The
 //! dependency runs one way: this module reads the answerers, none of them
 //! reads it — the dispatcher knows one seam, never the rungs.
@@ -13,7 +13,7 @@ use crate::row::Row;
 
 use super::count_stats::count_only_stats_result;
 use super::index_aggregates::index_aggregates_result;
-use super::label_set_groups::label_set_groups_result;
+use super::label_set_groups::population_groups_result;
 use super::scope::Scope;
 use super::seeded_count::seeded_count_result;
 use super::QueryResult;
@@ -60,7 +60,7 @@ impl<'a> SeedShape<'a> {
 }
 
 /// The statistics short-circuits, one ladder: the count-only operator
-/// (LABS-370), the label-set groups (ADR-0589), and the index-backed
+/// (LABS-370), the population groups (ADR-0589), and the index-backed
 /// aggregates over one labeled property (ADR-0611) — tried in order behind
 /// one eligibility gate. Only invoked without a PROFILE site attached, and
 /// only over a whole-population seed (one unbound row) or a single bound
@@ -91,7 +91,7 @@ pub(super) fn stats_short_circuit(
     if let Some(answer) = count_only_stats_result(ctx.graph, clauses)? {
         return Ok(Some(answer));
     }
-    if let Some(answer) = label_set_groups_result(ctx, clauses, scope)? {
+    if let Some(answer) = population_groups_result(ctx, clauses, scope)? {
         return Ok(Some(answer));
     }
     index_aggregates_result(ctx, clauses, scope)

@@ -888,6 +888,19 @@ impl Graph {
         )
     }
 
+    /// Live type counts in deterministic id order. Resolve names after releasing the guard.
+    pub(crate) fn windowed_rel_type_counts(
+        &self,
+        exact: impl FnOnce() -> bool,
+    ) -> Option<Vec<(RelTypeId, u64)>> {
+        let mut counts: Vec<_> = self.windowed_read(exact, |stats| {
+            let types = &stats.rel.rel_type_counts;
+            Some(types.iter().map(|(&id, &count)| (id, count)).collect())
+        })?;
+        counts.sort_unstable();
+        Some(counts)
+    }
+
     /// [`Self::windowed_label_names`] for relationship types: the keys of
     /// the maintained per-type live counts.
     pub(crate) fn windowed_rel_type_names(
