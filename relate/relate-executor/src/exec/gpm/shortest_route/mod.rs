@@ -53,6 +53,13 @@ use super::sink::MatchedSink;
 use super::GpmFilters;
 use guard::{route_shape, Spelling};
 
+/// Clause-hoisted QPP static interior label bitmap keyed by the QPP's
+/// `RelPattern` AST address.
+pub(super) struct CachedQppBitmap {
+    pub(super) key: usize,
+    pub(super) bitmap: Option<crate::graph::LabelSetBitmap>,
+}
+
 /// The pattern-tier state of the shortest-path route, shared by one
 /// clause's input rows (so it never spans a write): the last start's reach
 /// set, the filtered endpoint sides, and the serial ids that name this

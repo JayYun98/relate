@@ -59,6 +59,185 @@ impl RelReadGuard<'_> {
     }
 }
 
+/// Compact bitmap over interned [`relate_names::LabelSetId`]s satisfying a
+/// static label requirement (`required` AND `any_of`). Sets `0..64` live
+/// inline in one `u64` register; any set past `covered` (interned concurrently
+/// after compilation) falls back to checking `required`/`any_of` via the
+/// interner.
+#[derive(Clone, Debug)]
+pub(crate) struct LabelSetBitmap {
+    inline: u64,
+    overflow: Vec<u64>,
+    covered: usize,
+    required: Vec<LabelId>,
+    any_of_groups: Vec<Vec<LabelId>>,
+    impossible: bool,
+}
+
+impl LabelSetBitmap {
+    /// Compile a bitmap over all currently-interned label sets for the static
+    /// requirement `required` (every label present) and `any_of` (at least one
+    /// present when non-empty). `impossible` marks a requirement containing an
+    /// uninterned required label (or a non-empty `any_of` with no interned id).
+    pub(crate) fn compile(
+        interner: &crate::store::Interner,
+        required: &[LabelId],
+        any_of: &[LabelId],
+        impossible: bool,
+    ) -> Self {
+        if impossible {
+            return Self {
+                inline: 0,
+                overflow: Vec::new(),
+                covered: 0,
+                required: Vec::new(),
+                any_of_groups: Vec::new(),
+                impossible: true,
+            };
+        }
+        let upper = interner.label_set_count();
+        let mut covered = 0usize;
+        let mut inline = 0u64;
+        let overflow_words = upper.saturating_sub(64).div_ceil(64);
+        let mut overflow = vec![0u64; overflow_words];
+        for raw in 0..upper {
+            let set = relate_names::LabelSetId::from_raw(raw as u32);
+            // Stop at the first contiguous unpublished slot so concurrent
+            // `intern` calls never panic and fall back to exact MVCC checks.
+            let Some(ids) = interner.try_label_set_ids(set) else {
+                break;
+            };
+            covered = raw + 1;
+            let ok = required.iter().all(|lid| ids.binary_search(lid).is_ok())
+                && (any_of.is_empty() || any_of.iter().any(|lid| ids.binary_search(lid).is_ok()));
+            if ok {
+                if raw < 64 {
+                    inline |= 1u64 << raw;
+                } else {
+                    let off = raw - 64;
+                    overflow[off >> 6] |= 1u64 << (off & 63);
+                }
+            }
+        }
+        overflow.truncate(covered.saturating_sub(64).div_ceil(64));
+        Self {
+            inline,
+            overflow,
+            covered,
+            required: required.to_vec(),
+            any_of_groups: if any_of.is_empty() {
+                Vec::new()
+            } else {
+                vec![any_of.to_vec()]
+            },
+            impossible: false,
+        }
+    }
+
+    /// Compile a stack-only 64-set bitmap (`(inline_bits, covered)`) with zero
+    /// heap allocations for bounded morsel label probes.
+    pub(crate) fn compile_inline(
+        interner: &crate::store::Interner,
+        req: LabelRequest<'_>,
+    ) -> (u64, usize) {
+        let upper = interner.label_set_count().min(64);
+        let mut covered = 0usize;
+        let mut inline = 0u64;
+        for raw in 0..upper {
+            let Some(ids) =
+                interner.try_label_set_ids(relate_names::LabelSetId::from_raw(raw as u32))
+            else {
+                break;
+            };
+            covered = raw + 1;
+            let ok = req
+                .required
+                .iter()
+                .all(|&(_, lid)| lid.is_some_and(|l| ids.binary_search(&l).is_ok()))
+                && (req.any_of.is_empty()
+                    || req
+                        .any_of
+                        .iter()
+                        .any(|&(_, lid)| lid.is_some_and(|l| ids.binary_search(&l).is_ok())));
+            if ok {
+                inline |= 1u64 << raw;
+            }
+        }
+        (inline, covered)
+    }
+
+    /// Compile a bitmap from a resolved [`LabelRequest`].
+    pub(crate) fn from_request(interner: &crate::store::Interner, req: LabelRequest<'_>) -> Self {
+        let mut required = Vec::with_capacity(req.required.len());
+        for &(_, lid) in req.required {
+            let Some(id) = lid else {
+                return Self::compile(interner, &[], &[], true);
+            };
+            required.push(id);
+        }
+        let mut any_of = Vec::with_capacity(req.any_of.len());
+        if !req.any_of.is_empty() {
+            for &(_, lid) in req.any_of {
+                if let Some(id) = lid {
+                    any_of.push(id);
+                }
+            }
+            if any_of.is_empty() {
+                return Self::compile(interner, &[], &[], true);
+            }
+        }
+        Self::compile(interner, &required, &any_of, false)
+    }
+
+    /// Combine two bitmaps by intersection (a node must satisfy both).
+    pub(crate) fn intersect(&self, other: &Self, interner: &crate::store::Interner) -> Self {
+        if self.impossible || other.impossible {
+            return Self::compile(interner, &[], &[], true);
+        }
+        let mut required = self.required.clone();
+        for &lid in &other.required {
+            if !required.contains(&lid) {
+                required.push(lid);
+            }
+        }
+        let covered = self.covered.min(other.covered);
+        let inline = self.inline & other.inline;
+        let overflow_words = covered.saturating_sub(64).div_ceil(64);
+        let mut overflow = Vec::with_capacity(overflow_words);
+        for w in 0..overflow_words {
+            overflow.push(self.overflow[w] & other.overflow[w]);
+        }
+        let mut any_of_groups =
+            Vec::with_capacity(self.any_of_groups.len() + other.any_of_groups.len());
+        any_of_groups.extend(self.any_of_groups.iter().cloned());
+        any_of_groups.extend(other.any_of_groups.iter().cloned());
+        Self {
+            inline,
+            overflow,
+            covered,
+            required,
+            any_of_groups,
+            impossible: false,
+        }
+    }
+
+    /// O(1) bit test for `set`, or `None` when `set` was interned concurrently
+    /// after this bitmap was compiled.
+    #[inline]
+    pub(crate) fn admits_set(&self, set: relate_names::LabelSetId) -> Option<bool> {
+        let idx = set.raw() as usize;
+        if idx >= self.covered {
+            return None;
+        }
+        if idx < 64 {
+            Some((self.inline >> idx) & 1 != 0)
+        } else {
+            let off = idx - 64;
+            Some((self.overflow[off >> 6] >> (off & 63)) & 1 != 0)
+        }
+    }
+}
+
 /// Per-morsel read guard over `Graph::nodes`.
 ///
 /// Acquired after adjacency and relationship guards in canonical lock order:
@@ -103,6 +282,66 @@ impl NodeReadGuard<'_> {
                 .any_of
                 .iter()
                 .any(|&(_, lid)| lid.is_some_and(|l| v.live.has_label(self.interner, l)))
+    }
+
+    /// Whether `id`'s version visible at `ts` exists and satisfies `bitmap`
+    /// (O(1) bit test on `LiveNode::label_set_id()`, with MVCC fallback for
+    /// sets interned concurrently after `bitmap` was compiled).
+    #[inline]
+    pub(crate) fn admits_bitmap_at(&self, id: NodeId, ts: u64, bitmap: &LabelSetBitmap) -> bool {
+        if bitmap.impossible {
+            return false;
+        }
+        let Some(v) = self
+            .nodes
+            .get(&id)
+            .and_then(|vers| visible_version(vers, ts))
+        else {
+            return false;
+        };
+        if let Some(hit) = bitmap.admits_set(v.live.label_set_id()) {
+            return hit;
+        }
+        bitmap
+            .required
+            .iter()
+            .all(|&l| v.live.has_label(self.interner, l))
+            && bitmap
+                .any_of_groups
+                .iter()
+                .all(|grp| grp.iter().any(|&l| v.live.has_label(self.interner, l)))
+    }
+
+    /// Zero-allocation stack-bitmap check for sets `0..covered` (`covered <= 64`),
+    /// falling back to `req` for sets `>= covered`.
+    #[inline]
+    pub(crate) fn admits_inline_bitmap_at(
+        &self,
+        id: NodeId,
+        ts: u64,
+        inline: u64,
+        covered: usize,
+        req: LabelRequest<'_>,
+    ) -> bool {
+        let Some(v) = self
+            .nodes
+            .get(&id)
+            .and_then(|vers| visible_version(vers, ts))
+        else {
+            return false;
+        };
+        let idx = v.live.label_set_id().raw() as usize;
+        if idx < covered {
+            return (inline >> idx) & 1 != 0;
+        }
+        req.required
+            .iter()
+            .all(|&(_, lid)| lid.is_some_and(|l| v.live.has_label(self.interner, l)))
+            && (req.any_of.is_empty()
+                || req
+                    .any_of
+                    .iter()
+                    .any(|&(_, lid)| lid.is_some_and(|l| v.live.has_label(self.interner, l))))
     }
 
     /// Fill `block` with the values of `kid` on `ids` (at most

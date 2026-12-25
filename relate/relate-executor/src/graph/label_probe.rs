@@ -439,9 +439,10 @@ impl Graph {
             }
             return;
         };
+        let (inline, covered) = super::LabelSetBitmap::compile_inline(&self.interner, req);
         let guard = self.nodes_read_guard();
         for (i, &node) in nodes.iter().enumerate() {
-            if mask.is_set(i) && !guard.admits_labels_at(node, ts, req) {
+            if mask.is_set(i) && !guard.admits_inline_bitmap_at(node, ts, inline, covered, req) {
                 mask.clear(i);
             }
         }

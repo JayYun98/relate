@@ -145,10 +145,18 @@ impl InternedLabels<'_> {
         ctx: ExecCtx<'_>,
         pattern: &'a NodePattern,
     ) -> Option<InternedLabels<'a>> {
+        Self::resolve_on_graph(ctx.graph, pattern)
+    }
+
+    /// Resolve a node pattern's static label requirement against `graph`.
+    pub(crate) fn resolve_on_graph<'a>(
+        graph: &ExecGraph<'_>,
+        pattern: &'a NodePattern,
+    ) -> Option<InternedLabels<'a>> {
         let intern = |label: &'a SmallName| {
             (
                 label,
-                label.with_str(|text| ctx.graph.base().interned_label_id(text)),
+                label.with_str(|text| graph.base().interned_label_id(text)),
             )
         };
         match pattern.label_scan() {
@@ -160,7 +168,7 @@ impl InternedLabels<'_> {
                     .iter()
                     .map(|(label, token)| {
                         let id = token.id_or_else(|| {
-                            label.with_str(|text| ctx.graph.base().interned_label_id(text))
+                            label.with_str(|text| graph.base().interned_label_id(text))
                         });
                         (label, id)
                     })
@@ -198,6 +206,16 @@ impl InternedLabels<'_> {
                 "the pattern must pass the scan_answers_exactly gate its builder enforces upstream",
             )
         })
+    }
+
+    /// Compile this label requirement into a [`crate::graph::LabelSetBitmap`]
+    /// for O(1) per-node label checks under a held [`crate::graph::NodeReadGuard`].
+    pub(crate) fn to_bitmap(&self, graph: &ExecGraph<'_>) -> crate::graph::LabelSetBitmap {
+        let interner = graph.base().interner();
+        match crate::graph::LabelRequest::resolve(&self.required, &self.any_of) {
+            Some(req) => crate::graph::LabelSetBitmap::from_request(interner, req),
+            None => crate::graph::LabelSetBitmap::compile(interner, &[], &[], true),
+        }
     }
 
     /// Check `node` visibility and static label requirement (all `required`
