@@ -37,9 +37,9 @@ use std::convert::Infallible;
 
 use relate_core::is_statement_volatile;
 use relate_ir::{
-    clause_patterns, expr_vars, mentions_any_variable, pattern_anchor_variables,
-    try_map_scope_children, walk_clauses, ChildScope, Clause, Expr, PatternElement, Projection,
-    WithOrigin,
+    clause_patterns, map_projection_shorthand_names, mentions_any_variable,
+    pattern_anchor_variables, try_map_scope_children, walk_clauses, ChildScope, Clause, Expr,
+    PatternElement, Projection, WithOrigin,
 };
 use relate_names::SmallName;
 
@@ -72,7 +72,28 @@ impl Namer {
                     );
                 }
             },
-            &mut |expr| expr_vars(expr, &mut taken),
+            &mut |expr| {
+                // `walk_clauses` already descends into every expression and
+                // nested subquery; reading only the current leaf (plus any
+                // pattern variables declared on an expression-level pattern)
+                // keeps name collection linear instead of re-walking subtrees.
+                match expr {
+                    Expr::Variable(v) => {
+                        taken.insert(v.to_string());
+                    }
+                    Expr::MapProjection { items, .. } => {
+                        for name in map_projection_shorthand_names(items) {
+                            taken.insert(name.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(relate_ir::Bearing::Pattern(path)) = expr.bearing() {
+                    for name in pattern_anchor_variables(path) {
+                        taken.insert(name.to_string());
+                    }
+                }
+            },
             &mut |_| {},
         );
         taken.extend(pattern_bound);
@@ -143,6 +164,15 @@ pub(crate) fn hoist_volatile_match_keys(clauses: &mut Vec<Clause>, entering_rows
         .rposition(carries_star)
         .map_or(0, |index| index + 1);
     let first_eligible = after_last_star.max(usize::from(entering_rows));
+    let Some(eligible) = clauses.get(first_eligible..) else {
+        return;
+    };
+    if !eligible
+        .iter()
+        .any(|c| matches!(c, Clause::Match { search: None, .. }))
+    {
+        return;
+    }
     let mut namer = Namer::of_part(clauses);
     let mut i = first_eligible;
     while i < clauses.len() {
