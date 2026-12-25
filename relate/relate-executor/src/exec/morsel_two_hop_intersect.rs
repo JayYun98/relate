@@ -15,6 +15,7 @@ use std::ops::ControlFlow;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use relate_core::tokens::WorkspaceCharge;
 use relate_core::{NodeId, Result, Value};
 use relate_ir::{NodePattern, PathPattern};
 
@@ -24,9 +25,10 @@ use crate::eval::eval;
 use crate::exec::join::csr_intersect::{intersect_k_slices, CsrCache};
 use crate::exec::morsel_cross_filter::StageCrossFilters;
 use crate::exec::morsel_node_filter::PreparedNodeFilter;
-use crate::exec::morsel_pipeline::{MorselChunk, PipelineRunner, PreparedHop};
+use crate::exec::morsel_pipeline::{MorselChunk, PipelineCore, PipelineRunner, PreparedHop};
 use crate::exec::morsel_pipeline_sink::MorselSink;
 use crate::exec::rider::BindingSink;
+use crate::graph::PeerHop;
 use crate::pattern_walk::{bind_node_stub, binding, pattern_node_ok, Binding, RelFilter, UsedRels};
 use crate::row::Row;
 
@@ -145,6 +147,216 @@ fn flush_chunk(
     }
     sink.consume(ctx, chunk)?;
     chunk.clear();
+    Ok(())
+}
+
+impl<'a> PipelineCore<'a> {
+    /// Intersect each start node's hop-0 and flipped hop-1 sorted adjacencies
+    /// once for a self-closing 2-cycle `(a)-[r0]->(b)-[r1]->(a)` instead of
+    /// re-walking the closing edge for every hop-0 neighbour (REL8-4272).
+    pub(super) fn expand_two_cycle_intersect(
+        &mut self,
+        ctx: ExecCtx<'a>,
+        chunks: &mut [MorselChunk],
+        sink: &mut dyn MorselSink,
+    ) -> Result<()> {
+        let (curr, rest) = chunks.split_at_mut(1);
+        let input = &curr[0];
+        let input_len = input.len();
+        if input_len == 0 || sink.halted() {
+            return Ok(());
+        }
+        let weighted = !input.weights.is_empty();
+        let out = &mut rest[1];
+        out.clear();
+
+        // Filter `input.nodes[0]` through hop 1's closing-node filter once per
+        // start node (often a no-op `Pass` when slot 0 already checked it).
+        let mut end_mask = SelectionMask::all_set(input_len);
+        if !self.hops[1].filter.is_unfiltered() {
+            self.hops[1]
+                .filter
+                .filter_batch(ctx, &input.nodes[0][..input_len], &mut end_mask)?;
+            if end_mask.count_ones(input_len) == 0 {
+                return Ok(());
+            }
+        }
+
+        let types0 = self.hops[0].types.clone();
+        let dir0 = self.hops[0].traverse;
+        let types1 = self.hops[1].types.clone();
+        let dir1_flip = self.hops[1].traverse.flip();
+        let ts = ctx.graph.snapshot_ts();
+
+        let mut sa: Vec<PeerHop> = Vec::new();
+        let mut sb: Vec<PeerHop> = Vec::new();
+        let mut buf_charge = WorkspaceCharge::empty();
+        let mut seen0 = crate::UsedSet::default();
+        let mut seen1 = crate::UsedSet::default();
+
+        let mut r = 0usize;
+        while r < input_len && !sink.halted() {
+            // A row whose sorted `sa`/`sb` are already loaded but may emit more
+            // pairs than remain in `out` (high degree or parallel multi-edges);
+            // emitted after dropping the read guards with streaming flushes.
+            let mut deferred: Option<(NodeId, Option<u64>, usize, usize)> = None;
+            {
+                let guards = ctx.graph.base().adj_read_guards();
+                let rels = ctx.graph.base().rels_read_guard();
+                while r < input_len && !out.is_full() {
+                    ctx.graph.cancel_tick()?;
+                    if !end_mask.is_set(r) {
+                        r += 1;
+                        continue;
+                    }
+                    let a = input.nodes[0][r];
+                    let deg0 = guards.typed_adj_len(a, dir0, &types0);
+                    if deg0 == 0 {
+                        r += 1;
+                        continue;
+                    }
+                    let deg1 = guards.typed_adj_len(a, dir1_flip, &types1);
+                    if deg1 == 0 {
+                        r += 1;
+                        continue;
+                    }
+                    // Account transient adjacency buffers against the per-query
+                    // memory budget before materialising either slice.
+                    let needed_bytes = (deg0.saturating_add(deg1))
+                        .saturating_mul(std::mem::size_of::<PeerHop>())
+                        as u64;
+                    if needed_bytes > buf_charge.bytes() {
+                        buf_charge.resize(needed_bytes)?;
+                    }
+                    sa.clear();
+                    guards.for_each_hop_at(&rels, a, dir0, ts, &types0, &mut seen0, |rid, peer| {
+                        sa.push(PeerHop { peer, rid });
+                    });
+                    if sa.is_empty() {
+                        r += 1;
+                        continue;
+                    }
+                    sb.clear();
+                    guards.for_each_hop_at(
+                        &rels,
+                        a,
+                        dir1_flip,
+                        ts,
+                        &types1,
+                        &mut seen1,
+                        |rid, peer| {
+                            sb.push(PeerHop { peer, rid });
+                        },
+                    );
+                    if sb.is_empty() {
+                        r += 1;
+                        continue;
+                    }
+                    sa.sort_unstable_by_key(|h| (h.peer, h.rid));
+                    sb.sort_unstable_by_key(|h| (h.peer, h.rid));
+                    let w = weighted.then(|| input.weights[r]);
+                    // Without duplicate peers on either side, each shared peer
+                    // yields at most one pair, so `sa.len().min(sb.len())` is an
+                    // exact upper bound on emitted rows. Otherwise (or when the
+                    // bound exceeds remaining batch space), drop guards first so
+                    // `emit_two_cycle_pairs` can flush every `BATCH_ROWS`.
+                    let fits_in_batch = has_unique_peers(&sa)
+                        && has_unique_peers(&sb)
+                        && out.len() + sa.len().min(sb.len()) <= crate::eval::bytecode::BATCH_ROWS;
+                    if !fits_in_batch {
+                        deferred = Some((a, w, sa.len(), sb.len()));
+                        r += 1;
+                        break;
+                    }
+                    self.tallies.expand_into(sb.len() < sa.len());
+                    emit_two_cycle_pairs(&self.tallies, a, w, &sa, &sb, out, |_out| {
+                        Ok(ControlFlow::Continue(()))
+                    })?;
+                    r += 1;
+                }
+            }
+            if !out.is_empty() && !sink.halted() {
+                flush_chunk(
+                    ctx,
+                    out,
+                    &mut self.hops[0].filter,
+                    &mut self.cross_filters,
+                    sink,
+                )?;
+            }
+            if let Some((a, w, deg0, deg1)) = deferred {
+                if !sink.halted() {
+                    self.tallies.expand_into(deg1 < deg0);
+                    let filter0 = &mut self.hops[0].filter;
+                    let cross = &mut self.cross_filters;
+                    emit_two_cycle_pairs(&self.tallies, a, w, &sa, &sb, out, |chunk| {
+                        flush_chunk(ctx, chunk, filter0, cross, sink)?;
+                        Ok(if sink.halted() {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        })
+                    })?;
+                    if !out.is_empty() && !sink.halted() {
+                        flush_chunk(
+                            ctx,
+                            out,
+                            &mut self.hops[0].filter,
+                            &mut self.cross_filters,
+                            sink,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// True when a `peer`-sorted slice contains no parallel edges to the same peer.
+#[inline]
+fn has_unique_peers(slice: &[PeerHop]) -> bool {
+    slice.windows(2).all(|w| w[0].peer != w[1].peer)
+}
+
+/// Intersect sorted hop-0 and flipped hop-1 slices for start node `a`,
+/// pushing distinct-relationship `(a, mid, a)` pairs into `out` and invoking
+/// `on_full` whenever `out` reaches `BATCH_ROWS`.
+fn emit_two_cycle_pairs(
+    tallies: &crate::exec::profiling::WalkTallies,
+    a: NodeId,
+    w: Option<u64>,
+    sa: &[PeerHop],
+    sb: &[PeerHop],
+    out: &mut MorselChunk,
+    mut on_full: impl FnMut(&mut MorselChunk) -> Result<ControlFlow<()>>,
+) -> Result<()> {
+    let _ = intersect_k_slices(&[sa, sb], |mid, runs| {
+        for ha in runs[0] {
+            for hb in runs[1] {
+                if ha.rid == hb.rid {
+                    continue;
+                }
+                tallies.walk();
+                tallies.expansion_hop(0);
+                tallies.expansion_hop(1);
+                out.nodes[0].push(a);
+                out.nodes[1].push(mid);
+                out.nodes[2].push(a);
+                out.rels[0].push(ha.rid);
+                out.rels[1].push(hb.rid);
+                if let Some(weight) = w {
+                    out.weights.push(weight);
+                }
+                if out.is_full() {
+                    if let ControlFlow::Break(()) = on_full(out)? {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                }
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    })?;
     Ok(())
 }
 
