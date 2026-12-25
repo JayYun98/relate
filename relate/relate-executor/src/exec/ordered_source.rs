@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use relate_core::{NodeId, Result, Value};
 use relate_ir::{
-    rejects_null_property, where_cannot_fail_over_vars, Expr, NodePattern, PathPattern,
+    rejects_null_property, where_cannot_fail_over_vars, BinaryOp, Expr, NodePattern, PathPattern,
 };
 use relate_names::{LabelId, PropKeyId, SmallName};
 
@@ -57,6 +57,30 @@ fn basis_property_key(basis: &OrderBasis) -> Option<&SmallName> {
     }
 }
 
+fn ordered_property_bound(
+    expr: &Expr,
+    var: &SmallName,
+    key: &SmallName,
+    params: &BTreeMap<String, Value>,
+) -> Option<(BoundSide, OrderedWalkStart)> {
+    let Expr::Binary {
+        op: BinaryOp::Or,
+        left,
+        right,
+    } = expr
+    else {
+        return parse_property_bound(expr, var, key, params);
+    };
+    let (side, a) = ordered_property_bound(left, var, key, params)?;
+    let (other, b) = ordered_property_bound(right, var, key, params)?;
+    let direction = match (side, other) {
+        (BoundSide::Lower, BoundSide::Lower) => Extremum::Min,
+        (BoundSide::Upper, BoundSide::Upper) => Extremum::Max,
+        _ => return None,
+    };
+    Some((side, a.looser(b, direction)?))
+}
+
 fn ordered_property_cursor(
     var: &SmallName,
     key: &SmallName,
@@ -72,7 +96,7 @@ fn ordered_property_cursor(
     }
     let mut best = OrderedWalkStart::Open;
     for conjunct in conjuncts {
-        let Some((side, candidate)) = parse_property_bound(conjunct, var, key, params) else {
+        let Some((side, candidate)) = ordered_property_bound(conjunct, var, key, params) else {
             continue;
         };
         let applies = matches!(

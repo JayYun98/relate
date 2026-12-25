@@ -90,11 +90,19 @@ impl OrderedWalkStart {
     /// Returns `None` when the two bounds belong to different value families
     /// (e.g. `Int` vs `String`), signaling the caller to fall back to `Open`.
     pub(crate) fn tighter(self, other: Self, direction: Extremum) -> Option<Self> {
+        self.by_tightness(other, direction).map(|(tight, _)| tight)
+    }
+
+    pub(crate) fn looser(self, other: Self, direction: Extremum) -> Option<Self> {
+        self.by_tightness(other, direction).map(|(_, loose)| loose)
+    }
+
+    fn by_tightness(self, other: Self, direction: Extremum) -> Option<(Self, Self)> {
         let Some((a_val, a_inc)) = self.parts() else {
-            return Some(other);
+            return Some((other, self));
         };
         let Some((b_val, b_inc)) = other.parts() else {
-            return Some(self);
+            return Some((self, other));
         };
         let cmp = match (a_val, b_val) {
             (Value::Int(a), Value::Int(b)) => a.cmp(b),
@@ -106,7 +114,11 @@ impl OrderedWalkStart {
             (Extremum::Min, Ordering::Greater) | (Extremum::Max, Ordering::Less) => false,
             (_, Ordering::Equal) => a_inc && !b_inc,
         };
-        Some(if prefer_other { other } else { self })
+        Some(if prefer_other {
+            (other, self)
+        } else {
+            (self, other)
+        })
     }
 }
 

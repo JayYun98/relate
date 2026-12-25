@@ -509,6 +509,47 @@ fn an_ordered_page_starts_at_inclusive_and_equality_bounds() {
     }
 }
 
+#[test]
+fn ordered_or_bounds_start_at_the_union_boundary() {
+    let mut c = seeded();
+    for template in [
+        "MATCH (n:LABEL) WHERE n.k >= 45 OR n.k >= 47 RETURN n.j ORDER BY n.k LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k < 2 OR n.k <= 4 RETURN n.j ORDER BY n.k DESC LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k > 45 OR 45 <= n.k RETURN n.j ORDER BY n.k SKIP 6 LIMIT 5",
+        "MATCH (n:LABEL) WHERE 4 >= n.k OR n.k < 4 RETURN n.j ORDER BY n.k DESC SKIP 6 LIMIT 5",
+        "MATCH (n:LABEL) WHERE (n.k > 43 OR n.k > 45 OR n.k > 47) AND n.k < 48 RETURN n.j ORDER BY n.k LIMIT 5",
+    ] {
+        check(&mut c, template, SMALL);
+    }
+    let (ranked, plain) =
+        pair("MATCH (n:LABEL) WHERE $lo < n.k OR n.k >= $hi RETURN n.j ORDER BY n.k LIMIT 5");
+    check_pair_with(
+        &mut c,
+        (&ranked, &plain),
+        params(&[("lo", int(45)), ("hi", int(47))]),
+        SMALL,
+    );
+
+    for template in [
+        "MATCH (n:LABEL) WHERE n.k <= 0 OR n.k >= 48 RETURN n.j ORDER BY n.k SKIP 6 LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k >= 45 OR n.j = 1 RETURN n.j ORDER BY n.k LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k >= 45 OR n.k > null RETURN n.j ORDER BY n.k LIMIT 5",
+        "MATCH (n:LABEL) WHERE n.k >= 45 OR n.k > 'x' RETURN n.j ORDER BY n.k LIMIT 5",
+    ] {
+        check(&mut c, template, Reads::Any);
+    }
+    run(&mut c, "CREATE (:Ranked {k: 0, j: 0})");
+    let error = common::rows::refused_literal(
+        &mut c,
+        "MATCH (n:Ranked) WHERE n.k >= 45 OR n.k > 47 OR (n.k = 0 AND 1 / n.j > 0)
+         RETURN n.j ORDER BY n.k LIMIT 5",
+    );
+    assert_eq!(
+        error.unlocated(),
+        &relate::Error::arithmetic(relate::ArithmeticFailure::DivisionByZero)
+    );
+}
+
 /// Compound `WHERE` clauses pick the tightest starting bound (`Exclusive` beats
 /// `Inclusive` on equal keys), compose with aliased `ORDER BY`, and decline
 /// cursor seeding whenever another conjunct could raise on a skipped row.
