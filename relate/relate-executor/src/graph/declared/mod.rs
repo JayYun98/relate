@@ -128,6 +128,8 @@ impl PairBacking {
 /// graph wiring below is written once against this trait.
 pub(super) trait DrainState: Default {
     fn dirty_mut(&mut self) -> &mut HashSet<NodeId>;
+    /// Configure whether this pair omits reverse maps (ADR-1061).
+    fn set_omit_reverse_maps(&mut self, _omit: bool) {}
     /// Post one version's value for `id`. A value of another type posts
     /// nothing.
     fn insert(&mut self, id: NodeId, value: &Value);
@@ -341,6 +343,18 @@ impl Graph {
         kid: PropKeyId,
     ) {
         st.remove_node(id);
+        self.build_pair_node(st, id, lid, kid);
+    }
+
+    /// Post every version of `id` into a freshly constructed pair (no prior
+    /// postings to remove) and reconcile its live trust marks.
+    fn build_pair_node<St: DrainState>(
+        &self,
+        st: &mut St,
+        id: NodeId,
+        lid: LabelId,
+        kid: PropKeyId,
+    ) {
         // The reconcile runs inside the walk (the value reference cannot
         // leave it — the walk's closure is higher-ranked over the value
         // borrow), tracked by a seen flag rather than a held `Option`.
@@ -370,8 +384,9 @@ impl Graph {
     ) {
         let (lid, kid) = self.intern_pair(label, property);
         let mut st = St::default();
+        st.set_omit_reverse_maps(self.omits_index_reverse_maps());
         for id in self.pair_candidate_ids(lid) {
-            self.post_pair_node(&mut st, id, lid, kid);
+            self.build_pair_node(&mut st, id, lid, kid);
         }
         // Sealed before publish: a concurrent seek either sees the fully
         // built pair or none of it.

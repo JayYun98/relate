@@ -14,8 +14,8 @@ use relate_core::{
 };
 use relate_executor::{CsvPolicy, Graph, PatternEngine};
 use relate_storage::{
-    open_store_for_mode, parse_uri_opening_mode, CodecOpenConfig, SnapshotCodecKind, StoreTarget,
-    Vfs, Wal,
+    open_store_for_mode_with_reverse_maps, parse_uri_opening_mode, CodecOpenConfig,
+    SnapshotCodecKind, StoreTarget, Vfs, Wal,
 };
 
 use super::commit_timing::commit_timing_env;
@@ -62,13 +62,15 @@ pub(crate) fn open_store_screened(
     mode: OpenMode,
     wal_payload_limit: u64,
     admission: &relate_storage::OpenAdmission,
+    omit_reverse_maps: bool,
 ) -> Result<ScreenedOpen> {
-    let opened = open_store_for_mode(
+    let opened = open_store_for_mode_with_reverse_maps(
         target,
         mode.storage_mode(),
         wal_payload_limit,
         &mut report_trimmed_tail,
         admission,
+        omit_reverse_maps,
     )?
     .store;
     ontology::validate_stored_document(opened.ontology.as_deref())?;
@@ -88,10 +90,17 @@ pub(crate) fn open_store_scoped(
     wal_payload_limit: u64,
     threads: LoadThreads,
     admission: &relate_storage::OpenAdmission,
+    omit_reverse_maps: bool,
 ) -> Result<(ScreenedOpen, u64)> {
     let tracker = Arc::new(OpenTransientTracker::new());
     let opened = with_load_scope(threads, Arc::clone(&tracker), || {
-        open_store_screened(target, mode, wal_payload_limit, admission)
+        open_store_screened(
+            target,
+            mode,
+            wal_payload_limit,
+            admission,
+            omit_reverse_maps,
+        )
     })?;
     Ok((opened, tracker.peak_bytes()))
 }
@@ -221,6 +230,7 @@ struct OpenKnobs {
     durability_mode: DurabilityMode,
     preview: PreflightPreview,
     pattern_engine: PatternEngine,
+    keep_readonly_reverse_maps: bool,
     snapshot_codec: Option<SnapshotCodecKind>,
     /// The resolved codec-specific open-time configuration (ADR-0460) —
     /// the spent form; the option→config conversion happens once, in the
@@ -529,6 +539,7 @@ impl Database {
             durability_mode: resolve_durability_mode(opts)?,
             preview,
             pattern_engine: resolve_pattern_engine()?,
+            keep_readonly_reverse_maps: crate::open_config::resolve_keep_readonly_reverse_maps()?,
             snapshot_codec,
             codec_config,
             checkpoint_interval: resolve_checkpoint_interval(opts)?,
@@ -578,6 +589,7 @@ impl Database {
             durability_mode,
             preview,
             pattern_engine,
+            keep_readonly_reverse_maps,
             snapshot_codec: _,
             codec_config: _,
             checkpoint_interval,
@@ -602,6 +614,7 @@ impl Database {
             wal_payload_limit,
             load_threads,
             admission,
+            opts.mode.is_fixed_read_only() && !keep_readonly_reverse_maps,
         )?;
         check_loaded_graph(&graph)?;
         graph.configure_load_csv(csv_policy);
