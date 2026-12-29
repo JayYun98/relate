@@ -552,7 +552,12 @@ pub(crate) fn open_match_consumer<'a>(
             )
         },
     )? {
-        BarrierProbe::Fold(fold) => Ok(Some(MatchConsumer::Fold(fold))),
+        BarrierProbe::Fold(mut fold) => {
+            if base_idx == 0 {
+                fold.node_id_extremum = node_id_extremum(clauses);
+            }
+            Ok(Some(MatchConsumer::Fold(fold)))
+        }
         BarrierProbe::Sink(sink) => Ok(Some(MatchConsumer::Sink(sink))),
         BarrierProbe::Middle(chain) => Ok(Some(MatchConsumer::Chain(chain))),
         BarrierProbe::Declined(_) => Ok(None),
@@ -591,4 +596,45 @@ impl<'a> MatchConsumer<'a> {
             MatchConsumer::Sink(sink) => Ok((None, sink.finish())),
         }
     }
+}
+
+/// Only the first visible node in ID order can improve this scalar fold.
+/// Aggregation still handles an empty input, including the output name.
+pub(super) fn node_id_extremum(
+    clauses: &[Clause],
+) -> Option<(&relate_names::SmallName, crate::graph::Extremum)> {
+    use super::shortcut_common::{match_return_pattern, single_label_node_with_where};
+    use crate::graph::Extremum;
+    use relate_ir::{AggregateKind, GroupBy};
+    let path = match_return_pattern(clauses)?;
+    let (var, _, None) = single_label_node_with_where(path)? else {
+        return None;
+    };
+    if path.has_path_name() || path.nodes[0].force_scan {
+        return None;
+    }
+    let Clause::Return {
+        distinct: false,
+        group_by: GroupBy::Infer,
+        items,
+        order,
+        skip: None,
+        limit: None,
+    } = &clauses[1]
+    else {
+        return None;
+    };
+    let ([item], []) = (items.as_slice(), order.as_slice()) else {
+        return None;
+    };
+    let (name, arg) = crate::eval::unary_plain_call(&item.expr)?;
+    if relate_ir::id_call_variable(arg)? != var {
+        return None;
+    }
+    let direction = match name.with_str(relate_ir::classify_aggregate)? {
+        AggregateKind::Min => Extremum::Min,
+        AggregateKind::Max => Extremum::Max,
+        _ => return None,
+    };
+    Some((var, direction))
 }

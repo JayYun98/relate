@@ -458,3 +458,35 @@ fn dense_skip_declines_for_distinct_non_id_order_and_varlen_rel() {
     let r_varlen = run(&mut c, "MATCH (a)-[r*1]->(b) RETURN size(r) LIMIT 3");
     assert_eq!(col_ints(&r_varlen, 0), vec![1, 1, 1]);
 }
+
+#[test]
+fn node_id_extrema_skip_deleted_ends_and_keep_empty_aggregation() {
+    let db = Database::open(":memory:").unwrap();
+    let mut c = db.connect().unwrap();
+    run(&mut c, "UNWIND range(0,255) AS i CREATE (:N {i:i})");
+    run(&mut c, "MATCH (n:N) WHERE n.i IN [0,255] DELETE n");
+    for (agg, expected) in [("min", 1), ("max", 254)] {
+        let q = format!("PROFILE MATCH (n:N) RETURN {agg}(id(n)) AS x");
+        let res = run(&mut c, &q);
+        assert_eq!(col_ints(&res, 0), vec![expected]);
+        // NodeIdWalk accounts for the entire prefetched chunk.
+        let hits = profile_db_hits(&res);
+        assert!(hits <= 64, "{q}: {hits} hits");
+        let empty = run(
+            &mut c,
+            &format!("MATCH (n:Missing) RETURN {agg}(id(n)) AS x"),
+        );
+        assert_eq!(empty.rows, vec![vec![Value::Null]]);
+    }
+    assert_eq!(
+        run(&mut c, "MATCH (n:N) RETURN min(id(n)),max(id(n)),count(*)").rows,
+        vec![vec![Value::Int(1), Value::Int(254), Value::Int(254)]]
+    );
+    assert_eq!(
+        col_ints(
+            &run(&mut c, "MATCH (n:N) WHERE n.i<10 RETURN max(id(n))"),
+            0
+        ),
+        vec![9]
+    );
+}

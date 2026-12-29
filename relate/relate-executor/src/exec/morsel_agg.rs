@@ -747,6 +747,11 @@ pub(super) fn finish_aggregate_sink(
 
 /// Composable morsel aggregate fold entry point.
 pub(crate) fn try_fold_morsel_agg(ctx: &FoldCtx<'_>) -> Result<Option<FoldedReturn>> {
+    // The ordered ID walk stops after its first visible match. A morsel
+    // fold would consume the entire label before producing the same row.
+    if super::match_chain::node_id_extremum(ctx.clauses).is_some() {
+        return Ok(None);
+    }
     let (graph, rows, params) = (ctx.graph, ctx.rows, ctx.params);
     let (patterns, where_clause, suffix) = (ctx.patterns, ctx.where_clause, ctx.tail);
 

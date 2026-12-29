@@ -118,6 +118,8 @@ impl<'a> MatchReduce<'a> {
 pub(crate) struct MatchFold<'a> {
     aggregation: RefCell<Aggregation<'a>>,
     offered: Cell<u64>,
+    pub(in crate::exec) node_id_extremum:
+        Option<(&'a relate_names::SmallName, crate::graph::Extremum)>,
 }
 
 impl<'a> MatchFold<'a> {
@@ -125,6 +127,7 @@ impl<'a> MatchFold<'a> {
         Self {
             aggregation: RefCell::new(aggregation),
             offered: Cell::new(0),
+            node_id_extremum: None,
         }
     }
 
@@ -135,6 +138,18 @@ impl<'a> MatchFold<'a> {
 }
 
 impl RowFold for MatchFold<'_> {
+    fn window_basis(&self) -> Option<OrderBasis> {
+        let (var, direction) = self.node_id_extremum?;
+        Some(OrderBasis::Id {
+            var: var.clone(),
+            direction,
+            extra_vars: Vec::new(),
+        })
+    }
+    fn order_saturated(&self) -> bool {
+        self.node_id_extremum.is_some() && self.offered.get() != 0
+    }
+
     fn offer(&self, graph: &ExecGraph<'_>, row: Row) -> Result<()> {
         self.offered.set(self.offered.get() + 1);
         self.aggregation.borrow_mut().offer(graph, row)
