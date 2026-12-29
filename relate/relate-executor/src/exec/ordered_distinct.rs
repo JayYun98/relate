@@ -9,7 +9,7 @@
 use std::num::NonZeroUsize;
 
 use relate_core::Result;
-use relate_ir::{is_key, Clause};
+use relate_ir::{is_key, BinaryOp, Clause, Expr};
 use relate_names::SmallName;
 
 use super::classification::ProjectionKind;
@@ -89,6 +89,30 @@ pub(super) fn facet_page(
     };
     let Some(want) = bounds.window() else {
         return Ok(None);
+    };
+    // The planner may fold a property equality into the node map.
+    // Restore exactly one key as a closed interval for the same proof
+    // used by explicit lower and upper bounds. No residual may be lost.
+    let stripped;
+    let node = if let Some(Expr::Map(entries)) = &node.properties {
+        let [(name, value)] = entries.as_slice() else {
+            return Ok(None);
+        };
+        if !key.with_str(|k| k == name) || node.force_scan {
+            return Ok(None);
+        }
+        conjuncts.push(Expr::Binary {
+            op: BinaryOp::Eq,
+            left: Box::new(item.expr.clone()),
+            right: Box::new(value.clone()),
+        });
+        stripped = relate_ir::NodePattern {
+            properties: None,
+            ..node.clone()
+        };
+        &stripped
+    } else {
+        node
     };
     let walk = with_ordered_target(
         ctx.graph,

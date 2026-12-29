@@ -197,3 +197,23 @@ fn small_in_lists_decline_ordered_walk_and_seek_directly() {
         "high-frequency control: {r_dense} node reads, wanted <= 128 (ordered walk reads key 0 bucket, not all 256)"
     );
 }
+
+#[test]
+fn distinct_page_on_one_equality_reads_one_live_member() {
+    let mut c = common::fixtures::connection();
+    run(&mut c, "CREATE RANGE INDEX idx FOR (n:N) ON (n.k)");
+    run(&mut c, "UNWIND range(0,255) AS i CREATE (:N {k:i%4,v:i})");
+    run(&mut c, "MATCH (n:N {v:1}) DELETE n");
+    for q in [
+        "PROFILE MATCH (n:N) WHERE n.k=1 RETURN DISTINCT n.k AS x ORDER BY x LIMIT 2",
+        "PROFILE MATCH (n:N {k:1}) RETURN DISTINCT n.k AS x ORDER BY x DESC LIMIT 1",
+    ] {
+        let r = run(&mut c, q);
+        assert_eq!(common::rows::first_column_ints(&r), vec![1]);
+        assert!(tree_metric(plan(&r), |m| m.reads.node_reads) <= 1);
+    }
+    for cond in ["n.k=9", "n.k=1 AND n.v=2"] {
+        let q = format!("MATCH (n:N) WHERE {cond} RETURN DISTINCT n.k AS x ORDER BY x LIMIT 2");
+        assert!(run(&mut c, &q).rows.is_empty());
+    }
+}
