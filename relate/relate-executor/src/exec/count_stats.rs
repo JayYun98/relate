@@ -6,7 +6,7 @@
 //! beside `count_stats_tests`, its contract tests (ADR-0387).
 
 use relate_core::Result;
-use relate_ir::{Clause, Direction, Projection};
+use relate_ir::{Clause, Direction, Expr, Projection};
 
 use crate::graph::CountProbe;
 use crate::overlay::ExecGraph;
@@ -39,7 +39,8 @@ use crate::exec::catalog::count_value;
 /// (round 3, F-1-4: a same-variable self-loop shape would answer from
 /// the pair count, which includes distinct-endpoint rels the scan
 /// excludes); the RETURN projects exactly one `count(*)` or `count(var)`
-/// with no DISTINCT, grouping, ORDER BY, SKIP or LIMIT. `count(var)`
+/// with no grouping or paging. DISTINCT is allowed only on a single
+/// node identity or its id. `count(var)`
 /// equals `count(*)` when the pattern binds the variable on every row
 /// it emits — the binding check is recognition, so it lives here.
 fn recognize_count_shape(clauses: &[Clause]) -> Option<(CountProbe, &Projection)> {
@@ -59,10 +60,28 @@ fn recognize_count_shape(clauses: &[Clause]) -> Option<(CountProbe, &Projection)
         return None;
     }
     let item = &items[0];
-    // The one count grammar (ADR-0217: the vocabulary's own classifier
-    // via `count_of`, never a re-derived name literal): `count(*)`, or
-    // `count(var)` — every other expression is the scan's.
-    let counted_var = count_of(&item.expr)?;
+    // A single population emits each bound node exactly once. Neither
+    // the node nor its integer ID can repeat or be null. Keep the shared
+    // count grammar unchanged for joins and grouped aggregates.
+    let counted_var = match &item.expr {
+        Expr::Function {
+            name,
+            distinct: true,
+            args,
+        } if pattern.rels.is_empty()
+            && name.with_str(relate_ir::classify_aggregate)
+                == Some(relate_ir::AggregateKind::Count) =>
+        {
+            let [arg] = args.as_slice() else {
+                return None;
+            };
+            Count::Of(match arg {
+                Expr::Variable(v) => v,
+                _ => relate_ir::id_call_variable(arg)?,
+            })
+        }
+        expr => count_of(expr)?,
+    };
     // Round 3, F-1-4: repeated node variables decline (the pair count
     // includes distinct-endpoint rels the same-variable shape excludes).
     if !node_vars_unique(pattern) {

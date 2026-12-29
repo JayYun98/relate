@@ -170,9 +170,9 @@ fn count_only_declines_the_shapes_the_stats_cannot_answer() {
         exec_cypher(&g, "MATCH (b:B:C) RETURN count(*) AS n").rows[0][0],
         Value::Int(1)
     );
-    // A WHERE, DISTINCT, grouping, SKIP or LIMIT disqualifies.
+    // A WHERE, DISTINCT property, grouping, SKIP or LIMIT disqualifies.
     declines_the_shortcircuit(&g, "MATCH (a:A) WHERE 1 = 1 RETURN count(*) AS n");
-    declines_the_shortcircuit(&g, "MATCH (a:A) RETURN count(DISTINCT a) AS n");
+    declines_the_shortcircuit(&g, "MATCH (a:A) RETURN count(DISTINCT a.k) AS n");
     declines_the_shortcircuit(&g, "MATCH (a:A) RETURN count(*) AS n SKIP 1");
     // An undirected rel counts both orientations, which the
     // one-directional pair counts cannot answer; the scan stays (here
@@ -382,4 +382,21 @@ fn count_only_declines_same_variable_self_loop_shapes() {
     // what keeps that divergence out of the answer.
     let r = exec_cypher(&g, "MATCH (a:A)-[:SELF]->(a:A) RETURN count(*) AS n");
     assert_eq!(r.rows[0][0], Value::Int(1));
+}
+
+#[test]
+fn distinct_node_identity_uses_one_population_only() {
+    let g = count_graph();
+    for (q, n) in [
+        ("MATCH (a:A) RETURN count(DISTINCT a) AS n", 1),
+        ("MATCH (a) RETURN count(DISTINCT id(a)) AS n", 2),
+        ("MATCH (a:Missing) RETURN count(DISTINCT id(a)) AS n", 0),
+    ] {
+        let result = count_only_stats_result(&ExecGraph::read(&g), &clauses_of(q))
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.rows[0][0], Value::Int(n));
+    }
+    declines_the_shortcircuit(&g, "MATCH (a:A)-[:R]->(b:B) RETURN count(DISTINCT a)");
+    declines_the_shortcircuit(&g, "MATCH (a:A) WHERE a.k=1 RETURN count(DISTINCT id(a))");
 }
