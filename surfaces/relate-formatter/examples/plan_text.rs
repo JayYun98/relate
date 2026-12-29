@@ -69,6 +69,7 @@ fn main() -> relate::Result<()> {
             outcome: relate_formatter::StatementOutcome {
                 query_type: result.header.query_type,
                 stats: result.stats.clone(),
+                aggregate_shortcut: None,
                 effect: result.effect,
             },
         },

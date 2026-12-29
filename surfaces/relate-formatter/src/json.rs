@@ -97,6 +97,11 @@ impl Formatter {
             for (key, value) in timing_members(&timings) {
                 line.insert(key.to_string(), value);
             }
+            if let Some(shortcut) = meta.outcome.aggregate_shortcut {
+                line.get_mut(crate::TIMINGS_KEY)
+                    .expect("timing_members includes timings")["aggregateShortcut"] =
+                    serde_json::json!(shortcut);
+            }
             write_json_line(w, &serde_json::Value::Object(line))?;
         }
         Ok(())

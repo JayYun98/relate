@@ -131,6 +131,7 @@ pub struct Connection {
     /// Connection-owned cancel token reused when neither a cancel handle nor
     /// a timeout is active, avoiding per-statement `CancelToken` allocations.
     idle_cancel_token: CancelToken,
+    aggregate_shortcut: Option<Arc<std::sync::OnceLock<crate::AggregateShortcut>>>,
     /// The host's cancel flag, handed to every statement's token
     /// (ADR-0870). wasm32 only: a native caller holds the statement's
     /// `CancelToken` itself.
@@ -175,6 +176,7 @@ pub(crate) fn fresh(inner: Arc<Shared>, namespace: ListedNamespace) -> Connectio
         statement_timeout: None,
         cancel_slot: std::sync::OnceLock::new(),
         idle_cancel_token: CancelToken::new(),
+        aggregate_shortcut: None,
         #[cfg(target_arch = "wasm32")]
         cancel_signal: None,
         access_mode: AccessMode::Write,
@@ -685,6 +687,22 @@ impl Connection {
         stream: Option<&mut stream::ConsumerStream<'_>>,
     ) -> QueryOutcome {
         self.run_query(cypher, params, token, stream)
+    }
+
+    /// CLI JSONL timings only. The slot follows the query onto its worker.
+    #[doc(hidden)]
+    pub fn query_with_aggregate_diagnostic(
+        &mut self,
+        cypher: &str,
+        params: BTreeMap<String, Value>,
+    ) -> Result<(QueryResult, Option<crate::AggregateShortcut>)> {
+        self.aggregate_shortcut = Some(Arc::default());
+        let result = self.query_with_params(cypher, params);
+        let shortcut = self
+            .aggregate_shortcut
+            .take()
+            .and_then(|slot| slot.get().cloned());
+        result.map(|rows| (rows, shortcut))
     }
 
     pub fn query_with_params(

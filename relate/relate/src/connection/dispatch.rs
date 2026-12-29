@@ -120,6 +120,14 @@ impl Connection {
                 other,
             ),
         };
+        if let (Some(slot), None) = (&mut self.aggregate_shortcut, profile_metrics) {
+            // A retry must not inherit a shortcut from a discarded attempt.
+            let _ = Arc::make_mut(slot).take();
+            let _ = query_guard
+                .progress()
+                .aggregate_shortcut
+                .set(Arc::clone(slot));
+        }
         let run = StatementRun {
             params,
             cypher,

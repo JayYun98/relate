@@ -19,6 +19,7 @@
 use std::collections::BTreeMap;
 
 use relate_core::{Result, Value};
+use relate_engine_api::{AggregateIndex, AggregatePath, AggregateShortcut, IndexKindSpec};
 use relate_ir::{Clause, Expr, OrderItem, Projection};
 use relate_names::SmallName;
 
@@ -305,7 +306,7 @@ pub(super) fn index_aggregates_result(
     let ts = graph.snapshot_ts();
     // The shape's reads, before any emission: the one-row fold/extremum
     // answer, or the grouped rows with their page.
-    let Some(read) = (match shape {
+    let Some((read, path, index)) = (match shape {
         Shape::DistinctCount => {
             if !index_distinct_count_enabled() || graph.has_property_defaults() {
                 return Ok(None);
@@ -334,14 +335,25 @@ pub(super) fn index_aggregates_result(
             }
             let mut row = Row::new();
             row.insert(items[0].output_name(0), count_value(count));
-            Some(Read::Row(row))
+            Some((
+                Read::Row(row),
+                AggregatePath::DistinctCount,
+                Some(AggregateIndex::Range),
+            ))
         }
-        Shape::Folds(folds) => fold_values(ctx, &label, &key, ts, folds)?.map(Read::Row),
+        Shape::Folds(folds) => fold_values(ctx, &label, &key, ts, folds)?
+            .map(|(row, index)| (Read::Row(row), AggregatePath::Folds, index)),
         Shape::BoundedExtrema { extrema, window } => {
-            bounded_extrema_values(ctx, &label, &key, ts, extrema, &window).map(Read::Row)
+            bounded_extrema_values(ctx, &label, &key, ts, extrema, &window).map(|row| {
+                (
+                    Read::Row(row),
+                    AggregatePath::BoundedExtrema,
+                    Some(AggregateIndex::Range),
+                )
+            })
         }
         Shape::Grouped { count_at, page } => group_values(ctx, &label, &key, ts, items, count_at)?
-            .map(|rows| Read::Grouped { rows, page }),
+            .map(|(rows, index)| (Read::Grouped { rows, page }, AggregatePath::Grouped, index)),
     }) else {
         return Ok(None);
     };
@@ -353,17 +365,45 @@ pub(super) fn index_aggregates_result(
     if !graph.sees_exact_base_stats() {
         return Ok(None);
     }
-    match read {
-        Read::Row(row) => {
-            let mut rows: Vec<Row> = vec![row];
-            let result = return_result(graph, items, clauses, &mut rows, scope)?;
-            Ok(Some(result))
-        }
+    let result = match read {
+        Read::Row(row) => return_result(graph, items, clauses, &mut [row], scope)?,
         Read::Grouped { rows, page } => {
-            let result = finish_grouped_rows(ctx, clauses, items, page, rows, scope)?;
-            Ok(Some(result))
+            finish_grouped_rows(ctx, clauses, items, page, rows, scope)?
         }
+    };
+    if let (Some(index), Some(slot)) = (
+        index,
+        ctx.query_progress.and_then(|p| p.aggregate_shortcut.get()),
+    ) {
+        slot.get_or_init(|| AggregateShortcut {
+            path,
+            index,
+            index_name: match index {
+                AggregateIndex::Range => range_index_name(graph, &label, &key),
+                AggregateIndex::Equality => None,
+            },
+            label,
+            property: key,
+        });
     }
+    Ok(Some(result))
+}
+
+/// A physical pair can be covered by more than one catalog entry. Only
+/// attach a name when the statement's schema identifies it unambiguously.
+fn range_index_name(
+    graph: &crate::overlay::ExecGraph<'_>,
+    label: &str,
+    key: &str,
+) -> Option<String> {
+    let mut matches = graph.index_facts().ok()?.into_iter().filter(|facts| {
+        facts.kind == IndexKindSpec::Range
+            && !facts.relationship
+            && facts.labels == [label]
+            && facts.properties.iter().any(|p| p == key)
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first.name)
 }
 
 /// What a recognized shape read, before the exactness window closes and
@@ -423,7 +463,7 @@ fn fold_values(
     key: &str,
     ts: u64,
     folds: Vec<FoldItem>,
-) -> Result<Option<Row>> {
+) -> Result<Option<(Row, Option<AggregateIndex>)>> {
     let base = ctx.graph.base();
     // ADR-0665 A/B (measured ordering): behind the declared postings, the
     // attached store's columnar fold — pre-built at attach, one pass over
@@ -444,9 +484,11 @@ fn fold_values(
                     .into_iter()
                     .zip(values)
                     .map(|(item, value)| (item.name, Some(value))),
-            ));
+            )
+            .map(|row| (row, None)));
         }
     }
+    let mut index = AggregateIndex::Range;
     let pairs: Vec<(String, Option<Value>)> = folds
         .into_iter()
         .map(|item| {
@@ -460,13 +502,16 @@ fn fold_values(
                         count += 1;
                         Ok(())
                     })?
-                    .map(|()| count_value(count))
+                    .map(|source| {
+                        index = source;
+                        count_value(count)
+                    })
                 }
             };
             Ok((item.name, value))
         })
         .collect::<Result<_>>()?;
-    Ok(collect_fold_row(pairs))
+    Ok(collect_fold_row(pairs).map(|row| (row, Some(index))))
 }
 
 /// One row per distinct value of `key` (the first-seen representation, as
@@ -480,7 +525,7 @@ fn group_values(
     ts: u64,
     items: &[Projection],
     count_at: usize,
-) -> Result<Option<Vec<Row>>> {
+) -> Result<Option<(Vec<Row>, Option<AggregateIndex>)>> {
     let graph = ctx.graph;
     // ADR-0463: the group table is a retained container, charged as groups
     // land; its size is the distinct values, not the nodes.
@@ -494,24 +539,26 @@ fn group_values(
     // walk, which declines for the same missing pair.
     let base = graph.base();
     let labels = [label.to_string()];
-    let mut served = false;
-    if !base.range_serves_key(&labels, key) {
-        if let Some(pairs) = base.prop_store_grouped_counts(&labels, key, ts) {
-            for (value, count) in pairs {
-                groups.add_one(graph, &mut retained, &value, count)?;
-            }
-            served = true;
+    let store_counts = if base.range_serves_key(&labels, key) {
+        None
+    } else {
+        base.prop_store_grouped_counts(&labels, key, ts)
+    };
+    let index = if let Some(pairs) = store_counts {
+        for (value, count) in pairs {
+            groups.add_one(graph, &mut retained, &value, count)?;
         }
-    }
-    if !served {
+        None
+    } else {
         let walk = base.for_each_posted_value_at(label, key, ts, |value| {
             groups.add_one(graph, &mut retained, value, 1)
         });
         // The walk's decline is the shape's decline; its error propagates.
-        let Some(()) = walk? else {
+        let Some(source) = walk? else {
             return Ok(None);
         };
-    }
+        Some(source)
+    };
     // The nodes holding no value: the label's exact live count less the
     // counted ones, read in the same exactness window.
     // The walk's one decline protocol: a null group that cannot be read
@@ -525,7 +572,7 @@ fn group_values(
         // the group's key in the other — shortcut_common's row shape.
         grouped_row(&names, count_at, keys, count)
     })?;
-    Ok(Some(rows))
+    Ok(Some((rows, index)))
 }
 
 /// The grouped answer's synthesized null group: the label's exact live

@@ -40,9 +40,10 @@ pub use redo::{
     MAX_ONTOLOGY_SPEC_BYTES,
 };
 pub use tx_registry::{
-    canonical_transaction_id, format_transaction_id, parse_transaction_id, LiveQueryProgress,
-    LiveQuerySnapshot, LiveTransactionSnapshot, QueryProgressSnapshot, QueryStatus,
-    TerminateOutcome, TransactionRegistry, TransactionStatus,
+    canonical_transaction_id, format_transaction_id, parse_transaction_id, AggregateIndex,
+    AggregatePath, AggregateShortcut, LiveQueryProgress, LiveQuerySnapshot,
+    LiveTransactionSnapshot, QueryProgressSnapshot, QueryStatus, TerminateOutcome,
+    TransactionRegistry, TransactionStatus,
 };
 pub use writable::{WritableQueryEngine, WriteRequest};
 pub use write::{CommitGroup, CommittedSlot, FollowBatch, WriteEngine};

@@ -3,6 +3,34 @@
 use relate_core::atomic64::AtomicU64;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
+
+/// The first index-backed aggregate that returned an answer in this attempt.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct AggregateShortcut {
+    pub path: AggregatePath,
+    pub index: AggregateIndex,
+    pub label: String,
+    pub property: String,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "indexName")]
+    pub index_name: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AggregatePath {
+    DistinctCount,
+    Folds,
+    BoundedExtrema,
+    Grouped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum AggregateIndex {
+    Range,
+    Equality,
+}
 
 use relate_core::Value;
 
@@ -11,12 +39,15 @@ macro_rules! define_query_progress {
         /// Lock-free atomic counters for live query progress.
         pub struct LiveQueryProgress {
             $( $field: AtomicU64, )*
+            /// Installed only for an ordinary query requesting CLI diagnostics.
+            pub aggregate_shortcut: OnceLock<Arc<OnceLock<AggregateShortcut>>>,
         }
 
         impl LiveQueryProgress {
             pub const fn new() -> Self {
                 Self {
                     $( $field: AtomicU64::new(0), )*
+                    aggregate_shortcut: OnceLock::new(),
                 }
             }
 

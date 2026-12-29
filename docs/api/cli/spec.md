@@ -2908,6 +2908,15 @@ the complete list. A failure prints the [error
 envelope](#query-run-errors) as in the other JSON modes. New fields may be
 added; existing ones are never renamed.
 
+Only `--jsonl --timings` can add `timings.aggregateShortcut`. For example,
+`{"path":"distinctCount","index":"RANGE","label":"N","property":"k","indexName":"n_k"}`
+identifies the first index-backed aggregate that supplied an answer in the
+statement. The path is `distinctCount`, `folds` (min/max/count), `boundedExtrema`
+or `grouped`. The index is a `RANGE` or an existing `EQUALITY` pair; only
+a RANGE pair with a unique catalog name includes `indexName`. A scan,
+a column-store answer, `EXPLAIN` and `PROFILE` omit the field. This is an
+execution fact, not a time or an estimate of physical reads.
+
 ## Help and usage errors
 
 Top-level `relate --help` (or `-h`) prints usage to stdout and exits 0.
@@ -3063,7 +3072,7 @@ See the [executable help example](examples/help.md).
 | `--classify` | off | `query` verb only (the bare path-first form rejects it as an unknown flag, exit 2): classify each statement instead of executing it (ADR-0773) — the plan-derived query type, plan tree and plan-time notifications of the statement as typed, rendered like an `EXPLAIN` result (`queryType` in the machine modes). See [`--classify`](#classifying-a-statement-without-running-it----classify-adr-0773) |
 | `--json` / `--csv` / `--jsonl` / `--markdown` / `--toon` | auto: `table` on a terminal, `jsonl` otherwise (ADR-0107), `toon` when agent mode is in effect ([ADR-0426](#agent-mode-adr-0407)) | Output format shortcuts; an explicit shortcut always overrides the default. `json` renders indented on a terminal and compact (one line) when stdout is piped or redirected (ADR-0240) |
 | `--pretty` | off | Force indented `json` output even when stdout is not a terminal (ADR-0240); ignored by the other modes |
-| `--timings` | off | Append the per-statement terminal timing line to `--jsonl` output (ADR-0581): one keyed `{"timings": {...}, "planCache": "..."}` line after any plan and `rowCap` lines — a zero-row statement emits exactly that line. Without it the jsonl stream is pure rows. Ignored by the other modes: `--json` and `--mode envelope` always carry the timing rider, `--toon` its terminal entries |
+| `--timings` | off | Append the per-statement terminal timing line to `--jsonl` output (ADR-0581): one keyed `{"timings": {...}, "planCache": "..."}` line after any plan and `rowCap` lines — a zero-row statement emits exactly that line. For an ordinary query, `timings.aggregateShortcut` identifies the first index-backed aggregate that supplied an answer (see above). Without the flag the jsonl stream is pure rows. Ignored by the other modes: `--json` and `--mode envelope` always carry the timing rider, `--toon` its terminal entries |
 | `--mode MODE` | auto: `table` on a terminal, `jsonl` otherwise (ADR-0107), `toon` when agent mode is in effect ([ADR-0426](#agent-mode-adr-0407)) | `table`, `csv`, `json`, `jsonl`, `envelope`, `markdown`, `cypher`, `toon`, `speedscope`; an explicit `--mode` always overrides the default. `envelope` is [the result envelope](#result-envelope); `toon` is the compact TOON tabular form (one `rows[N]{cols}:` header plus one line per row, nested values inline JSON; ADR-0239); `speedscope` exports a `PROFILE` plan tree as one speedscope evented-profile JSON document ([Speedscope export](#speedscope-export), below) |
 | `--format MODE` | as `--mode` | Documented alias of `--mode` (the neo4j-cli spelling, ADR-0239). `--output`/`-o` stay errors whose did-you-mean names `--format` |
 | `--noheader` | off | Suppress column headers |

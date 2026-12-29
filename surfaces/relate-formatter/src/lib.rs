@@ -374,6 +374,8 @@ pub struct StatementMeta<'a> {
 pub struct StatementOutcome {
     pub query_type: relate::QueryType,
     pub stats: relate::QueryStats,
+    /// The ordinary query's first index-backed aggregate, for JSONL timings only.
+    pub aggregate_shortcut: Option<relate::AggregateShortcut>,
     pub effect: relate::StatementEffect,
 }
 
@@ -386,6 +388,7 @@ impl Default for StatementOutcome {
         Self {
             query_type: relate::QueryType::Read,
             stats: relate::QueryStats::default(),
+            aggregate_shortcut: None,
             effect: relate::StatementEffect::None,
         }
     }

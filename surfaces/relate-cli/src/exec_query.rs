@@ -165,6 +165,7 @@ fn rows_for_render(
 /// plan document (ADR-0628) or render error while preserving `r.effect`.
 fn render_ok_run(
     r: &relate::QueryResult,
+    aggregate_shortcut: Option<relate::AggregateShortcut>,
     formatter: &Formatter,
     opts: RenderOpts,
     out: &mut dyn io::Write,
@@ -213,6 +214,7 @@ fn render_ok_run(
             outcome: relate_formatter::StatementOutcome {
                 query_type: r.header.query_type,
                 stats: r.stats.clone(),
+                aggregate_shortcut,
                 effect: r.effect,
             },
         },
@@ -259,9 +261,11 @@ fn exec_relate_query_to(
     conn.set_statement_timeout(opts.timeout.filter(|limit| !limit.is_zero()));
     let params = params.clone();
     let result = if opts.classify {
-        conn.classify(query, params)
+        conn.classify(query, params).map(|r| (r, None))
+    } else if formatter.render_timings && matches!(formatter.mode, relate_formatter::Mode::Jsonl) {
+        conn.query_with_aggregate_diagnostic(query, params)
     } else {
-        conn.query_with_params(query, params)
+        conn.query_with_params(query, params).map(|r| (r, None))
     };
     if let (Err(relate::Error::TimedOut { .. }), Some(limit)) = (
         result.as_ref().map_err(relate::Error::unlocated),
@@ -273,7 +277,7 @@ fn exec_relate_query_to(
         );
     }
     match result {
-        Ok(r) => render_ok_run(&r, formatter, opts, out, diagnostics),
+        Ok((r, shortcut)) => render_ok_run(&r, shortcut, formatter, opts, out, diagnostics),
         Err(e) => StatementRun::failed_with_code(
             Some(errors::classified_code_name(&e)),
             errors::report_query_error_to(

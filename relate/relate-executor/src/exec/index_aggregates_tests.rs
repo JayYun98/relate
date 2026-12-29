@@ -242,6 +242,30 @@ fn counts_use_only_a_pair_that_already_exists() {
 }
 
 #[test]
+fn aggregate_shortcut_diagnostic_requires_a_complete_answer() {
+    use relate_engine_api::{AggregateIndex, LiveQueryProgress};
+    use std::sync::Arc;
+
+    let g = setup_unindexed();
+    g.equality_postings("P", "age", &Value::Int(3));
+    let view = ExecGraph::read(&g);
+    let progress = Arc::new(LiveQueryProgress::new());
+    let slot = progress.aggregate_shortcut.get_or_init(Arc::default);
+    let params = BTreeMap::new();
+    let ctx = ExecCtx::new(&view, &params).with_query_progress(Some(&progress));
+    let run =
+        |query| stats_short_circuit(ctx, &clauses_of(query), &[Row::new()], Scope::None).unwrap();
+
+    // The count can read the built pair, but min cannot. The entire fold declines.
+    assert!(run("MATCH (n:P) RETURN count(n.age), min(n.age)").is_none());
+    assert!(slot.get().is_none());
+    assert!(run(FOLDS[1]).is_some());
+    let shortcut = slot.get().unwrap();
+    assert_eq!(shortcut.index, AggregateIndex::Equality);
+    assert!(shortcut.index_name.is_none());
+}
+
+#[test]
 fn views_that_are_not_the_latest_state_decline() {
     let g = setup_indexed();
     let old = g.commit_ts();

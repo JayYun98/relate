@@ -129,7 +129,7 @@ impl Graph {
         key: &str,
         ts: u64,
         mut f: impl FnMut(&Value) -> Result<()>,
-    ) -> Result<Option<()>> {
+    ) -> Result<Option<relate_engine_api::AggregateIndex>> {
         let Some(pair) = self.string_pair_id(label, key) else {
             return Ok(None);
         };
@@ -167,6 +167,7 @@ impl Graph {
             }
             // Counted once the fold was served, never when it declined.
             self.record_range_read(pair.0, pair.1);
+            Ok(Some(relate_engine_api::AggregateIndex::Range))
         } else {
             if !self.prop_pair_built(pair) {
                 return Ok(None);
@@ -202,7 +203,7 @@ impl Graph {
                     &mut f,
                 )?;
             }
+            Ok(Some(relate_engine_api::AggregateIndex::Equality))
         }
-        Ok(Some(()))
     }
 }

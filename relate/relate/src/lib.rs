@@ -277,6 +277,8 @@ pub use token_budget::TokenPoolSnapshot;
 use checkpoint::Trigger;
 use commit_timing::{format_commit_timing, CommitTimingBuf};
 use relate_core::ListedNamespace;
+#[doc(hidden)]
+pub use relate_engine_api::AggregateShortcut;
 /// The redo vocabulary a replicated record carries — the element type of
 /// [`Database::apply_replicated`]'s argument, so it needs the public path a
 /// public signature requires.

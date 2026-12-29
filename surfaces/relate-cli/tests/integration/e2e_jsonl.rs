@@ -113,6 +113,63 @@ fn test_jsonl_default_is_pure_rows() {
     );
 }
 
+#[test]
+fn test_jsonl_timings_report_only_served_aggregate_shortcuts() {
+    let setup = "CREATE RANGE INDEX n_k FOR (n:N) ON (n.k);
+                 CREATE RANGE INDEX n_id FOR (n:N) ON (n.seq);
+                 UNWIND range(0, 63) AS i CREATE (:N {k: i % 4, seq: i})";
+    let count = "MATCH (n:N) RETURN count(DISTINCT n.k) AS c";
+    let batch = format!(
+        "{setup}; {count}; PROFILE {count}; EXPLAIN {count}; {count};
+         SHOW INDEXES YIELD name, readCount WHERE name = 'n_k' RETURN readCount;
+         MATCH (n:N) RETURN min(n.k) AS lo;
+         MATCH (n:N) RETURN count(DISTINCT n.seq) AS many;
+         MATCH (n:N) RETURN n.k, count(*) AS c;
+         MATCH (n:N) WHERE n.k >= 2 RETURN max(n.k) AS hi"
+    );
+    let (status, stdout, stderr) = run_cli(Opts::new(&["--jsonl", "--timings", "-c", &batch]));
+    assert!(status.success(), "{stderr}");
+    let timings: Vec<_> = stdout
+        .lines()
+        .filter(|line| support::timing_terminal_line(line))
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["timings"].clone())
+        .collect();
+    assert_eq!(timings.len(), 12, "{stdout}");
+    for i in [0, 1, 2, 4, 5, 7, 9] {
+        assert!(
+            timings[i].get("aggregateShortcut").is_none(),
+            "{i}: {stdout}"
+        );
+    }
+    for (i, path) in [
+        (3, "distinctCount"),
+        (6, "distinctCount"),
+        (8, "folds"),
+        (10, "grouped"),
+        (11, "boundedExtrema"),
+    ] {
+        assert_eq!(
+            timings[i]["aggregateShortcut"],
+            serde_json::json!({
+                "path": path, "index": "RANGE", "label": "N", "property": "k", "indexName": "n_k"
+            }),
+            "{i}: {stdout}"
+        );
+    }
+    assert!(
+        stdout.lines().any(|line| line == r#"{"readCount":2}"#),
+        "{stdout}"
+    );
+
+    let plain = format!("{setup}; {count}");
+    let (status, stdout, stderr) = run_cli(Opts::new(&["--jsonl", "-c", &plain]));
+    assert!(status.success(), "{stderr}");
+    assert_eq!(stdout.trim(), r#"{"c":4}"#);
+    let (status, stdout, stderr) = run_cli(Opts::new(&["--json", "--timings", "-c", &plain]));
+    assert!(status.success(), "{stderr}");
+    assert!(!stdout.contains("aggregateShortcut"), "{stdout}");
+}
+
 /// ADR-0581: `--timings` opts the jsonl stream back into the terminal
 /// timing line — one keyed line after the rows closes the stream.
 #[test]
