@@ -33,16 +33,19 @@ fn is_small_range_in_list(expr: &Expr, params: &BTreeMap<String, Value>) -> bool
     match expr {
         Expr::List(xs) => {
             xs.len() <= SMALL_IN_LIST_CROSSOVER
-                && xs
-                    .iter()
-                    .all(|v| matches!(v, Expr::Int(_) | Expr::String(_)))
+                && xs.iter().all(|v| {
+                    matches!(
+                        v.seek_value(params),
+                        Some(Value::Int(_) | Value::String(_) | Value::Null)
+                    )
+                })
         }
         Expr::Parameter(name) => match params.get(name) {
             Some(Value::List(xs)) => {
                 xs.len() <= SMALL_IN_LIST_CROSSOVER
                     && xs
                         .iter()
-                        .all(|v| matches!(v, Value::Int(_) | Value::String(_)))
+                        .all(|v| matches!(v, Value::Int(_) | Value::String(_) | Value::Null))
             }
             _ => false,
         },
@@ -50,7 +53,7 @@ fn is_small_range_in_list(expr: &Expr, params: &BTreeMap<String, Value>) -> bool
             xs.len() <= SMALL_IN_LIST_CROSSOVER
                 && xs
                     .iter()
-                    .all(|v| matches!(v, Value::Int(_) | Value::String(_)))
+                    .all(|v| matches!(v, Value::Int(_) | Value::String(_) | Value::Null))
         }
         _ => false,
     }

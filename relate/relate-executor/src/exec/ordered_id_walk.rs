@@ -441,15 +441,20 @@ pub(super) fn unbound_scan_eligible(
 
 fn is_small_int_list(expr: &Expr, params: &BTreeMap<String, Value>, max_len: usize) -> bool {
     match expr {
-        Expr::List(xs) => xs.len() <= max_len && xs.iter().all(|v| matches!(v, Expr::Int(_))),
+        Expr::List(xs) => {
+            xs.len() <= max_len
+                && xs
+                    .iter()
+                    .all(|v| matches!(v.seek_value(params), Some(Value::Int(_) | Value::Null)))
+        }
         Expr::Parameter(name) => match params.get(name) {
             Some(Value::List(xs)) => {
-                xs.len() <= max_len && xs.iter().all(|v| matches!(v, Value::Int(_)))
+                xs.len() <= max_len && xs.iter().all(|v| matches!(v, Value::Int(_) | Value::Null))
             }
             _ => false,
         },
         Expr::RuntimeValue(Value::List(xs)) => {
-            xs.len() <= max_len && xs.iter().all(|v| matches!(v, Value::Int(_)))
+            xs.len() <= max_len && xs.iter().all(|v| matches!(v, Value::Int(_) | Value::Null))
         }
         _ => false,
     }

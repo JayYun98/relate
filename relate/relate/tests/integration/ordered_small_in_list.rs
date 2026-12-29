@@ -197,3 +197,16 @@ fn small_in_lists_decline_ordered_walk_and_seek_directly() {
         "high-frequency control: {r_dense} node reads, wanted <= 128 (ordered walk reads key 0 bucket, not all 256)"
     );
 }
+
+#[test]
+fn small_lists_with_parameter_members_and_null_still_seek() {
+    let mut c = common::fixtures::connection();
+    run(&mut c, "CREATE RANGE INDEX n_k FOR (n:N) ON (n.k)");
+    run(&mut c, "UNWIND range(0,127) AS i CREATE (:N {k:i})");
+    for expr in ["id(n)", "n.k"] {
+        let q=format!("PROFILE MATCH (n:N) WHERE {expr} IN [$id,null,126,$id] RETURN {expr} AS x ORDER BY x DESC LIMIT 3");
+        let r = run_with_params(&mut c, &q, params(&[("id", int(127))]));
+        assert_eq!(common::rows::first_column_ints(&r), vec![127, 126]);
+        assert!(tree_metric(plan(&r), |m| m.reads.node_reads) <= 2);
+    }
+}
