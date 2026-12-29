@@ -249,3 +249,45 @@ fn secondary_order_by_keys_keep_full_scan_to_preserve_tie_breaking() {
         "expected full scan (>= 10 reads) for secondary ORDER BY, got {read}"
     );
 }
+
+#[test]
+fn literal_zero_skip_keeps_first_page_proof() {
+    let mut c = connection();
+    run(&mut c, "CREATE RANGE INDEX n_k FOR (n:N) ON (n.k)");
+    run(&mut c, "UNWIND range(1,64) AS i CREATE (:N {k:i})");
+    run(&mut c, "CREATE (:N)");
+    let q = "MATCH (n:N) RETURN n.k ORDER BY n.k SKIP 0 LIMIT 2";
+    assert_eq!(first_column_ints(&run(&mut c, q)), vec![1, 2]);
+    assert!(reads(&mut c, q) <= 2);
+    let tail = run(
+        &mut c,
+        "MATCH (n:N) RETURN n.k ORDER BY n.k SKIP 63 LIMIT 2",
+    );
+    assert_eq!(tail.rows, vec![vec![Value::Int(64)], vec![Value::Null]]);
+    let all = run(
+        &mut c,
+        "MATCH (n:N) RETURN n.k ORDER BY n.k SKIP 0 LIMIT 65",
+    );
+    assert_eq!(all.rows.len(), 65);
+    assert_eq!(all.rows[64][0], Value::Null);
+}
+
+#[test]
+fn cached_first_page_rechecks_offset_on_each_execution() {
+    let mut c = connection();
+    run(&mut c, "CREATE RANGE INDEX n_k FOR (n:N) ON (n.k)");
+    run(&mut c, "UNWIND range(1,64) AS i CREATE (:N {k:i})");
+    run(&mut c, "CREATE (:N)");
+    let q = "MATCH (n:N) RETURN n.k ORDER BY n.k SKIP $s LIMIT 2";
+    for off in [0, 1, 0] {
+        let args = params(&[("s", int(off))]);
+        let result = run_with_params(&mut c, q, args.clone());
+        assert_eq!(first_column_ints(&result), vec![off + 1, off + 2]);
+        let n = reads_with_params(&mut c, q, args);
+        if off == 0 {
+            assert!(n <= 2);
+        } else {
+            assert!(n >= 64);
+        }
+    }
+}
