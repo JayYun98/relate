@@ -33,7 +33,7 @@ use crate::exec::catalog::count_value;
 /// one population ([`node_population`]): exactly one plain label, or —
 /// LABS-851 — no label at all (the whole-population arms: the total
 /// node count, the per-type and total rel counts); its rel — when present — is
-/// single-hop, single-type or untyped, property-free, predicate-free and
+/// single-hop, statically typed or untyped, property-free, predicate-free and
 /// directed (`Both` counts both orientations, which the one-directional
 /// counts cannot answer); the pattern's node variables do not repeat
 /// (round 3, F-1-4: a same-variable self-loop shape would answer from
@@ -123,9 +123,14 @@ fn recognize_count_shape(clauses: &[Clause]) -> Option<(CountProbe, &Projection)
                 Some(CountProbe::RelType(rel_type.to_string()))
             }
             (Pop::Any, Pop::Any, []) => Some(CountProbe::AllRels),
+            // Each directed relationship has one type. Repeated names
+            // denote the same alternative, not extra matches.
+            (Pop::Any, Pop::Any, types) => Some(CountProbe::RelTypes(
+                types.iter().map(|(name, _)| name.to_string()).collect(),
+            )),
             // One labeled endpoint beside one unlabeled endpoint (the
             // (label, type) side counts are not maintained — the
-            // LABS-851 follow-up arm), a type alternation, or a shape
+            // LABS-851 follow-up arm), or a shape
             // the per-label counts cannot mirror — the scan answers.
             _ => None,
         }

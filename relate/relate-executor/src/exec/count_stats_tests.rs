@@ -149,8 +149,8 @@ fn count_only_declines_the_shapes_between_the_population_arms() {
         Value::Int(1)
     );
     declines_the_shortcircuit(&g, "MATCH ()-[:R]->(b:B) RETURN count(*) AS n");
-    // A type alternation and a var-length hop change the row set.
-    declines_the_shortcircuit(&g, "MATCH ()-[r:R|SELF]->() RETURN count(*) AS n");
+    // An undirected alternation and a var-length hop change the row set.
+    declines_the_shortcircuit(&g, "MATCH ()-[r:R|SELF]-() RETURN count(*) AS n");
     declines_the_shortcircuit(&g, "MATCH ()-[*]->() RETURN count(*) AS n");
 }
 
@@ -382,4 +382,21 @@ fn count_only_declines_same_variable_self_loop_shapes() {
     // what keeps that divergence out of the answer.
     let r = exec_cypher(&g, "MATCH (a:A)-[:SELF]->(a:A) RETURN count(*) AS n");
     assert_eq!(r.rows[0][0], Value::Int(1));
+}
+
+#[test]
+fn count_directed_alternatives_once_per_type() {
+    let g = count_graph();
+    for (q, n) in [
+        ("MATCH ()-[:R|SELF|R]->() RETURN count(*) AS n", 2),
+        ("MATCH ()<-[r:R|MISSING]-() RETURN count(r) AS n", 1),
+        ("MATCH ()-[:X|Y]->() RETURN count(*) AS n", 0),
+    ] {
+        let answer = count_only_stats_result(&ExecGraph::read(&g), &clauses_of(q))
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer.rows[0][0], Value::Int(n));
+    }
+    declines_the_shortcircuit(&g, "MATCH (a)-[:R|SELF]->(a) RETURN count(*)");
+    declines_the_shortcircuit(&g, "MATCH (:A)-[:R|SELF]->(:B) RETURN count(*)");
 }

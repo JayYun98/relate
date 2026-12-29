@@ -201,6 +201,8 @@ pub(crate) enum CountProbe {
     /// One rel type over unlabeled endpoints (`MATCH ()-[r:T]->()`): the
     /// per-type live count (`rel_type_counts`).
     RelType(String),
+    /// Union of disjoint types, resolved inside a single count window.
+    RelTypes(std::collections::BTreeSet<String>),
     /// [`CountProbe::RelType`] for an already-resolved token id: the one
     /// by-id read both spellings end in.
     RelTypeId(RelTypeId),
@@ -963,6 +965,10 @@ impl Graph {
                     self.interner.rel_type_id(name)
                 })
             }
+            CountProbe::RelTypes(names) => names.into_iter().fold(0u64, |sum, name| {
+                sum.checked_add(self.probe_count_under(CountProbe::RelType(name), stats))
+                    .expect("rel-type total overflow: a sum past u64 is a broken store")
+            }),
             CountProbe::RelTypeId(id) => stats.rel.rel_type_counts.get(&id).copied().unwrap_or(0),
             CountProbe::AllRels => stats
                 .rel
