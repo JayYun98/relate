@@ -458,3 +458,22 @@ fn dense_skip_declines_for_distinct_non_id_order_and_varlen_rel() {
     let r_varlen = run(&mut c, "MATCH (a)-[r*1]->(b) RETURN size(r) LIMIT 3");
     assert_eq!(col_ints(&r_varlen, 0), vec![1, 1, 1]);
 }
+
+#[test]
+fn undirected_id_equality_keeps_both_orientations_and_one_loop() {
+    let (_db, mut c) = build_chain_db(64);
+    run(&mut c, "MATCH (n:Item {v:63}) CREATE (n)-[:KNOWS]->(n)");
+    for (id, expected) in [(62, vec![62, 63]), (63, vec![63]), (64, vec![])] {
+        let q = "PROFILE MATCH (a)-[r:KNOWS]-(b) WHERE $id=id(r) RETURN a.v AS x ORDER BY x";
+        let res = run_with_params(
+            &mut c,
+            q,
+            BTreeMap::from([("id".to_owned(), Value::Int(id))]),
+        );
+        assert_eq!(col_ints(&res, 0), expected);
+        assert!(profile_db_hits(&res) <= 5);
+    }
+    assert!(run(&mut c, "MATCH ()-[r:OTHER]-() WHERE id(r)=62 RETURN r")
+        .rows
+        .is_empty());
+}
