@@ -1,8 +1,10 @@
 //! The leapfrog candidate stream (ADR-0951, ADR-1031): when a query's required
 //! leaves (the `Must` spine, [`EvalGroup::required_leaves`], and a
 //! mandatory group's only live alternative) are all seekable posting
-//! lists, the merge visits only the documents every
-//! required leaf carries. It leapfrogs the required leaves, rarest first:
+//! lists, the merge visits only the documents every required leaf carries.
+//! A mandatory exact OR can also propose documents as one multi-cursor
+//! list when it costs less than driving from the rarest required leaf.
+//! It leapfrogs the required lists, rarest first:
 //! the rarest leaf proposes a document, each other required leaf seeks to
 //! it ([`Source::next_ge`]), and a leaf that lands past it raises the
 //! proposal for the whole round. Every other cursor (a `Should` or
@@ -19,6 +21,7 @@
 //! wildcard or phrase) keep the sequential frontier.
 
 use super::bool_tree::{Cursor, EvalGroup};
+use super::merge::HEAP_FROM;
 use crate::overlay::ExecGraph;
 use relate_core::Result;
 
@@ -47,7 +50,7 @@ enum Head {
 /// The candidate stream of one leapfrog merge.
 pub(super) struct Leapfrog {
     heads: Vec<Head>,
-    /// The cursor indexes of each required leaf, rarest leaf first.
+    /// Each list unions its cursor heads; the lists intersect, driver first.
     required: Vec<Vec<usize>>,
     /// Whether each cursor belongs to a required leaf; every other cursor is
     /// read at surviving documents only. The per-cursor state (`heads`, the
@@ -70,10 +73,14 @@ impl Leapfrog {
             Join::Sequential => return None,
             Join::Cost | Join::Leapfrog => rarest_first(eval, cursors)?,
         };
-        if join == Join::Cost && !seeking_is_cheaper(cursors, &rarest) {
+        let union = union_driver(eval, cursors, &rarest);
+        if union.is_none() && join == Join::Cost && !seeking_is_cheaper(cursors, &rarest) {
             return None;
         }
-        let required = rarest.leaves;
+        let mut required = rarest.leaves;
+        if let Some(driver) = union {
+            required.insert(0, driver.collect());
+        }
         let mut is_required = vec![false; cursors.len()];
         for &at in required.iter().flatten() {
             is_required[at] = true;
@@ -109,17 +116,16 @@ impl Leapfrog {
         }
     }
 
-    /// The first document at or past `target` any cursor of required leaf
-    /// `leaf` carries.
-    fn leaf_at_or_after(
+    /// The first document at or past `target` on any cursor of this list.
+    fn list_at_or_after(
         &mut self,
         cursors: &mut [Cursor<'_>],
-        leaf: usize,
+        list: usize,
         target: u32,
     ) -> Option<u32> {
         let mut first = None;
-        for i in 0..self.required[leaf].len() {
-            let at = self.required[leaf][i];
+        for i in 0..self.required[list].len() {
+            let at = self.required[list][i];
             if let Some(doc) = self.at_or_after(cursors, at, target) {
                 first = Some(first.map_or(doc, |best: u32| best.min(doc)));
             }
@@ -143,8 +149,8 @@ impl Leapfrog {
         };
         'round: loop {
             graph.cancel_tick()?;
-            for leaf in 0..self.required.len() {
-                let Some(doc) = self.leaf_at_or_after(cursors, leaf, candidate) else {
+            for list in 0..self.required.len() {
+                let Some(doc) = self.list_at_or_after(cursors, list, candidate) else {
                     self.next_target = None;
                     return Ok(None);
                 };
@@ -270,4 +276,51 @@ fn seeking_is_cheaper(cursors: &[Cursor<'_>], rarest: &Rarest) -> bool {
         }
     }
     rarest.driver_df as f64 * (1.0 + seeks) < merge
+}
+
+/// Keep the linear head scan below the frontier's heap crossover. Charge
+/// every union entry a full head scan and seeks on all seekable lists, and
+/// require even this upper estimate to beat reading the shortest required
+/// leaf alone. Only the winning cursor range is retained, never document ids.
+fn union_driver(
+    eval: &EvalGroup,
+    cursors: &[Cursor<'_>],
+    rarest: &Rarest,
+) -> Option<std::ops::Range<usize>> {
+    if cursors.len() < 3 || rarest.driver_df <= 2 {
+        return None;
+    }
+    let mut best = None;
+    let mut best_cost = rarest.driver_df as f64;
+    let mut seek_cost = None;
+    eval.visit_required_unions(&mut |leaves| {
+        let start = cursors.partition_point(|c| c.leaf < leaves.start);
+        let end = cursors.partition_point(|c| c.leaf < leaves.end);
+        let group = &cursors[start..end];
+        if !(2..HEAP_FROM).contains(&group.len()) || group[0].leaf == group[group.len() - 1].leaf {
+            return;
+        }
+        let Some(df) = group
+            .iter()
+            .try_fold(0usize, |sum, c| sum.checked_add(c.stream.seekable_df()?))
+        else {
+            return;
+        };
+        if df >= rarest.driver_df {
+            return;
+        }
+        let seeks = seek_cost.get_or_insert_with(|| {
+            cursors
+                .iter()
+                .filter_map(|c| c.stream.seekable_df())
+                .map(|n| (n.max(1) as f64).log2())
+                .sum::<f64>()
+        });
+        let cost = df as f64 * (group.len() as f64 + *seeks);
+        if cost < best_cost {
+            best_cost = cost;
+            best = Some(start..end);
+        }
+    });
+    best
 }

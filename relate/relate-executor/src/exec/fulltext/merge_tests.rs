@@ -330,7 +330,7 @@ fn ineligible_shapes_keep_the_sequential_merge() {
 fn eligible_shapes_the_cost_comparison_keeps_sequential() {
     let g = skewed_store();
     let graph = ExecGraph::read(&g);
-    for query in ["common AND (needle OR pin)", "common AND NOT needle"] {
+    for query in ["common AND (needle OR half)", "common AND NOT needle"] {
         let sequential = scan_with(&graph, "sk", query, Join::Sequential);
         let leapfrog = scan_with(&graph, "sk", query, Join::Leapfrog);
         assert_eq!(sequential.2, leapfrog.2, "{query:?}");
@@ -506,18 +506,39 @@ fn a_mandatory_groups_only_live_alternative_drives_the_intersection() {
     }
 }
 
-/// The spine is unchanged where no single leaf is entailed: two live
-/// alternatives leave the group requiring no particular leaf, and a lone
-/// live alternative that cannot seek keeps the sequential merge. Both answer
-/// what the sequential merge answers.
 #[test]
-fn live_alternatives_that_do_not_single_out_a_seekable_leaf() {
+fn mandatory_exact_unions_drive_once_per_document_and_keep_every_addend() {
     let g = skewed_store();
     let graph = ExecGraph::read(&g);
+    for (index, query, reads, scored) in [
+        ("sk", "common AND (lone OR needle)", 10, 5),
+        ("sk", "(needle OR twin) AND common", 16, 8),
+        ("sk", "half AND (needle OR twin)", 12, 4),
+        // Document 7 carries both terms: nine rare postings, eight common.
+        ("sk", "common AND (needle OR pin)", 17, 8),
+        ("sk", "+common +(pin^2 needle missing)^3", 17, 8),
+        ("sk", "common AND (needle OR needle^2 OR pin)", 21, 8),
+        ("sk2", "text:common AND (needle OR pin)", 21, 8),
+    ] {
+        let (_, _, expected) = scan_with(&graph, index, query, Join::Sequential);
+        let actual = scan_with(&graph, index, query, Join::Cost);
+        assert_eq!(actual, (reads, scored, expected), "{query:?}");
+    }
+}
+
+#[test]
+fn dense_or_non_exact_alternatives_keep_the_sequential_merge() {
+    let g = skewed_store();
+    let graph = ExecGraph::read(&g);
+    let wide = format!("common AND ({})", ["needle"; HEAP_FROM].join(" OR "));
     for query in [
-        "common AND (lone OR needle)",
+        wide.as_str(),
+        "+common (needle OR pin)",
         "common AND (lone OR half)",
-        "common AND (needle OR pin)",
+        "common AND (lone OR fuzzz~1)",
+        "common AND (twin OR needl*)",
+        "common AND (twin OR \"common needle\")",
+        "common AND (lone OR (needle AND pin))",
         "common AND (lone* OR absent)",
     ] {
         let sequential = scan_with(&graph, "sk", query, Join::Sequential);

@@ -68,6 +68,7 @@ pub(super) struct EvalGroup {
 struct EvalClause {
     occur: Occur,
     node: EvalNode,
+    exact_should: bool,
 }
 
 enum EvalNode {
@@ -88,6 +89,24 @@ impl EvalNode {
 }
 
 impl EvalGroup {
+    /// A flat disjunction of exact terms on the Must spine requires the
+    /// union, never any particular term. Compilation numbers its leaves
+    /// consecutively, including terms with no live cursor.
+    pub(super) fn visit_required_unions(&self, visit: &mut impl FnMut(std::ops::Range<usize>)) {
+        for clause in self.clauses.iter().filter(|c| c.occur == Occur::Must) {
+            let EvalNode::Group(group) = &clause.node else {
+                continue;
+            };
+            if group.clauses.len() >= 2 && group.clauses.iter().all(|c| c.exact_should) {
+                if let EvalNode::Leaf(first) = group.clauses[0].node {
+                    visit(first..first + group.clauses.len());
+                }
+            } else {
+                group.visit_required_unions(visit);
+            }
+        }
+    }
+
     /// Whether some required clause of this group cannot match: the
     /// intersection is then empty whatever the other clauses hold, so the
     /// merge need not read further. Only a required clause can veto the
@@ -290,6 +309,7 @@ impl<'a, 'g> QueryCompiler<'a, 'g> {
             clauses.push(EvalClause {
                 occur: clause.occur,
                 node,
+                exact_should: clause.exact_term().is_some(),
             });
         }
         Ok(EvalGroup {

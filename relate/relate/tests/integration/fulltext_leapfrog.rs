@@ -100,6 +100,28 @@ fn the_leapfrog_hit_scores_the_bits_the_or_spelling_gives_it() {
     }
 }
 
+#[test]
+fn mandatory_rare_alternatives_share_one_common_seek_per_hit() {
+    let mut c = store();
+    for (terms, reads) in [("ban OR needle", 4), ("rare2 OR needle", 5)] {
+        let reference = format!("({terms}) OR common");
+        let (_, rows) = profile_search(&mut c, "Doc", "ft", &reference, QuerySource::Param);
+        let expected = score_bits(&rows);
+        for query in [
+            format!("({terms}) AND common"),
+            format!("common AND ({terms})"),
+            format!("+common +({terms})"),
+        ] {
+            for source in spellings(&query) {
+                let (facts, rows) = profile_search(&mut c, "Doc", "ft", &query, source);
+                assert_eq!(facts.postings_read, reads, "{query}: {facts:?}");
+                assert_eq!(facts.docs_scored, 2, "{query}: {facts:?}");
+                assert_eq!(score_bits(&rows), expected[..2], "{query}");
+            }
+        }
+    }
+}
+
 /// A dense control: `evenx` in half the documents beside `common` in all
 /// of them. Seeking would cost more than reading through, so the cost
 /// comparison keeps the sequential merge and the full postings are read.
