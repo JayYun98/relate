@@ -507,7 +507,8 @@ pub(crate) fn ordered_node_id_arm(
     if contains_small_id_in_list(var, conjuncts, np.where_clause.as_ref(), params) {
         return None;
     }
-    let bounds = extract_id_bounds(var, conjuncts, np.where_clause.as_ref(), graph, row, params);
+    let bounds = extract_id_bounds(var, conjuncts, np.where_clause.as_ref(), graph, row, params)
+        .or_else(|| IdBounds::ordered_equality(var, conjuncts, params));
     let unfiltered = conjuncts.is_empty() && np.where_clause.is_none();
     if np.labels.is_empty() {
         let exact_avail = unfiltered.then(|| graph.exact_dense_node_span()).flatten();

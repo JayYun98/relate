@@ -37,6 +37,30 @@ impl Default for IdBounds {
 }
 
 impl IdBounds {
+    pub(crate) fn ordered_equality(
+        var: &SmallName,
+        conjuncts: &[Expr],
+        params: &BTreeMap<String, Value>,
+    ) -> Option<IdBounds> {
+        // An integer equality is the closed interval [id, id]. Keep the residual
+        // predicate and decline other identity forms or compound predicates.
+        let [expr] = conjuncts else {
+            return None;
+        };
+        let (relate_ir::IdentityForm::Id, bound, relate_ir::BinaryOp::Eq) =
+            relate_ir::identity_comparison(expr, var)?
+        else {
+            return None;
+        };
+        let Value::Int(id) = bound.seek_value(params)? else {
+            return None;
+        };
+        Some(IdBounds::Bounded {
+            min: Some(id),
+            max: Some(id),
+        })
+    }
+
     /// Whether no integer id can satisfy the bounds.
     #[inline]
     pub(crate) fn is_empty(self) -> bool {

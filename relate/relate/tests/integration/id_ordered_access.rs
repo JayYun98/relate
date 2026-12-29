@@ -458,3 +458,22 @@ fn dense_skip_declines_for_distinct_non_id_order_and_varlen_rel() {
     let r_varlen = run(&mut c, "MATCH (a)-[r*1]->(b) RETURN size(r) LIMIT 3");
     assert_eq!(col_ints(&r_varlen, 0), vec![1, 1, 1]);
 }
+
+#[test]
+fn ordered_single_id_equality_probes_one_slot() {
+    let (_db, mut c) = build_chain_db(64);
+    for q in [
+        "PROFILE MATCH (n:Item) WHERE id(n)=$id RETURN id(n) AS x ORDER BY x LIMIT 2",
+        "PROFILE MATCH ()-[r:KNOWS]->() WHERE $id=id(r) RETURN id(r) AS x ORDER BY x DESC LIMIT 2",
+    ] {
+        for id in [62, 99] {
+            let res = run_with_params(
+                &mut c,
+                q,
+                BTreeMap::from([("id".to_owned(), Value::Int(id))]),
+            );
+            assert_eq!(col_ints(&res, 0), if id == 62 { vec![62] } else { vec![] });
+            assert!(profile_db_hits(&res) <= 2);
+        }
+    }
+}

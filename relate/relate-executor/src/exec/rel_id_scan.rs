@@ -210,6 +210,12 @@ fn resolve_plan<'a>(
         .flatten();
 
     let mode = if let Some(direction) = ordered_dir {
+        let bounds = bounds.or_else(|| {
+            if rp.direction == Direction::Both {
+                return None;
+            }
+            IdBounds::ordered_equality(rvar, conjuncts, params)
+        });
         let own_vars: Vec<&SmallName> = [
             Some(rvar),
             left_np.variable.as_ref(),
