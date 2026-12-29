@@ -501,6 +501,35 @@ pub(crate) fn ordered_node_id_arm(
     if !extra_vars.is_empty() || !id_walk_eligible(graph, np, row, var) {
         return None;
     }
+    // A single selective comparison can be cheaper to seek and sort
+    // than walking the entire label in ID order. Never count a dense
+    // range to completion just to make this decision.
+    if let ([(label, _)], [expr], None) =
+        (np.labels.as_slice(), conjuncts, np.where_clause.as_ref())
+    {
+        if !np.force_scan
+            && !graph.has_property_defaults()
+            && matches!(
+                expr,
+                Expr::Binary {
+                    op: relate_ir::BinaryOp::Lt
+                        | relate_ir::BinaryOp::Lte
+                        | relate_ir::BinaryOp::Gt
+                        | relate_ir::BinaryOp::Gte,
+                    ..
+                }
+            )
+        {
+            if let Some(crate::pattern_walk::Seek::Range(key, seek)) =
+                crate::pattern_walk::leaf_seek(var, expr, graph, row, params)
+            {
+                if label.with_str(|name| graph.base().small_range_comparison(name, &key, &seek, 8))
+                {
+                    return None;
+                }
+            }
+        }
+    }
     // A short literal or parameter id list fits in one walk chunk even when its
     // members span the label. Let the existing candidate funnel seek and
     // deduplicate them; the sink still owns direction and paging.

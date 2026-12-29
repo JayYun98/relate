@@ -727,6 +727,26 @@ pub(super) fn try_each_range_id(
     }
 }
 
+/// Probe a small seek without counting the rest of a dense interval.
+pub(super) fn small_range_count(
+    order: &BTreeMap<OrderKey, Postings>,
+    op: BinaryOp,
+    bound: &Value,
+    cap: usize,
+) -> Option<usize> {
+    let mut count = 0usize;
+    scan::try_visit_range_postings(order, op, bound, |ids| {
+        count = count.saturating_add(ids.len());
+        if count > cap {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .continue_value()
+    .map(|()| count)
+}
+
 /// Upper bound on [`range_ids`], summed from posting lengths. A node posted
 /// under more than one visited key is counted once per key. No id set is built.
 pub(super) fn range_count(

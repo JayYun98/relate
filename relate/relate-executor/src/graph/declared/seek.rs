@@ -172,6 +172,27 @@ impl Graph {
         }
     }
 
+    /// Test a single-label comparison for an ID-ordered page. Stop
+    /// visiting postings as soon as the candidate budget is exceeded.
+    pub(crate) fn small_range_comparison(
+        &self,
+        label: &str,
+        key: &str,
+        seek: &RangeSeek,
+        cap: usize,
+    ) -> bool {
+        let Some(cmp) = ComparisonSeek::from_seek(seek) else {
+            return false;
+        };
+        self.range_pair_cost(&[label.to_owned()], key, |st| {
+            if !st.serves_comparison() {
+                return None;
+            }
+            order::small_range_count(&st.order, cmp.bin, cmp.bound, cap)
+        })
+        .is_some()
+    }
+
     /// Work upper bound for one range seek across the indexed labels. `Some(0)`
     /// when any label posts nothing, because the label intersection is empty.
     fn range_pair_cost(

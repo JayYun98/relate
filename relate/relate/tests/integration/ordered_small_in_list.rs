@@ -197,3 +197,22 @@ fn small_in_lists_decline_ordered_walk_and_seek_directly() {
         "high-frequency control: {r_dense} node reads, wanted <= 128 (ordered walk reads key 0 bucket, not all 256)"
     );
 }
+
+#[test]
+fn selective_comparison_seeks_but_dense_range_still_stops_early() {
+    let mut c = common::fixtures::connection();
+    run(&mut c, "CREATE RANGE INDEX idx FOR (n:N) ON (n.k)");
+    run(&mut c, "UNWIND range(0,511) AS i CREATE (:N {k:511-i})");
+    for (p, expected, max_reads) in [
+        ("n.k<2", vec![1, 0], 2),
+        ("n.k<0", vec![], 0),
+        // A dense ID walk charges the first 64-node chunk.
+        ("n.k>=0", vec![511, 510], 64),
+    ] {
+        let q = format!("PROFILE MATCH (n:N) WHERE {p} RETURN n.k AS x ORDER BY id(n) LIMIT 2");
+        let r = run(&mut c, &q);
+        assert_eq!(common::rows::first_column_ints(&r), expected);
+        let reads = tree_metric(plan(&r), |m| m.reads.node_reads);
+        assert!(reads <= max_reads, "{q}: {reads} reads");
+    }
+}
