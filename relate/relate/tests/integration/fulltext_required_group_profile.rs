@@ -116,6 +116,9 @@ fn contradictory_exact_terms_discard_only_their_own_group() {
         for query in [
             "common AND NOT COMMON",
             "-common +common",
+            "common -common",
+            "common OR needle -common -needle",
+            "body:common^2 -body:common",
             "body:common AND NOT body:common^2",
             "needle AND (common AND NOT common)",
         ] {
@@ -132,6 +135,8 @@ fn contradictory_exact_terms_discard_only_their_own_group() {
         for query in [
             "body:needle AND NOT title:needle",
             "needle OR absent -absent",
+            "+needle absent -absent",
+            "needle OR (common -common)",
             "needle -the",
         ] {
             let (_, rows) = profiled(&mut c, query, spelling);

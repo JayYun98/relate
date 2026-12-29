@@ -218,10 +218,25 @@ impl Group {
             return false;
         }
         let prohibited: std::collections::HashSet<_> = prohibited.collect();
-        self.clauses
+        if self.clauses.iter().any(|c| c.occur == Occur::Must) {
+            return self
+                .clauses
+                .iter()
+                .filter_map(|c| c.exact_term_for(Occur::Must))
+                .any(|term| prohibited.contains(&term));
+        }
+        // Without a required clause, at least one optional sibling must
+        // survive. A phrase, wildcard or subgroup is not an exact term.
+        let mut optional = self
+            .clauses
             .iter()
-            .filter_map(|clause| clause.exact_term_for(Occur::Must))
-            .any(|term| prohibited.contains(&term))
+            .filter(|c| c.occur == Occur::Should)
+            .peekable();
+        optional.peek().is_some()
+            && optional.all(|c| {
+                c.exact_term_for(Occur::Should)
+                    .is_some_and(|term| prohibited.contains(&term))
+            })
     }
 
     /// Whether every leaf of the tree is an exact term (qualified or not):
