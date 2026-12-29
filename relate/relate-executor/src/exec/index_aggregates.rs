@@ -59,8 +59,8 @@ pub(super) enum Shape<'a> {
     },
     /// Unfiltered `min`/`max`/`count` of `n.key`: one row.
     Folds(Vec<FoldItem>),
-    /// One unfiltered count of distinct non-null property values.
-    DistinctCount,
+    /// Count distinct non-null property values within the validated key bounds.
+    DistinctCount(RangeWindow),
     /// Windowed `min`/`max` of `n.key` over a pure range interval: one row
     /// (REL8-3766 / GitHub #2109).
     BoundedExtrema {
@@ -238,14 +238,25 @@ pub(super) fn recognize<'a>(
         }
         let mut c = conjuncts.clone();
         c.retain(|expr| !relate_ir::is_not_null_guard(expr, var, key));
-        c.is_empty().then_some(key)
+        if pattern.nodes.first()?.force_scan {
+            return None;
+        }
+        let window = if c.is_empty() {
+            RangeWindow {
+                lower: crate::graph::OrderedWalkStart::Open,
+                upper: crate::graph::OrderedWalkStart::Open,
+            }
+        } else {
+            RangeWindow::from_conjuncts(var, key, &c, params)?
+        };
+        Some((key, window))
     });
     let grouped = conjuncts
         .is_empty()
         .then(|| grouped_shape(var, items, order, skip.as_ref(), limit.as_ref()))
         .flatten();
-    let (key, shape) = if let Some(key) = distinct {
-        (key, Shape::DistinctCount)
+    let (key, shape) = if let Some((key, window)) = distinct {
+        (key, Shape::DistinctCount(window))
     } else if let Some((count_at, key, page)) = grouped {
         (key, Shape::Grouped { count_at, page })
     } else {
@@ -306,7 +317,7 @@ pub(super) fn index_aggregates_result(
     // The shape's reads, before any emission: the one-row fold/extremum
     // answer, or the grouped rows with their page.
     let Some(read) = (match shape {
-        Shape::DistinctCount => {
+        Shape::DistinctCount(window) => {
             if !index_distinct_count_enabled() || graph.has_property_defaults() {
                 return Ok(None);
             }
@@ -316,7 +327,14 @@ pub(super) fn index_aggregates_result(
             ) else {
                 return Ok(None);
             };
-            let Some(mut walk) = graph.base().repeated_key_walk(&label, &key, ts, total) else {
+            let Some(mut walk) = graph.base().repeated_key_walk(
+                &label,
+                &key,
+                ts,
+                total,
+                &window.lower,
+                &window.upper,
+            ) else {
                 return Ok(None);
             };
             let mut count = 0u64;

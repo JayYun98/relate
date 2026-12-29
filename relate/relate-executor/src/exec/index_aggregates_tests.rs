@@ -328,7 +328,7 @@ fn the_recognizer_admits_its_shapes_and_declines_near_misses() {
         "MATCH (n:P) WHERE n.age IS NOT NULL RETURN count(*)",
         "MATCH (n:P) WHERE n.age IS NOT NULL RETURN count(n.age)",
         "MATCH (n:P) WHERE n.age IS NOT NULL AND n.other = 1 RETURN min(n.age), max(n.age)",
-        "MATCH (n:P) WHERE n.age IS NOT NULL AND n.age > 10 RETURN count(DISTINCT n.age)",
+        "MATCH (n:P) WHERE n.age IS NOT NULL AND n.other > 10 RETURN count(DISTINCT n.age)",
         "MATCH (n:P) RETURN count(DISTINCT n.age) ORDER BY count(DISTINCT n.age)",
         "MATCH (n:P) RETURN count(DISTINCT n.age) LIMIT 1",
         "MATCH (n:P) RETURN min(n.age), max(n.score)",
@@ -669,6 +669,16 @@ fn distinct_count_from_range_index_keys() {
     assert_eq!(got, vec![vec![Value::Int(32)]]);
     assert_eq!(got, scan_answer(&view, q));
 
+    for (pred, expected) in [
+        ("n.val >= 2 AND n.val < 7", 5),
+        ("n.val > 22 AND n.val <= 22", 0),
+        ("n.val IS NOT NULL AND n.val >= 30", 2),
+    ] {
+        let query = format!("MATCH (n:T) WHERE {pred} RETURN count(DISTINCT n.val)");
+        let got = index_answer(&view, &query).expect("bounded distinct count must engage");
+        assert_eq!(got, vec![vec![Value::Int(expected)]]);
+        assert_eq!(got, scan_answer(&view, &query));
+    }
     // With WHERE n.val IS NOT NULL:
     let q_guarded = "MATCH (n:T) WHERE n.val IS NOT NULL RETURN count(DISTINCT n.val)";
     let got_guarded = index_answer(&view, q_guarded).expect("guarded distinct count must engage");

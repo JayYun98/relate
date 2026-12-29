@@ -228,13 +228,15 @@ impl Graph {
         key: &str,
         ts: u64,
         total: u64,
+        lower: &OrderedWalkStart,
+        upper: &OrderedWalkStart,
     ) -> Option<OrderedPostedWalk> {
         let pair = self.ordered_posted_pair(label, key)?;
         let keys = self.indexes.range_pairs.get(&pair)?.order.len() as u64;
         if keys > total / 4 {
             return None;
         }
-        self.ordered_posted_walk_from(label, key, Extremum::Min, ts, OrderedWalkStart::Open)
+        self.ordered_posted_walk_in_window(label, key, Extremum::Min, ts, lower, upper)
     }
 
     /// A walk over `(label, key)`'s declared range index in ascending (or
