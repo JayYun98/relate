@@ -217,7 +217,7 @@ pub(super) fn with_ordered_target<R>(
     ) else {
         return None;
     };
-    if np.variable.as_ref() != Some(var) || row.get_name(var).is_some() {
+    if np.force_scan || np.variable.as_ref() != Some(var) || row.get_name(var).is_some() {
         return None;
     }
     if !conjuncts

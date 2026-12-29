@@ -249,3 +249,26 @@ fn secondary_order_by_keys_keep_full_scan_to_preserve_tie_breaking() {
         "expected full scan (>= 10 reads) for secondary ORDER BY, got {read}"
     );
 }
+
+#[test]
+fn scan_hint_blocks_ordered_range_and_distinct_pages() {
+    let mut c = connection();
+    run(&mut c, "CREATE RANGE INDEX n_k FOR (n:N) ON (n.k)");
+    run(&mut c, "UNWIND range(1,64) AS i CREATE (:N {k:i})");
+    for distinct in ["", "DISTINCT"] {
+        let q = format!("MATCH (n:N) USING SCAN n:N WHERE n.k >= 63 RETURN {distinct} n.k AS x ORDER BY x LIMIT 2");
+        assert_eq!(reads(&mut c, &q), 64);
+        assert_eq!(first_column_ints(&run(&mut c, &q)), vec![63, 64]);
+    }
+    let usage = run(
+        &mut c,
+        "SHOW INDEXES YIELD name,readCount WHERE name='n_k' RETURN readCount",
+    );
+    assert_eq!(first_column_ints(&usage), vec![0]);
+    assert!(
+        reads(
+            &mut c,
+            "MATCH (n:N) WHERE n.k >= 63 RETURN n.k AS x ORDER BY x LIMIT 2"
+        ) <= 2
+    );
+}
